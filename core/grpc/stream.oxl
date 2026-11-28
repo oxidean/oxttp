@@ -1,0 +1,92 @@
+package grpc
+
+// Stream is the send side of a held-open streaming call (WI-0021 P4,
+// spec G5) — a port of upstream internal/model/grpc.go Stream{queue,
+// refusal, open/ended, wake}. Producers append parsed wire messages
+// with send_text (a parse failure becomes the refusal the send loop
+// surfaces, verbatim upstream) or mark the stream ended; the exchange
+// side drains next() until the queue is empty AND ended. `open`
+// marks the caller-held mode `send-request` streams into.
+import "std/errors"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+struct Stream {
+    queue: [][]byte,
+    refusal: str,
+    open: bool,
+    ended: bool,
+    wake: chan,
+}
+
+fn stream_new(open: bool) -> own Stream {
+    return new(Stream{queue: nil, refusal: "", open: open, ended: false, wake: mkchan()})
+}
+
+// send_text parses protojson into the send queue. A refusal replaces
+// any earlier refusal; successful sends keep it (upstream keeps the
+// first refusal — the exchange reports it once sends drain).
+fn (s mut Stream) send_text(r: ref proto.Registry, md: proto.FMethod, text: str) {
+    if s.ended {
+        return
+    }
+    [wire, e] = proto.UnmarshalJson(r, md.input_type, text)
+    if e != nil {
+        s.refusal = errors.msg(e)
+    } else {
+        s.queue = push(s.queue, wire)
+    }
+    try_send(s.wake, 1)
+}
+
+// send_wire enqueues an already-encoded message (the exchange seeds
+// the call's upfront `in` messages through the same drain path).
+fn (s mut Stream) send_wire(wire: []byte) {
+    if s.ended {
+        return
+    }
+    s.queue = push(s.queue, wire)
+    try_send(s.wake, 1)
+}
+
+// refuse records a producer-side failure without a message (e.g. a
+// late env-substitution error upstream of send_text).
+fn (s mut Stream) refuse(msg: str) {
+    if s.ended || len(s.refusal) > 0 {
+        return
+    }
+    s.refusal = msg
+    try_send(s.wake, 1)
+}
+
+// end marks the producer done: next() drains what's queued, then the
+// exchange half-closes the send side (upstream Stream.End).
+fn (s mut Stream) end() {
+    s.ended = true
+    try_send(s.wake, 1)
+}
+
+// drained reports the terminal condition: queue empty AND (ended OR
+// refused) — the exchange loops until drained.
+fn (s ref Stream) drained() -> bool {
+    return len(s.queue) == 0 && (s.ended || len(s.refusal) > 0)
+}
+
+// next returns the next queued wire message, parking on the wake chan
+// while the stream is open and unended with an empty queue — the
+// upstream next(ctx) wait without a ctx (the P6 worker breaks the
+// park with end()). Callers gate on drained() first.
+fn (s mut Stream) next() -> []byte {
+    for true {
+        if len(s.queue) > 0 {
+            m := s.queue[0]
+            s.queue = s.queue[1:len(s.queue)]
+            return m
+        }
+        if s.ended || len(s.refusal) > 0 {
+            return nil
+        }
+        recv(s.wake)
+    }
+    return nil
+}

@@ -50,7 +50,7 @@ fn fake_resp(status: int, ct: str, body: str, hops: own []model.Hop) -> model.Re
     return model.Resp{status: status, reason: "OK", headers: hs,
         body: body as []byte, elapsed_ms: 14.0, remote: "127.0.0.1:9",
         version: "1.1", req_head: "", hops: hops, trace: tr, tls_ver: 0,
-        events: nil, stream_error: ""}
+        events: nil, stream_error: "", trailers: nil, grpc_code: 0}
 }
 
 // stage_send arms a.pending/a.pending_preq the way begin_send leaves
@@ -708,7 +708,7 @@ fn oauth_fake_resp(body: str) -> model.Resp {
     hs = push(hs, model.Header{name: "Content-Type", value: "application/json"})
     return model.Resp{status: 200, reason: "OK", headers: hs,
         body: body as []byte, elapsed_ms: 1.0, remote: "127.0.0.1:9",
-        version: "1.1", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: ""}
+        version: "1.1", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
 }
 
 fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {

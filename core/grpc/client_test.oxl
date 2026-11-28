@@ -1,0 +1,383 @@
+package grpc
+
+// gRPC client send/describe tests (WI-0021 P4, acceptance A4): the
+// four streaming shapes run end-to-end against the h2 fixture with a
+// locally-built descriptor-set schema; unit tests cover
+// findMethodName, lookup listings, parseMessages shapes,
+// outgoingMetadata, and the body/status renders.
+import "std/testing"
+
+import "std/errors"
+
+import "std/os"
+
+import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/model"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+fn cerrs(e: err) -> str {
+    if e == nil {
+        return ""
+    }
+    return errors.msg(e)
+}
+
+// ---------- in-test descriptor set ----------
+// file "a.proto" package "test":
+//   message Req { string text = 1 }
+//   message Resp { string text = 1 }
+//   service SvcA { rpc Unary, rpc SS(stream out), rpc CS(stream in),
+//                  rpc Bidi(stream both) }
+
+fn ctf_fdesc(name: str, num: int, ftype: int) -> proto.Field {
+    // FieldDescriptorProto: 1 name, 3 number, 4 label, 5 type, 10 json_name
+    let f: []proto.Field = nil
+    f = push(f, proto.LenField(1, name as []byte))
+    f = push(f, proto.VarintField(3, num))
+    f = push(f, proto.VarintField(4, 1))
+    f = push(f, proto.VarintField(5, ftype))
+    f = push(f, proto.LenField(10, name as []byte))
+    return proto.LenField(2, proto.EncodeMessage(f))
+}
+
+fn ctf_desc(name: str, flds: []proto.Field) -> proto.Field {
+    // DescriptorProto: 1 name, 2 repeated field → file.message_type(4)
+    let d: []proto.Field = nil
+    d = push(d, proto.LenField(1, name as []byte))
+    i := 0
+    for i < len(flds) {
+        d = push(d, flds[i])
+        i = i + 1
+    }
+    return proto.LenField(4, proto.EncodeMessage(d))
+}
+
+fn ctf_meth(name: str, cs: bool, ss: bool) -> proto.Field {
+    // MethodDescriptorProto: 1 name, 2 input, 3 output, 5/6 streaming
+    let m: []proto.Field = nil
+    m = push(m, proto.LenField(1, name as []byte))
+    m = push(m, proto.LenField(2, ".test.Req" as []byte))
+    m = push(m, proto.LenField(3, ".test.Resp" as []byte))
+    if cs {
+        m = push(m, proto.VarintField(5, 1))
+    }
+    if ss {
+        m = push(m, proto.VarintField(6, 1))
+    }
+    return proto.LenField(2, proto.EncodeMessage(m))
+}
+
+fn ctf_set() -> []byte {
+    let s: []proto.Field = nil
+    s = push(s, proto.LenField(1, "SvcA" as []byte))
+    s = push(s, ctf_meth("Unary", false, false))
+    s = push(s, ctf_meth("SS", false, true))
+    s = push(s, ctf_meth("CS", true, false))
+    s = push(s, ctf_meth("Bidi", true, true))
+    let flds: []proto.Field = nil
+    flds = push(flds, ctf_fdesc("text", 1, 9))
+    let f: []proto.Field = nil
+    f = push(f, proto.LenField(1, "a.proto" as []byte))
+    f = push(f, proto.LenField(2, "test" as []byte))
+    f = push(f, ctf_desc("Req", flds))
+    f = push(f, ctf_desc("Resp", flds))
+    f = push(f, proto.LenField(6, proto.EncodeMessage(s)))
+    f = push(f, proto.LenField(12, "proto3" as []byte))
+    let set: []proto.Field = nil
+    set = push(set, proto.LenField(1, proto.EncodeMessage(f)))
+    return proto.EncodeMessage(set)
+}
+
+fn ctf_dir() -> str {
+    return "/tmp/oxttp-grpc-client-test"
+}
+
+fn ctf_ensure() {
+    d := ctf_dir()
+    os.mkdir_all(d)
+    setpath := d + "/a.protoset"
+    if !os.exists(setpath) {
+        os.writefile_(setpath, ctf_set() as str)
+    }
+}
+
+fn ctf_reg() -> own proto.Registry {
+    ctf_ensure()
+    files := push(mkslice(str, 0), "a.protoset")
+    [reg, e] = proto.LoadProtoSet(ctf_dir(), files, nil)
+    testing.expect(e == nil, "protoset loads: " + cerrs(e))
+    return reg
+}
+
+// g2_send builds a GRPCSend aimed at the fixture with the local
+// descriptor set as schema.
+fn g2_send(port: int, method: str, message: str) -> own GRPCSend {
+    return new(GRPCSend{url: "grpc://127.0.0.1:" + itoa(port), req: g2_req(), method: method, message: message, authority: "", proto_files: push(mkslice(str, 0), "a.protoset"), proto_paths: nil, root: ctf_dir(), interactive: false})
+}
+
+// textmsg wires a Req/Resp {text: v} payload.
+fn textmsg(v: str) -> []byte {
+    let f: []proto.Field = nil
+    f = push(f, proto.LenField(1, v as []byte))
+    return proto.EncodeMessage(f)
+}
+
+fn test_find_method_name() {
+    r := find_method_name("/pkg.Svc/Unary")
+    testing.expect_streq(r.service, "pkg.Svc", "slash service")
+    testing.expect_streq(r.name, "Unary", "slash name")
+    r2 := find_method_name("pkg.Svc/Unary")
+    testing.expect_streq(r2.service, "pkg.Svc", "no-slash service")
+    testing.expect_streq(r2.name, "Unary", "no-slash name")
+    r3 := find_method_name("pkg.Svc.Unary")
+    testing.expect_streq(r3.service, "pkg.Svc", "grpcurl service")
+    testing.expect_streq(r3.name, "Unary", "grpcurl name")
+    [_r4, e4] = method_ref("Svc")
+    testing.expect(e4 != nil, "bare service errors")
+    [_r5, e5] = method_ref("/pkg.Svc/")
+    testing.expect(e5 != nil, "empty method errors")
+    [_r6, e6] = method_ref("/Unary")
+    testing.expect(e6 != nil, "empty service errors")
+}
+
+fn test_lookup_listings() {
+    reg := ctf_reg()
+    md := MethodRef{service: "test.SvcA", name: "Unary"}
+    [m, e] = lookup(reg, md)
+    testing.expect(e == nil, "lookup: " + cerrs(e))
+    testing.expect_streq(m.name, "Unary", "method found")
+    testing.expect_streq(m.input_type, "test.Req", "input type")
+    testing.expect(!m.client_streaming && !m.server_streaming, "unary flags")
+    md2 := MethodRef{service: "test.Nope", name: "Unary"}
+    [_m2, e2] = lookup(reg, md2)
+    testing.expect(e2 != nil, "no-service errors")
+    testing.expect(find(errors.msg(e2), "no service") >= 0, "no-service text: " + errors.msg(e2))
+    testing.expect(find(errors.msg(e2), "test.SvcA") >= 0, "lists services: " + errors.msg(e2))
+    md3 := MethodRef{service: "test.SvcA", name: "Nope"}
+    [_m3, e3] = lookup(reg, md3)
+    testing.expect(e3 != nil, "no-method errors")
+    testing.expect(find(errors.msg(e3), "has no method") >= 0, "no-method text: " + errors.msg(e3))
+    testing.expect(find(errors.msg(e3), "Unary") >= 0, "lists methods: " + errors.msg(e3))
+}
+
+fn test_parse_messages() {
+    reg := ctf_reg()
+    [md, _e] = lookup(reg, MethodRef{service: "test.SvcA", name: "Unary"})
+    [ms, e] = parse_messages(reg, md, "")
+    testing.expect(e == nil && len(ms) == 1, "blank → one empty message")
+    [ms2, e2] = parse_messages(reg, md, "{\"text\":\"hi\"}")
+    testing.expect(e2 == nil && len(ms2) == 1, "object → one message")
+    [_ms3, e3] = parse_messages(reg, md, "{\"text\":\"a\"} {\"text\":\"b\"}")
+    testing.expect(e3 != nil && find(errors.msg(e3), "several JSON values") >= 0, "several values: " + cerrs(e3))
+    [_ms4, e4] = parse_messages(reg, md, "{nope")
+    testing.expect(e4 != nil && find(errors.msg(e4), "not valid JSON") >= 0, "invalid: " + cerrs(e4))
+    [_ms5, e5] = parse_messages(reg, md, "[{\"text\":\"a\"}]")
+    testing.expect(e5 != nil && find(errors.msg(e5), "streaming") >= 0, "array on unary: " + cerrs(e5))
+    [md2, _e6] = lookup(reg, MethodRef{service: "test.SvcA", name: "CS"})
+    [ms6, e7] = parse_messages(reg, md2, "[{\"text\":\"a\"},{\"text\":\"b\"}]")
+    testing.expect(e7 == nil && len(ms6) == 2, "array → two messages: " + cerrs(e7))
+}
+
+fn test_outgoing_metadata() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "X-Trace-ID", value: "abc"})
+    hs = push(hs, model.Header{name: "auth-bin", value: base64.encode("raw" as []byte)})
+    hs = push(hs, model.Header{name: "Authorization", value: "Bearer t"})
+    [md, e] = outgoing_metadata(hs)
+    testing.expect(e == nil && len(md) == 3, "metadata count")
+    testing.expect_streq(md[0].name, "x-trace-id", "lowercased")
+    testing.expect_streq(md[1].value, "raw", "-bin decoded")
+    let bad: []model.Header = nil
+    bad = push(bad, model.Header{name: "Connection", value: "close"})
+    [_m, e2] = outgoing_metadata(bad)
+    testing.expect(e2 != nil, "connection rejected")
+    let bad2: []model.Header = nil
+    bad2 = push(bad2, model.Header{name: "x-bin", value: "!!notb64!!"})
+    [_m2, e3] = outgoing_metadata(bad2)
+    testing.expect(e3 != nil, "bad base64 rejected")
+}
+
+// ---------- end-to-end sends against the fixture ----------
+
+fn test_send_unary() {
+    script := "H :status:200|content-type:application/grpc|x-srv:1\nB " + r_hexframe(textmsg("yo")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    o := g2_send(f.port, "test.SvcA.Unary", "{\"text\":\"hi\"}")
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 0, "code ok")
+    testing.expect_streq(resp.reason, "OK", "status name")
+    testing.expect_eq(resp.status, 200, "success class")
+    testing.expect(find(resp.body as str, "\"text\": \"yo\"") >= 0, "body decoded: " + (resp.body as str))
+    testing.expect_eq(len(resp.headers), 1, "metadata header row")
+    testing.expect_eq(len(resp.trailers), 1, "trailers carry grpc-status only")
+    testing.expect_streq(resp.trailers[0].name, "grpc-status", "trailer name")
+    dump := wait_cap(f)
+    testing.expect(find(dump, ":path: /test.SvcA/Unary") >= 0, "path on wire")
+    f.l.close()
+}
+
+fn test_send_server_stream() {
+    script := "H :status:200|content-type:application/grpc\nB " + r_hexframe(textmsg("one")) + "\nB " + r_hexframe(textmsg("two")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    o := g2_send(f.port, "test.SvcA.SS", "{\"text\":\"go\"}")
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 0, "code ok")
+    body := resp.body as str
+    testing.expect(find(body, "\"one\"") >= 0 && find(body, "\"two\"") >= 0, "array body: " + body)
+    testing.expect(byteat(body, 0) == 91, "server-streaming body is an array")
+    testing.expect(resp.events != nil, "stream events recorded")
+    testing.expect_eq(len(resp.events), 3, "sent + two received events")
+    f.l.close()
+}
+
+fn test_send_client_stream() {
+    script := "H :status:200|content-type:application/grpc\nB " + r_hexframe(textmsg("agg")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    o := g2_send(f.port, "test.SvcA.CS", "[{\"text\":\"a\"},{\"text\":\"b\"}]")
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 0, "code ok")
+    body := resp.body as str
+    testing.expect(find(body, "\"agg\"") >= 0, "single reply object: " + body)
+    dump := wait_cap(f)
+    testing.expect(find(dump, "D 000000") >= 0, "client data frames: " + dump)
+    f.l.close()
+}
+
+fn test_send_bidi_interactive() {
+    // held-open bidi: two messages drained through the Stream, then
+    // end() → close_send → read the replies.
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(textmsg("r1")) + "\nB " + r_hexframe(textmsg("r2")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    o := g2_send(f.port, "test.SvcA.Bidi", "")
+    o.interactive = true
+    reg := ctf_reg()
+    [md, _le] = lookup(reg, MethodRef{service: "test.SvcA", name: "Bidi"})
+    st := stream_new(true)
+    st.send_text(reg, md, "{\"text\":\"m1\"}")
+    st.send_text(reg, md, "{\"text\":\"m2\"}")
+    st.end()
+    [resp, e] = send_grpc(o, st)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 0, "code ok: " + (resp.body as str))
+    body := resp.body as str
+    testing.expect(find(body, "\"r1\"") >= 0 && find(body, "\"r2\"") >= 0, "bidi replies: " + body)
+    dump := wait_cap(f)
+    testing.expect(find(dump, "grpc-timeout") < 0, "interactive sends no timeout header")
+    f.l.close()
+}
+
+fn test_send_status_error() {
+    // trailers-only failure → status_body {"code","message"} render.
+    f := g2_start("H :status:200|content-type:application/grpc\nT grpc-status:5|grpc-message:not%20here|x-extra:9")
+    o := g2_send(f.port, "test.SvcA.Unary", "{}")
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 5, "status 5")
+    testing.expect_streq(resp.reason, "NOT_FOUND", "status name")
+    testing.expect_eq(resp.status, 500, "error class")
+    body := resp.body as str
+    testing.expect(find(body, "\"code\": 5") >= 0, "status body code: " + body)
+    testing.expect(find(body, "\"message\": \"not here\"") >= 0, "status body msg: " + body)
+    testing.expect_eq(len(resp.trailers), 3, "grpc-status+grpc-message+extra trailers")
+    testing.expect_streq(resp.trailers[1].name, "grpc-message", "message trailer second")
+    f.l.close()
+}
+
+fn test_send_details_bin() {
+    // grpc-status-details-bin carries a serialized google.rpc.Status:
+    // details[0] is an Any of an unknown type → typeURL + base64 value.
+    let anyf: []proto.Field = nil
+    anyf = push(anyf, proto.LenField(1, "type.example/Unknown" as []byte))
+    anyf = push(anyf, proto.LenField(2, "blob" as []byte))
+    let stf: []proto.Field = nil
+    stf = push(stf, proto.VarintField(1, 5))
+    stf = push(stf, proto.LenField(2, "with details" as []byte))
+    stf = push(stf, proto.LenField(3, proto.EncodeMessage(anyf)))
+    b64 := base64.encode(proto.EncodeMessage(stf))
+    f := g2_start("H :status:200|content-type:application/grpc\nT grpc-status:5|grpc-status-details-bin:" + b64)
+    o := g2_send(f.port, "test.SvcA.Unary", "{}")
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "send: " + cerrs(e))
+    body := resp.body as str
+    testing.expect(find(body, "\"details\"") >= 0, "details emitted: " + body)
+    testing.expect(find(body, "type.example/Unknown") >= 0, "typeURL kept: " + body)
+    testing.expect(find(body, base64.encode("blob" as []byte)) >= 0, "unknown → base64 value: " + body)
+    f.l.close()
+}
+
+fn test_send_lookup_errors() {
+    f := g2_start("H :status:200|content-type:application/grpc\nT grpc-status:0")
+    o := g2_send(f.port, "test.Missing.Unary", "{}")
+    [_r, e] = send_grpc(o, nil)
+    testing.expect(e != nil && find(errors.msg(e), "no service") >= 0, "no-service aborts send")
+    o2 := g2_send(f.port, "test.SvcA.Missing", "{}")
+    [_r2, e2] = send_grpc(o2, nil)
+    testing.expect(e2 != nil && find(errors.msg(e2), "has no method") >= 0, "no-method aborts send")
+    f.l.close()
+}
+
+fn test_send_reflection_path() {
+    // full send through server reflection: conn 1 serves the
+    // reflection exchange, conn 2 the RPC itself (=NEXT= split).
+    fda := rf_fd_svc("a.proto", "pkg", "", "SvcA", "Unary")
+    svc_names := push(mkslice(str, 0), "pkg.SvcA")
+    let raws: [][]byte = nil
+    raws = push(raws, fda)
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_list_resp(svc_names)) + "\nW\nB " + r_hexframe(rf_files_resp(raws)) + "\nT grpc-status:0\n=NEXT=\nH :status:200|content-type:application/grpc\nB " + r_hexframe(proto.EncodeMessage(mkslice(proto.Field, 0))) + "\nT grpc-status:0"
+    f := g2_start(script)
+    o := g2_send(f.port, "pkg.SvcA.Unary", "{}")
+    o.proto_files = nil
+    [resp, e] = send_grpc(o, nil)
+    testing.expect(e == nil, "reflection send: " + cerrs(e))
+    testing.expect_eq(resp.grpc_code, 0, "code ok")
+    testing.expect(find(resp.body as str, "{") >= 0, "empty resp body: " + (resp.body as str))
+    wait_cap(f)
+    f.l.close()
+}
+
+fn test_describe_protoset() {
+    o := g2_send(1, "", "")
+    [s, e] = describe(o)
+    testing.expect(e == nil, "describe: " + cerrs(e))
+    testing.expect_eq(len(s.methods), 4, "four methods")
+    testing.expect_streq(s.methods[0].name, "test.SvcA.Bidi", "sorted first")
+    testing.expect_streq(s.methods[1].name, "test.SvcA.CS", "sorted second")
+    testing.expect_streq(s.methods[2].name, "test.SvcA.SS", "sorted third")
+    testing.expect_streq(s.methods[3].name, "test.SvcA.Unary", "sorted fourth")
+    testing.expect_streq(s.methods[0].streaming, "bidi-streaming", "bidi label")
+    testing.expect_streq(s.methods[3].streaming, "unary", "unary label")
+    testing.expect(find(s.methods[3].template, "\"text\": \"\"") >= 0, "template skeleton: " + s.methods[3].template)
+}
+
+fn test_stream_machine() {
+    st := stream_new(false)
+    reg := ctf_reg()
+    [md, _e] = lookup(reg, MethodRef{service: "test.SvcA", name: "Unary"})
+    st.send_text(reg, md, "{\"text\":\"a\"}")
+    st.send_text(reg, md, "{nope")
+    testing.expect(len(st.refusal) > 0, "refusal captured")
+    m := st.next()
+    testing.expect(len(m) > 0, "queued msg returns")
+    // queue empty + refusal → drained
+    testing.expect(st.drained(), "refusal drains")
+    st2 := stream_new(true)
+    st2.end()
+    testing.expect(st2.drained(), "ended drains")
+}
+
+fn test_metadata_headers_sorted() {
+    let md: []Metadata = nil
+    md = push(md, Metadata{name: "z-last", value: "2"})
+    md = push(md, Metadata{name: "a-bin", value: "raw"})
+    md = push(md, Metadata{name: "a-first", value: "1"})
+    hs := metadata_headers(md)
+    testing.expect_eq(len(hs), 3, "sorted rows")
+    testing.expect_streq(hs[0].name, "a-bin", "bin sorts first")
+    testing.expect_streq(hs[0].value, base64.encode("raw" as []byte), "bin base64")
+    testing.expect_streq(hs[2].name, "z-last", "sorted last")
+}

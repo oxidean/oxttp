@@ -607,7 +607,7 @@ fn run_oauth_resp(body: str) -> model.Resp {
     hs = push(hs, model.Header{name: "Content-Type", value: "application/json"})
     return model.Resp{status: 200, reason: "OK", headers: hs,
         body: body as []byte, elapsed_ms: 1.0, remote: "", version: "1.1",
-        req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: ""}
+        req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
 }
 
 fn (f RunOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {

@@ -142,6 +142,8 @@ struct Resp {
     tls_ver: int, // negotiated TLS version (tls.V12/V13); 0 = cleartext
     events: own []StreamEvent, // SSE/stream log; nil for unary responses
     stream_error: str, // interrupted-stream explanation; "" when clean
+    trailers: []Header, // gRPC trailers block (grpc-status/grpc-message first)
+    grpc_code: int, // gRPC status code; meaningful only for grpc-kind responses
 }
 
 // status_class: <300 success(0), <400 redirect(1), else error(2) —

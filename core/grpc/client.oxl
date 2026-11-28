@@ -1,0 +1,938 @@
+package grpc
+
+// gRPC client send/describe + response rendering (WI-0021 P4, spec
+// G2/G3/G4/G7/G8/G9) — the port of upstream internal/model/grpc.go
+// (findMethodName, lookup, parseMessages, outgoingMetadata,
+// statusBody/messagesBody/metadataHeaders) and internal/client/grpc.go
+// (invoke exchange, responseOf, schemaOf, describe). One dedicated
+// conn per send (G6); reflection re-fetched every send; proto files
+// parse locally per send (G2).
+import "std/errors"
+
+import "std/encoding/base64"
+
+import "std/encoding/json"
+
+import "github.com/oxidean/oxttp/core/model"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+// GRPCSend carries one send's resolved inputs (upstream grpcCall):
+// req holds the enabled header rows + TLS knobs + timeout_ms; message
+// is the protojson draft; proto_files/paths select the local schema
+// path (empty files → server reflection).
+struct GRPCSend {
+    url: str,
+    req: model.Req,
+    method: str,
+    message: str,
+    authority: str,
+    proto_files: []str,
+    proto_paths: []str,
+    root: str,
+    interactive: bool,
+}
+
+// Method is one schemaOf entry — the describe/method-picker row.
+struct Method { name: str, streaming: str, input: str, output: str, template: str }
+
+// Schema is the describe result (spec G9): all methods, sorted.
+struct Schema { methods: []Method }
+
+struct MethodRef { service: str, name: str }
+
+// find_method_name — verbatim upstream findMethodName: a leading "/"
+// is allowed, and when no "/" separates, the last "." splits
+// grpcurl-style "pkg.Svc.Method" (G3).
+fn find_method_name(text: str) -> MethodRef {
+    r := MethodRef{service: text, name: ""}
+    t := text
+    if len(t) > 0 && byteat(t, 0) == 47 {
+        t = substr(t, 1, len(t))
+    }
+    slash := 0 - 1
+    i := 0
+    for i < len(t) {
+        if byteat(t, i) == 47 {
+            slash = i
+        }
+        i = i + 1
+    }
+    if slash >= 0 {
+        r.service = substr(t, 0, slash)
+        r.name = substr(t, slash + 1, len(t))
+        return r
+    }
+    dot := 0 - 1
+    i = 0
+    for i < len(t) {
+        if byteat(t, i) == 46 {
+            dot = i
+        }
+        i = i + 1
+    }
+    if dot >= 0 {
+        r.service = substr(t, 0, dot)
+        r.name = substr(t, dot + 1, len(t))
+    }
+    return r
+}
+
+fn method_ref(text: str) -> [MethodRef, err] {
+    r := find_method_name(text)
+    if len(r.service) == 0 || len(r.name) == 0 {
+        return r, gerr("the method must be /service/method or service.method")
+    }
+    return r, nil
+}
+
+fn sort_names(xs: []str) -> []str {
+    out := xs
+    i := 1
+    for i < len(out) {
+        j := i
+        for j > 0 && out[j - 1] > out[j] {
+            tmp := out[j - 1]
+            out[j - 1] = out[j]
+            out[j] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// listing joins the first few names — upstream caps at 6 then "…".
+fn listing(names: []str) -> str {
+    n := len(names)
+    if n > 6 {
+        n = 6
+    }
+    out := ""
+    i := 0
+    for i < n {
+        if i > 0 {
+            out = out + ", "
+        }
+        out = out + names[i]
+        i = i + 1
+    }
+    if len(names) > n {
+        out = out + "…"
+    }
+    return out
+}
+
+// lookup — the upstream "no service"/"no method" errors with the
+// available names listed.
+fn lookup(r: ref proto.Registry, ref: MethodRef) -> [proto.FMethod, err] {
+    bad := proto.FMethod{name: "", input_type: "", output_type: "", client_streaming: false, server_streaming: false}
+    si := r.find_service_index(ref.service)
+    if si < 0 {
+        let names: []str = nil
+        i := 0
+        for i < len(r.services) {
+            names = push(names, r.services[i].name)
+            i = i + 1
+        }
+        names = sort_names(names)
+        return bad, gerr("no service \"" + ref.service + "\" on the server (services: " + listing(names) + ")")
+    }
+    svc := r.services[si]
+    let mnames: []str = nil
+    i := 0
+    for i < len(svc.methods) {
+        if svc.methods[i].name == ref.name {
+            return svc.methods[i], nil
+        }
+        mnames = push(mnames, svc.methods[i].name)
+        i = i + 1
+    }
+    mnames = sort_names(mnames)
+    return bad, gerr("\"" + ref.service + "\" has no method \"" + ref.name + "\" (methods: " + listing(mnames) + ")")
+}
+
+// streaming_name is the upstream "a %s method" label for the shapes.
+fn streaming_name(md: proto.FMethod) -> str {
+    if md.client_streaming && md.server_streaming {
+        return "bidi-streaming"
+    }
+    if md.client_streaming {
+        return "client-streaming"
+    }
+    if md.server_streaming {
+        return "server-streaming"
+    }
+    return "unary"
+}
+
+// json_first_end returns the byte offset just past the first complete
+// JSON value starting at i0, or -1 when the value is malformed or
+// incomplete. It distinguishes a valid prefix + trailing values (the
+// "several JSON values" error) from outright malformed input.
+fn json_first_end(s: str, i0: int) -> int {
+    i := i0
+    for i < len(s) && (byteat(s, i) == 32 || byteat(s, i) == 9 || byteat(s, i) == 10 || byteat(s, i) == 13) {
+        i = i + 1
+    }
+    if i >= len(s) {
+        return 0 - 1
+    }
+    c := byteat(s, i)
+    if c == 123 || c == 91 {
+        // {} or [] — depth-counted scan honoring strings + escapes
+        depth := 0
+        instr := false
+        esc := false
+        j := i
+        for j < len(s) {
+            ch := byteat(s, j)
+            if instr {
+                if esc {
+                    esc = false
+                } else if ch == 92 {
+                    esc = true
+                } else if ch == 34 {
+                    instr = false
+                }
+            } else if ch == 34 {
+                instr = true
+            } else if ch == 123 || ch == 91 {
+                depth = depth + 1
+            } else if ch == 125 || ch == 93 {
+                depth = depth - 1
+                if depth == 0 {
+                    return j + 1
+                }
+            }
+            j = j + 1
+        }
+        return 0 - 1
+    }
+    if c == 34 {
+        j := i + 1
+        for j < len(s) {
+            ch := byteat(s, j)
+            if ch == 92 {
+                j = j + 1
+            } else if ch == 34 {
+                return j + 1
+            }
+            j = j + 1
+        }
+        return 0 - 1
+    }
+    if c == 116 {
+        if len(s) - i >= 4 && substr(s, i, i + 4) == "true" {
+            return i + 4
+        }
+        return 0 - 1
+    }
+    if c == 102 {
+        if len(s) - i >= 5 && substr(s, i, i + 5) == "false" {
+            return i + 5
+        }
+        return 0 - 1
+    }
+    if c == 110 {
+        if len(s) - i >= 4 && substr(s, i, i + 4) == "null" {
+            return i + 4
+        }
+        return 0 - 1
+    }
+    // number: - digits . e E + -
+    j := i
+    if byteat(s, j) == 45 {
+        j = j + 1
+    }
+    dig := false
+    for j < len(s) {
+        ch := byteat(s, j)
+        if ch >= 48 && ch <= 57 {
+            dig = true
+            j = j + 1
+        } else if ch == 46 || ch == 101 || ch == 69 || ch == 43 || ch == 45 {
+            j = j + 1
+        } else {
+            break
+        }
+    }
+    if !dig {
+        return 0 - 1
+    }
+    return j
+}
+
+// parse_messages — verbatim upstream: blank → one "{}" message; a
+// valid prefix followed by more JSON values is the several-values
+// error; arrays carry one message per element and only make sense
+// for a streaming method (G4).
+fn parse_messages(r: ref proto.Registry, md: proto.FMethod, text: str) -> [[][]byte, err] {
+    let out: [][]byte = nil
+    if len(trimspace(text)) == 0 {
+        [w, e] = proto.UnmarshalJson(r, md.input_type, "{}")
+        if e != nil {
+            return nil, e
+        }
+        out = push(out, w)
+        return out, nil
+    }
+    end := json_first_end(text, 0)
+    if end < 0 {
+        return nil, gerr("the message is not valid JSON")
+    }
+    if len(trimspace(substr(text, end, len(text)))) > 0 {
+        return nil, gerr("the message holds several JSON values: put a stream's messages in an array")
+    }
+    lead := trimspace(text)
+    if byteat(lead, 0) == 91 {
+        if !md.client_streaming {
+            return nil, gerr("an array of messages only makes sense for a streaming method")
+        }
+        j := json.jparse(lead)
+        if j == nil || j.kind != 5 {
+            return nil, gerr("the message is not valid JSON")
+        }
+        m := j.child
+        idx := 0
+        for m != nil {
+            nx := m.next
+            [w2, e2] = proto.UnmarshalJson(r, md.input_type, json.tojson(m))
+            if e2 != nil {
+                return nil, errors.wrap("grpc: message " + itoa(idx + 1), e2)
+            }
+            out = push(out, w2)
+            m = nx
+            idx = idx + 1
+        }
+        return out, nil
+    }
+    [w3, e3] = proto.UnmarshalJson(r, md.input_type, lead)
+    if e3 != nil {
+        return nil, e3
+    }
+    out = push(out, w3)
+    return out, nil
+}
+
+// outgoing_metadata maps enabled request headers to call metadata:
+// names lowercase; "-bin" values arrive base64-encoded in the draft
+// and decode to raw bytes for the wire (Begin re-encodes); conn-level
+// HTTP/1 headers can't be metadata at all (upstream checkMetadataKey).
+fn outgoing_metadata(headers: []model.Header) -> [[]Metadata, err] {
+    let out: []Metadata = nil
+    i := 0
+    for i < len(headers) {
+        h := headers[i]
+        name := lwr(h.name)
+        if len(name) == 0 {
+            i = i + 1
+            continue
+        }
+        if name == "connection" || name == "keep-alive" || name == "proxy-authenticate" || name == "proxy-authorization" || name == "trailer" || name == "transfer-encoding" || name == "upgrade" || name == "http2-settings" {
+            return nil, gerr("the header " + name + " can't be used as gRPC metadata")
+        }
+        value := h.value
+        if has_suffix(name, "-bin") {
+            [dec, de] = base64.decode(value)
+            if de != nil {
+                return nil, gerr("metadata " + name + " isn't valid base64")
+            }
+            value = dec as str
+        }
+        out = push(out, Metadata{name: name, value: value})
+        i = i + 1
+    }
+    return out, nil
+}
+
+// send_registry resolves the schema for this send: proto files parse
+// locally per send; otherwise reflect — re-fetched every send (G2).
+fn send_registry(o: ref GRPCSend, client: ref GRPCClient) -> [own proto.Registry, err] {
+    if len(o.proto_files) > 0 {
+        return proto.LoadProtoSet(o.root, o.proto_files, o.proto_paths)
+    }
+    [rr, re] = Reflect(client, nil)
+    if re != nil {
+        return nil, re
+    }
+    return rr.registry, nil
+}
+
+// send_grpc runs one send end-to-end (upstream send): target parse,
+// client, method ref, schema, message parse, metadata, Begin, the
+// send/read exchange, and the response render. Errors before Begin
+// abort the send; afterwards everything lands in the response.
+fn send_grpc(o: ref GRPCSend, stream: own Stream) -> [model.Resp, err] {
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    [target, te] = ParseGRPCTarget(o.url)
+    if te != nil {
+        return bad, te
+    }
+    timeout := o.req.timeout_ms
+    if timeout <= 0 {
+        timeout = 5000
+    }
+    [client, ce] = NewGRPCClient(target, o.req, timeout, o.authority)
+    if ce != nil {
+        return bad, ce
+    }
+    [ref, me] = method_ref(o.method)
+    if me != nil {
+        return bad, me
+    }
+    [reg, se] = send_registry(o, client)
+    if se != nil {
+        return bad, se
+    }
+    [md, le] = lookup(reg, ref)
+    if le != nil {
+        return bad, le
+    }
+    [ins, pe] = parse_messages(reg, md, o.message)
+    if pe != nil {
+        return bad, pe
+    }
+    [md_out, oe] = outgoing_metadata(o.req.headers)
+    if oe != nil {
+        return bad, oe
+    }
+    path := "/" + ref.service + "/" + ref.name
+    [call, be] = client.Begin(path, md_out, o.interactive)
+    if be != nil {
+        return bad, be
+    }
+    // send phase — all upfront messages, then the stream drain for a
+    // held-open client/bidi stream (upstream runs a sender goroutine;
+    // ours is sequential — the queue drains before reads start; live
+    // interleave is the P6 worker's select loop).
+    send_err := ""
+    let sent_wire: [][]byte = nil
+    i := 0
+    for i < len(ins) {
+        e := call.SendMessage(ins[i])
+        if e != nil {
+            send_err = errors.msg(e)
+            break
+        }
+        sent_wire = push(sent_wire, ins[i])
+        i = i + 1
+    }
+    if len(send_err) == 0 && stream != nil {
+        for !stream.drained() {
+            m := stream.next()
+            if len(stream.refusal) > 0 {
+                send_err = stream.refusal
+                break
+            }
+            e2 := call.SendMessage(m)
+            if e2 != nil {
+                send_err = errors.msg(e2)
+                break
+            }
+            sent_wire = push(sent_wire, m)
+        }
+        if len(send_err) == 0 && len(stream.refusal) > 0 {
+            send_err = stream.refusal
+        }
+    }
+    if len(send_err) == 0 {
+        ce2 := call.CloseSend()
+        if ce2 != nil {
+            send_err = errors.msg(ce2)
+        }
+    }
+    // read phase — DEADLINE_EXCEEDED/CANCELLED keep arrived messages
+    // (G8): the loop always drains to EOF/error.
+    let raws: [][]byte = nil
+    recv_err := ""
+    for true {
+        [msg, re] = call.ReceiveMessage()
+        if re == nil {
+            raws = push(raws, msg)
+            continue
+        }
+        if errors.msg(re) != "EOF" {
+            recv_err = errors.msg(re)
+        }
+        break
+    }
+    call.Close()
+    resp := response_of(call, reg, md, sent_wire, raws, send_err, recv_err, o.interactive)
+    return resp, nil
+}
+
+// response_of renders the posting response (upstream responseOf):
+// status name + headers + trailers tabs, messages as protojson (the
+// single-object body for non-server-streaming, an array joined for
+// server-streaming), or the status object when nothing arrived.
+fn response_of(call: ref GRPCCall, r: ref proto.Registry, md: proto.FMethod, sent_wire: [][]byte, raws: [][]byte, send_err: str, recv_err: str, interactive: bool) -> model.Resp {
+    resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    st := call.GetStatus()
+    resp.grpc_code = st.code
+    resp.reason = GRPCCodeName(st.code)
+    if st.code == 0 {
+        resp.status = 200
+    } else {
+        resp.status = 500
+    }
+    // headers tab = response metadata
+    hh := call.Headers()
+    i := 0
+    for i < len(hh) {
+        resp.headers = push(resp.headers, model.Header{name: hh[i].name, value: hh[i].value})
+        i = i + 1
+    }
+    // trailers tab carries grpc-status/grpc-message first (G8)
+    resp.trailers = push(resp.trailers, model.Header{name: "grpc-status", value: itoa(st.code)})
+    if len(st.message) > 0 {
+        resp.trailers = push(resp.trailers, model.Header{name: "grpc-message", value: st.message})
+    }
+    tt := call.Trailers()
+    i = 0
+    for i < len(tt) {
+        resp.trailers = push(resp.trailers, model.Header{name: tt[i].name, value: tt[i].value})
+        i = i + 1
+    }
+    // body — marshal each wire message to protojson incl. defaults
+    let texts: []str = nil
+    i = 0
+    for i < len(raws) {
+        [t, e] = proto.MarshalJson(r, md.output_type, raws[i])
+        if e != nil {
+            texts = push(texts, "grpc: reply " + itoa(i + 1) + " didn't decode: " + errors.msg(e))
+        } else {
+            texts = push(texts, t)
+        }
+        i = i + 1
+    }
+    if len(texts) == 0 {
+        resp.body = status_body(call, r, st) as []byte
+    } else {
+        resp.body = messages_body(md, texts) as []byte
+    }
+    // events — sent + received rows for streaming shapes (Messages
+    // tab, corpus §4.15); sent rows show protojson of what went out.
+    if md.client_streaming || md.server_streaming || interactive {
+        let evs: []model.StreamEvent = nil
+        i = 0
+        for i < len(sent_wire) {
+            [t2, _e2] = proto.MarshalJson(r, md.input_type, sent_wire[i])
+            evs = push(evs, model.StreamEvent{at_ms: 0, kind: 0, title: "", body: t2 as []byte, content_type: "application/json", event: "", id: ""})
+            i = i + 1
+        }
+        i = 0
+        for i < len(texts) {
+            evs = push(evs, model.StreamEvent{at_ms: 0, kind: 1, title: "", body: texts[i] as []byte, content_type: "application/json", event: "", id: ""})
+            i = i + 1
+        }
+        resp.events = new(evs)
+    }
+    if len(send_err) > 0 {
+        resp.stream_error = send_err
+    } else if len(recv_err) > 0 {
+        resp.stream_error = recv_err
+    }
+    return resp
+}
+
+// messages_body — object for non-server-streaming, a joined array for
+// server-streaming (G8); each message's protojson is indented.
+fn messages_body(md: proto.FMethod, texts: []str) -> str {
+    if !md.server_streaming && len(texts) == 1 {
+        return indent_json(texts[0])
+    }
+    out := "["
+    i := 0
+    for i < len(texts) {
+        if i > 0 {
+            out = out + ","
+        }
+        out = out + "\n" + indent_text(indent_json(texts[i]), 1)
+        i = i + 1
+    }
+    return out + "\n]"
+}
+
+// status_body renders {"code","message","details"} — details decode
+// from the grpc-status-details-bin trailer as google.rpc.Status (G8).
+fn status_body(call: ref GRPCCall, r: ref proto.Registry, st: Status) -> str {
+    j := json.jobj()
+    json.jadd(j, "code", json.jint(st.code))
+    if len(st.message) > 0 {
+        json.jadd(j, "message", json.jstr(st.message))
+    }
+    details := details_json(call, r)
+    if details != nil {
+        json.jadd(j, "details", details)
+    }
+    return jpretty(j, 0)
+}
+
+// details_json decodes the grpc-status-details-bin trailer into a
+// JSON array: google.rpc.Status.details are Any — embedded types in
+// the registry decode to protojson; unknown types keep typeURL+base64.
+fn details_json(call: ref GRPCCall, r: ref proto.Registry) -> own json.Json {
+    tt := call.Trailers()
+    raw := ""
+    i := 0
+    for i < len(tt) {
+        if tt[i].name == "grpc-status-details-bin" {
+            raw = tt[i].value
+        }
+        i = i + 1
+    }
+    if len(raw) == 0 {
+        return nil
+    }
+    [dec, de] = base64.decode(raw)
+    if de != nil {
+        return nil
+    }
+    [fs, fe] = proto.DecodeMessage(dec)
+    if fe != nil {
+        return nil
+    }
+    b := json.jarrb()
+    i = 0
+    for i < len(fs) {
+        if fs[i].num != 3 {
+            i = i + 1
+            continue
+        }
+        // each details element is a google.protobuf.Any
+        [af, ae] = proto.DecodeMessage(fs[i].data)
+        if ae != nil {
+            i = i + 1
+            continue
+        }
+        typeurl := fstr(af, 1)
+        vf := proto.FindField(af, 2)
+        obj := json.jobj()
+        json.jadd(obj, "@type", json.jstr(typeurl))
+        slash := 0 - 1
+        k := 0
+        for k < len(typeurl) {
+            if byteat(typeurl, k) == 47 {
+                slash = k
+            }
+            k = k + 1
+        }
+        name := typeurl
+        if slash >= 0 {
+            name = substr(typeurl, slash + 1, len(typeurl))
+        }
+        if vf.num != 0 && r.find_message_index(name) >= 0 {
+            [jt, je] = proto.MarshalJson(r, name, vf.data)
+            if je == nil {
+                emb := json.jparse(jt)
+                if emb != nil && emb.kind == 4 {
+                    m := emb.child
+                    for m != nil {
+                        nx := m.next
+                        json.jadd(obj, m.key, m)
+                        m = nx
+                    }
+                }
+            }
+        } else {
+            json.jadd(obj, "value", json.jstr(base64.encode(vf.data)))
+        }
+        json.jarrb_add(b, obj)
+        i = i + 1
+    }
+    return json.jarrb_arr(b)
+}
+
+// fstr pulls field num's string value out of a raw wire decode.
+fn fstr(fs: []proto.Field, num: int) -> str {
+    f := proto.FindField(fs, num)
+    if f.num == 0 {
+        return ""
+    }
+    return f.data as str
+}
+
+// metadata_headers renders a metadata block sorted by name — the
+// Headers/Trailers tab shape (upstream metadataHeaders); "-bin"
+// values show base64.
+fn metadata_headers(md: []Metadata) -> []model.Header {
+    let names: []str = nil
+    i := 0
+    for i < len(md) {
+        names = push(names, md[i].name)
+        i = i + 1
+    }
+    names = sort_names(names)
+    let out: []model.Header = nil
+    i = 0
+    for i < len(names) {
+        j := 0
+        for j < len(md) {
+            if md[j].name == names[i] {
+                v := md[j].value
+                if has_suffix(names[i], "-bin") {
+                    v = base64.encode(v as []byte)
+                }
+                out = push(out, model.Header{name: names[i], value: v})
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- describe / schema (G9) ----------
+
+// describe lists the server's methods: proto files parse locally
+// without a dial; otherwise a 3s-budget reflection fetch. grpcurl's
+// own reflection services are filtered from the list.
+fn describe(o: ref GRPCSend) -> [own Schema, err] {
+    if len(o.proto_files) > 0 {
+        [reg, le] = proto.LoadProtoSet(o.root, o.proto_files, o.proto_paths)
+        if le != nil {
+            return nil, le
+        }
+        return schema_of(reg), nil
+    }
+    [target, te] = ParseGRPCTarget(o.url)
+    if te != nil {
+        return nil, te
+    }
+    [client, ce] = NewGRPCClient(target, o.req, 3000, o.authority)
+    if ce != nil {
+        return nil, ce
+    }
+    [rr, re] = Reflect(client, nil)
+    if re != nil {
+        return nil, re
+    }
+    return schema_of(rr.registry), nil
+}
+
+// schema_of builds the sorted method list (upstream schemaOf).
+fn schema_of(r: ref proto.Registry) -> own Schema {
+    s := new(Schema)
+    s.methods = nil
+    si := 0
+    for si < len(r.services) {
+        svc := r.services[si]
+        if has_prefix(svc.name, "grpc.reflection.") {
+            si = si + 1
+            continue
+        }
+        mi := 0
+        for mi < len(svc.methods) {
+            md := svc.methods[mi]
+            s.methods = push(s.methods, Method{name: svc.name + "." + md.name, streaming: streaming_name(md), input: md.input_type, output: md.output_type, template: template_for(r, md.input_type)})
+            mi = mi + 1
+        }
+        si = si + 1
+    }
+    i := 1
+    for i < len(s.methods) {
+        j := i
+        for j > 0 && s.methods[j - 1].name > s.methods[j].name {
+            tmp := s.methods[j - 1]
+            s.methods[j - 1] = s.methods[j]
+            s.methods[j] = tmp
+            j = j - 1
+        }
+        i = i + 1
+    }
+    return s
+}
+
+// template_for renders a protojson skeleton of a message — the method
+// picker's message prefill. Nested messages recurse (depth-capped).
+fn template_for(r: ref proto.Registry, msg_name: str) -> str {
+    j := template_json(r, msg_name, 0)
+    return jpretty(j, 0)
+}
+
+fn template_json(r: ref proto.Registry, msg_name: str, depth: int) -> own json.Json {
+    obj := json.jobj()
+    mi := r.find_message_index(msg_name)
+    if mi < 0 || depth > 4 {
+        return obj
+    }
+    m := r.messages[mi]
+    i := 0
+    for i < len(m.fields) {
+        f := m.fields[i]
+        key := f.json_name
+        if len(key) == 0 {
+            key = f.name
+        }
+        v := field_template(r, f, depth)
+        json.jadd(obj, key, v)
+        i = i + 1
+    }
+    return obj
+}
+
+fn field_template(r: ref proto.Registry, f: proto.FField, depth: int) -> own json.Json {
+    if f.label == 3 {
+        return json.jarr()
+    }
+    // message (11) and group (10) nest; enum (14) emits its first
+    // value name — the protojson zero shape.
+    if f.ftype == 11 || f.ftype == 10 {
+        return template_json(r, f.type_name, depth + 1)
+    }
+    if f.ftype == 14 {
+        ei := r.find_enum_index(f.type_name)
+        if ei >= 0 && len(r.enums[ei].values) > 0 {
+            return json.jstr(r.enums[ei].values[0].name)
+        }
+        return json.jstr("")
+    }
+    if f.ftype == 9 || f.ftype == 12 {
+        return json.jstr("")
+    }
+    if f.ftype == 8 {
+        return json.jbool(false)
+    }
+    return json.jint(0)
+}
+
+// ---------- body rendering ----------
+
+// indent_json re-emits compact protojson with 2-space indentation —
+// the body shape upstream's messagesBody produces.
+fn indent_json(text: str) -> str {
+    j := json.jparse(text)
+    if j == nil {
+        return text
+    }
+    return jpretty(j, 0)
+}
+
+// indent_text prefixes every non-empty line with depth*2 spaces —
+// the array-element indent inside messages_body.
+fn indent_text(text: str, depth: int) -> str {
+    pad := ""
+    i := 0
+    for i < depth * 2 {
+        pad = pad + " "
+        i = i + 1
+    }
+    out := ""
+    start := 0
+    i = 0
+    for i <= len(text) {
+        if i == len(text) || byteat(text, i) == 10 {
+            if i > start {
+                if len(out) > 0 {
+                    out = out + "\n"
+                }
+                out = out + pad + substr(text, start, i)
+            } else if i < len(text) {
+                out = out + "\n"
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// jpretty renders a Json tree with 2-space indentation.
+fn jpretty(j: ref json.Json, depth: int) -> str {
+    return jpretty_o(json.jclone(j), depth)
+}
+
+fn jpretty_o(j: own json.Json, depth: int) -> str {
+    if j == nil || j.kind == 0 {
+        return "null"
+    }
+    if j.kind == 1 {
+        if j.b {
+            return "true"
+        }
+        return "false"
+    }
+    if j.kind == 2 {
+        return itoa(j.i)
+    }
+    if j.kind == 6 {
+        return ftoa(j.f)
+    }
+    if j.kind == 3 {
+        return jesc_str(j.s)
+    }
+    pad := ""
+    i := 0
+    for i < (depth + 1) * 2 {
+        pad = pad + " "
+        i = i + 1
+    }
+    closepad := ""
+    i = 0
+    for i < depth * 2 {
+        closepad = closepad + " "
+        i = i + 1
+    }
+    if j.kind == 4 {
+        if j.child == nil {
+            return "{}"
+        }
+        out := "{"
+        m := j.child
+        for m != nil {
+            nx := m.next
+            out = out + "\n" + pad + jesc_str(m.key) + ": " + jpretty_o(m, depth + 1)
+            if nx != nil {
+                out = out + ","
+            }
+            m = nx
+        }
+        return out + "\n" + closepad + "}"
+    }
+    if j.kind == 5 {
+        if j.child == nil {
+            return "[]"
+        }
+        out := "["
+        m := j.child
+        for m != nil {
+            nx := m.next
+            out = out + "\n" + pad + jpretty_o(m, depth + 1)
+            if nx != nil {
+                out = out + ","
+            }
+            m = nx
+        }
+        return out + "\n" + closepad + "]"
+    }
+    return "null"
+}
+
+// jesc_str quotes a string — the minimal JSON escaping (control
+// chars, quote, backslash); UTF-8 passes through.
+fn jesc_str(s: str) -> str {
+    out := "\""
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 34 {
+            out = out + "\\\""
+        } else if c == 92 {
+            out = out + "\\\\"
+        } else if c == 10 {
+            out = out + "\\n"
+        } else if c == 13 {
+            out = out + "\\r"
+        } else if c == 9 {
+            out = out + "\\t"
+        } else if c < 32 {
+            d := "0123456789abcdef"
+            out = out + "\\u00" + substr(d, c / 16, c / 16 + 1) + substr(d, c % 16, c % 16 + 1)
+        } else {
+            out = out + substr(s, i, i + 1)
+        }
+        i = i + 1
+    }
+    return out + "\""
+}
