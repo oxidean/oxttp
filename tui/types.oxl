@@ -9,6 +9,7 @@ import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/config"
 import "github.com/oxidean/oxttp/core/env"
 import "github.com/oxidean/oxttp/core/model"
+import "github.com/oxidean/oxttp/core/oauth"
 
 struct LineEdit {
     text: str,
@@ -97,11 +98,30 @@ struct RDraft {
     resp_tab: int,
     body_ct: int,
     headers: KVTable,
+    oauth_kv: KVTable,
+    oauth_h_type: str,
+    oauth_h_grant: str,
+    oauth_h_auth_url: str,
+    oauth_h_token_url: str,
+    oauth_h_client_id: str,
+    oauth_h_client_secret: str,
+    oauth_h_scope: str,
+    oauth_h_redirect: str,
+    oauth_h_client_auth: str,
     query_kv: KVTable,
     path_kv: KVTable,
-    body: TextView,
+    body: TextView, // active text buffer — gql Query/Variables edit through it (sync on tab switch)
+    gql_query: TextView, // graphql document storage (kind graphql only)
+    gql_vars: TextView,  // graphql variables JSON storage
+    gql_op: LineEdit,    // graphql operationName
+    gql_op_on: bool,     // operation-name edit focus on the Query tab
     resp_view: TextView,
     resp_rows: ListCur,
+    resp_events: own []model.StreamEvent, // SSE stream log; nil for unary
+    resp_is_sse: bool,   // response CT was text/event-stream → "Events" label
+    msg_detail: int,     // >=0 = inspecting that event's body
+    msg_following: bool,
+    msg_rows: []str,     // formatted Messages/Events rows (install-time)
     resp_body: str,  // received body text (resp_view may re-indent it)
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
@@ -110,6 +130,7 @@ struct RDraft {
     resp_class: int, // status_class for title color; -1 = no response
     path: str,       // backing .posting.yaml — "" = unsaved
     auth_text: str,  // read-only Auth pane render
+    oauth_status: str, // safe session authorization status/notes
     opts_text: str,  // read-only Options pane render
     info_text: str,  // Info pane render (description et al.)
     preq: own collection.PRequest,
@@ -246,6 +267,8 @@ struct App {
     history: []HistEnt,
     pending: own model.Req,
     pending_preq: own collection.PRequest,
+    pending_oauth: own oauth.Plan,
+    oauth_mgr: own oauth.Manager,
     pending_name: str,
     sending: bool,
     var_rows: []str,
@@ -256,10 +279,24 @@ struct App {
     hist: ListCur,
 
     headers: KVTable,
+    oauth_kv: KVTable,
+    oauth_h_type: str,
+    oauth_h_grant: str,
+    oauth_h_auth_url: str,
+    oauth_h_token_url: str,
+    oauth_h_client_id: str,
+    oauth_h_client_secret: str,
+    oauth_h_scope: str,
+    oauth_h_redirect: str,
+    oauth_h_client_auth: str,
     query_kv: KVTable,
     path_kv: KVTable,
     body: TextView,      // editable-ish area is simplified to view+append
     body_edit: bool,
+    gql_query: TextView,
+    gql_vars: TextView,
+    gql_op: LineEdit,
+    gql_op_on: bool,
     body_ct: int,        // 0 json 1 text 2 xml 3 html
     resp_view: TextView,
     resp_rows: ListCur,
@@ -267,10 +304,16 @@ struct App {
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
     resp_tr_rows: []str,
+    resp_events: own []model.StreamEvent,
+    resp_is_sse: bool,
+    msg_detail: int,
+    msg_following: bool,
+    msg_rows: []str,
     resp_title: str,
     resp_class: int,
     path: str,           // live draft backing file (mirrors RDraft.path)
     auth_text: str,
+    oauth_status: str,
     opts_text: str,
     info_text: str,
     preq: own collection.PRequest,

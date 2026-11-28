@@ -5,6 +5,7 @@ import "std/errors"
 import "std/testing"
 import "github.com/oxidean/oxttp/core/model"
 import "github.com/oxidean/oxttp/core/env"
+import "github.com/oxidean/oxttp/core/oauth"
 import "github.com/oxidean/oxttp/core/yaml"
 
 fn ymap_idx(n: ref yaml.YNode, key: str) -> int {
@@ -55,10 +56,14 @@ fn test_decode_strict_and_kind() {
     testing.expect(e2 != nil, "bad method err")
     [_r3, e3] = decode_src("kind: socks\n")
     testing.expect(e3 != nil, "bad kind err")
-    [r4, e4] = decode_src("kind: graphql\ngraphql:\n  query: '{ q }'\n  variables:\n    a: 1\n")
+    [r4, e4] = decode_src("kind: graphql\ngraphql:\n  query: '{ q }'\n  variables: '{\"a\": 1}'\n")
     testing.expect(e4 == nil, "graphql ok")
     testing.expect_streq(r4.kind, "graphql", "kind kept")
-    testing.expect(r4.graphql != nil && r4.graphql.variables != nil, "vars json")
+    testing.expect(r4.graphql != nil, "graphql block")
+    testing.expect_streq(r4.graphql.variables, "{\"a\": 1}", "vars raw text")
+    // upstream yamlString: variables is scalar-only — a map is an error
+    [_r4b, e4b] = decode_src("kind: graphql\ngraphql:\n  variables:\n    a: 1\n")
+    testing.expect(e4b != nil, "variables map rejected")
     [_r5, e5] = decode_src("graphql:\n  query: q\n  bogus: 1\n")
     testing.expect(e5 != nil, "graphql strict")
     [_r6, e6] = decode_src("websocket:\n  message: hi\n  bogus: 1\n")
@@ -198,8 +203,34 @@ fn plan_env() -> own env.EnvSet {
     l := env.EnvLayer{name: "s", source: "session", vars: nil}
     l.vars = push(l.vars, model.KV{name: "BASE", value: "http://b.test", enabled: true})
     l.vars = push(l.vars, model.KV{name: "TOK", value: "t1", enabled: true})
+    l.vars = push(l.vars, model.KV{name: "OAUTH_ID", value: "cid", enabled: true})
+    l.vars = push(l.vars, model.KV{name: "OAUTH_SECRET", value: "sec", enabled: true})
     s.layers = push(s.layers, l)
     return s
+}
+
+
+fn test_plan_req_for_forget_skips_oauth_validation() {
+    src := "method: get\nurl: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: bogus\n    token_url: https://issuer.example.test/token\n    client_id: cid\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "decode invalid-grant oauth request")
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    testing.expect(len(sp.err) > 0, "send planning still validates grant")
+    fp := plan_req_for_forget(r, es, nil, "d")
+    testing.expect(len(fp.err) == 0, "forget planning ignores oauth validation")
+    testing.expect(fp.oauth != nil, "forget plan carries cache identity")
+    if fp.oauth != nil {
+        m := new(oauth.Manager)
+        [key, ke] = oauth.manager_key(fp.oauth.cfg, fp.oauth.identity)
+        testing.expect(ke == nil, "invalid config still has stable cache key")
+        if ke == nil {
+            m.entries = push(m.entries, oauth.TokenEntry{key: key, token: oauth.Token{access_token: "old", token_type: "Bearer", refresh_token: "", expiry_unix: 0, has_expiry: false}})
+            fe := oauth.forget(m, fp.oauth.cfg, fp.oauth.identity)
+            testing.expect(fe == nil, "forget succeeds despite invalid oauth config")
+            testing.expect_eq(len(m.entries), 0, "invalid config token removed")
+        }
+    }
 }
 
 fn test_plan_req_basic() {
@@ -268,9 +299,14 @@ fn test_plan_req_bodies() {
     sp3 := plan_req(r3, es, nil, "d")
     fb := sp3.req.body as model.Body.Form
     testing.expect_streq(fb.fields[0].value, "t1", "form sub")
-    [r4, e4] = decode_src("kind: graphql\nurl: x.com\n")
+    // graphql plans (WI-0020); grpc/ws still degrade
+    [r4, e4] = decode_src("kind: graphql\nurl: x.com\ngraphql:\n  query: '{ q }'\n")
     sp4 := plan_req(r4, es, nil, "d")
-    testing.expect(len(sp4.err) > 0, "kind degrades")
+    testing.expect(len(sp4.err) == 0, "graphql plans")
+    testing.expect_streq(sp4.req.method, "POST", "graphql forced POST")
+    [r5, e5] = decode_src("kind: grpc\nurl: x.com\ngrpc:\n  method: m\n")
+    sp5 := plan_req(r5, es, nil, "d")
+    testing.expect(len(sp5.err) > 0, "grpc still degrades")
 }
 
 fn test_plan_req_options() {
@@ -339,44 +375,83 @@ fn test_plan_req_cookies_and_unresolved() {
     testing.expect(len(sp3.err) > 0, "unresolved url err")
 }
 
-fn test_yjson_quoted_provenance() {
-    // quoted scalars keep string type in graphql.variables — only
-    // plain scalars coerce. `code: "001"` must not become int 1.
-    [r, e] = decode_src("kind: graphql\ngraphql:\n  query: '{ q }'\n  variables:\n    code: \"001\"\n    num: 7\n")
+fn test_graphql_variables_scalar() {
+    // WI-0020: variables is raw text upstream (yamlString) — quoted
+    // scalars, JSON-looking text and invalid JSON all round-trip
+    // verbatim; only the scalar node type is enforced.
+    [r, e] = decode_src("kind: graphql\ngraphql:\n  query: '{ q }'\n  variables: '{\"code\": \"001\", \"num\": 7}'\n  operation_name: Op\n")
     testing.expect(e == nil, "decode")
-    vs := r.graphql.variables
-    testing.expect(vs != nil, "vars json")
-    csaw := false
-    nsaw := false
-    c := vs.child
-    for c != nil {
-        if c.key == "code" {
-            csaw = true
-            testing.expect_eq(c.kind, 3, "quoted stays string")
-            testing.expect_streq(c.s, "001", "leading zeros kept")
-        }
-        if c.key == "num" {
-            nsaw = true
-            testing.expect_eq(c.kind, 2, "plain coerces int")
-        }
-        c = c.next
-    }
-    testing.expect(csaw && nsaw, "both keys seen")
-    // save → reload keeps the string form
+    testing.expect_streq(r.graphql.variables, "{\"code\": \"001\", \"num\": 7}", "vars verbatim")
+    testing.expect_streq(r.graphql.operation_name, "Op", "op name")
     [out, me4] = marshal(r)
     testing.expect(me4 == nil, "marshal valid")
-    testing.expect(find(out, "\"001\"") >= 0, "string emits quoted")
+    testing.expect(find(out, "variables:") >= 0, "vars emitted")
     [r2, e2] = decode_src(out)
     testing.expect(e2 == nil, "re-decode")
-    c2 := r2.graphql.variables.child
-    ok := false
-    for c2 != nil {
-        if c2.key == "code" {
-            ok = c2.kind == 3 && c2.s == "001"
+    testing.expect_streq(r2.graphql.variables, "{\"code\": \"001\", \"num\": 7}", "round-trip verbatim")
+    // invalid-JSON text is legal — the document builder splices it raw
+    [r3, e3] = decode_src("kind: graphql\ngraphql:\n  variables: 'not json {{'\n")
+    testing.expect(e3 == nil, "invalid json vars decode")
+    testing.expect_streq(r3.graphql.variables, "not json {{", "raw kept")
+}
+
+fn test_plan_req_graphql_document() {
+    // WI-0020 §7.2: POST {"query","variables","operationName"} JSON;
+    // braced-only sub on query, full sub on variables, none on op.
+    es := plan_env()
+    [r, e] = decode_src("kind: graphql\nurl: $BASE/gql\ngraphql:\n  query: 'query Q($id: ID!) { u(id: $id, t: ${TOK}) }'\n  variables: '{\"id\": \"${TOK}\"}'\n  operation_name: Q\nparams:\n  - name: a\n    value: '1'\n")
+    testing.expect(e == nil, "decode")
+    sp := plan_req(r, es, nil, "d")
+    testing.expect(len(sp.err) == 0, "plan ok")
+    testing.expect_streq(sp.req.method, "POST", "POST")
+    testing.expect_streq(sp.req.url, "http://b.test/gql?a=1", "params kept")
+    br := sp.req.body as model.Body.Raw
+    testing.expect_streq(br.ctype, "application/json", "json ctype")
+    // $id survives (braced-only); ${TOK} -> t1 in query; variables
+    // compacted with ${TOK} -> t1; operationName present.
+    want := "{\"query\":\"query Q($id: ID!) { u(id: $id, t: t1) }\",\"variables\":{\"id\":\"t1\"},\"operationName\":\"Q\"}"
+    testing.expect_streq(br.text, want, "document exact")
+    // Accept synthesized when absent
+    acc := ""
+    i := 0
+    for i < len(sp.req.headers) {
+        if ascii_lower(sp.req.headers[i].name) == "accept" {
+            acc = sp.req.headers[i].value
         }
-        c2 = c2.next
+        i = i + 1
     }
-    testing.expect(ok, "round-trip keeps string")
+    testing.expect_streq(acc, "application/graphql-response+json, application/json", "accept synth")
+    // explicit Accept wins — no second Accept row
+    [r2, e2] = decode_src("kind: graphql\nurl: x.com\nheaders:\n  - name: Accept\n    value: application/json\ngraphql:\n  query: q\n")
+    sp2 := plan_req(r2, es, nil, "d")
+    n := 0
+    j := 0
+    for j < len(sp2.req.headers) {
+        if ascii_lower(sp2.req.headers[j].name) == "accept" {
+            n = n + 1
+        }
+        j = j + 1
+    }
+    testing.expect_eq(n, 1, "one accept")
+    testing.expect_streq(sp2.req.headers[0].value, "application/json", "explicit accept")
+    // substitute_body_variables=false leaves query+vars literal
+    [r3, e3] = decode_src("kind: graphql\nurl: x.com\ngraphql:\n  query: 'q ${TOK}'\n  variables: '{\"a\": \"${TOK}\"}'\noptions:\n  substitute_body_variables: false\n")
+    sp3 := plan_req(r3, es, nil, "d")
+    br3 := sp3.req.body as model.Body.Raw
+    testing.expect(find(br3.text, "q ${TOK}") >= 0, "query literal")
+    testing.expect(find(br3.text, "\"${TOK}\"") >= 0, "vars literal")
+    // variables omitted when blank; invalid JSON spliced verbatim
+    [r4, e4] = decode_src("kind: graphql\nurl: x.com\ngraphql:\n  query: q\n  variables: 'oops {{'\n")
+    sp4 := plan_req(r4, es, nil, "d")
+    br4 := sp4.req.body as model.Body.Raw
+    testing.expect(find(br4.text, "\"variables\":oops {{") >= 0, "verbatim splice")
+    testing.expect(find(br4.text, "operationName") < 0, "op omitted")
+    // upstream document() always emits query, even when empty; only
+    // blank variables and operationName are omitted.
+    testing.expect_streq(gql_document("", "", ""), "{\"query\":\"\"}", "empty query still emitted")
+    // compaction is whitespace-only: upstream json.Compact preserves
+    // number lexemes and string escape spellings byte-for-byte.
+    testing.expect_streq(gql_document("q", "{ \"n\": 1e0, \"f\": 1.2300, \"s\": \"a\\nb\" }", ""), "{\"query\":\"q\",\"variables\":{\"n\":1e0,\"f\":1.2300,\"s\":\"a\\nb\"}}", "compact preserves lexemes")
 }
 
 fn test_plan_req_path_param_with_query_and_frag() {
@@ -422,6 +497,8 @@ fn test_plan_req_substituted_header_guards() {
     l := env.EnvLayer{name: "s", source: "session", vars: nil}
     l.vars = push(l.vars, model.KV{name: "HN", value: "Authorization", enabled: true})
     l.vars = push(l.vars, model.KV{name: "TOK", value: "t1", enabled: true})
+    l.vars = push(l.vars, model.KV{name: "OAUTH_ID", value: "cid", enabled: true})
+    l.vars = push(l.vars, model.KV{name: "OAUTH_SECRET", value: "sec", enabled: true})
     es.layers = push(es.layers, l)
     [r, e] = decode_src("url: x.com\nheaders:\n  - name: $HN\n    value: Custom z\nauth:\n  type: bearer_token\n  bearer_token:\n    token: $TOK\n")
     testing.expect(e == nil, "decode")
@@ -483,4 +560,61 @@ fn test_encode_validate_captures() {
     testing.expect(ee != nil, "encode rejects invalid capture")
     [_, me] = marshal(r)
     testing.expect(me != nil, "marshal rejects invalid capture")
+}
+
+fn test_plan_req_oauth_client_credentials_plan() {
+    src := "url: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: $OAUTH_ID\n    client_secret: $OAUTH_SECRET\n    scope: ' read   write  read '\n    authorization_url: $INACTIVE_UNDEFINED\n    redirect_uri: $ALSO_INACTIVE\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "oauth yaml decodes")
+    es := plan_env()
+    sp := plan_req(r, es, nil, "/tmp/wi22-coll")
+    testing.expect_streq(sp.err, "", "inactive code-only undefined fields do not block client credentials")
+    testing.expect(sp.oauth != nil, "oauth plan attached")
+    if sp.oauth != nil {
+        testing.expect_streq(sp.oauth.cfg.client_id, "cid", "client id substituted")
+        testing.expect_streq(sp.oauth.cfg.client_secret, "sec", "secret substituted")
+        testing.expect_streq(sp.oauth.cfg.scope, "read write", "scope normalized")
+        testing.expect_streq(sp.oauth.cfg.client_auth, "client_secret_post", "client auth default")
+        testing.expect_streq(sp.oauth.identity.resource_url, "https://api.example.test/x", "resource identity")
+        testing.expect_streq(sp.oauth.identity.collection_root, "/tmp/wi22-coll", "collection root preserved")
+    }
+    testing.expect(sp.req != nil, "request still planned")
+    testing.expect_eq(len(sp.req.headers), 0, "planner does not inject runtime bearer")
+}
+
+fn test_plan_req_oauth_code_substitution_and_validation() {
+    src := "url: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: authorization_code\n    authorization_url: https://issuer.example.test/auth?prompt=consent\n    token_url: https://issuer.example.test/token\n    client_id: $OAUTH_ID\n    redirect_uri: http://127.0.0.1:0/cb\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "code yaml decodes")
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    testing.expect_streq(sp.err, "", "valid code config plans")
+    testing.expect(sp.oauth != nil, "code plan attached")
+    if sp.oauth != nil {
+        testing.expect_streq(sp.oauth.cfg.authorization_url, "https://issuer.example.test/auth?prompt=consent", "authorization url preserved")
+        testing.expect_streq(sp.oauth.cfg.redirect_uri, "http://127.0.0.1:0/cb", "redirect uri substituted")
+    }
+
+    [r2, e2] = decode_src("url: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: $MISSING_OAUTH_ID\n    client_secret: x\n")
+    testing.expect(e2 == nil, "bad var yaml decodes")
+    sp2 := plan_req(r2, es, nil, "d")
+    testing.expect(find(sp2.err, "unresolved variable") >= 0, "active undefined variable is send error: " + sp2.err)
+
+    [r3, e3] = decode_src("url: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: http://issuer.example.test/token\n    client_id: x\n    client_secret: x\n")
+    testing.expect(e3 == nil, "bad endpoint yaml decodes")
+    sp3 := plan_req(r3, es, nil, "d")
+    testing.expect_streq(sp3.err, "OAuth token URL must use HTTPS (HTTP is allowed only on loopback)", "validation surfaces in planner")
+    testing.expect(sp3.req == nil, "invalid oauth stops before transport request completion")
+}
+
+fn test_plan_req_oauth_explicit_authorization_still_plans() {
+    src := "url: https://api.example.test/x\nheaders:\n  - name: Authorization\n    value: Custom abc\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: x\n    client_secret: x\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "yaml decodes")
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    testing.expect_streq(sp.err, "", "oauth plans despite explicit authorization")
+    testing.expect(sp.oauth != nil, "oauth plan attached with explicit header")
+    testing.expect_eq(len(sp.req.headers), 1, "saved explicit row remains in planned request pre-authorization")
+    testing.expect_streq(sp.req.headers[0].value, "Custom abc", "explicit row unchanged until execution")
 }
