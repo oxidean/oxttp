@@ -7,6 +7,8 @@ package websocket
 // headers/proxy); the frame-level behavior mirrors std exactly.
 import "std/unicode/utf8"
 
+import "github.com/oxidean/oxttp/core/http"
+
 // Message kind values: TEXT=1, BINARY=2, CLOSE=0.
 struct Message { kind: int, data: []byte }
 
@@ -320,11 +322,16 @@ fn (c mut Conn) read_frame() -> [Frame, err] {
         return Frame{fin: false, opcode: 0, data: nil}, c.protocol_fail("masked server frame")
     }
     n := b1 & 127
+    hdr := append_bytes(mkslice(byte, 0), h)
     if n == 126 {
         [ext, ee] = c.read_exact(2)
         if ee != nil {
+            if http.IsPollErr(ee) {
+                c.readbuf = append_bytes(hdr, c.readbuf)
+            }
             return Frame{fin: false, opcode: 0, data: nil}, ee
         }
+        hdr = append_bytes(hdr, ext)
         n = ext[0] * 256 + ext[1]
         if n < 126 {
             return Frame{fin: false, opcode: 0, data: nil}, c.protocol_fail("non-minimal frame length")
@@ -333,8 +340,12 @@ fn (c mut Conn) read_frame() -> [Frame, err] {
         if n == 127 {
             [ext, ee] = c.read_exact(8)
             if ee != nil {
+                if http.IsPollErr(ee) {
+                    c.readbuf = append_bytes(hdr, c.readbuf)
+                }
                 return Frame{fin: false, opcode: 0, data: nil}, ee
             }
+            hdr = append_bytes(hdr, ext)
             if (ext[0] & 128) != 0 {
                 return Frame{fin: false, opcode: 0, data: nil}, c.protocol_fail("invalid 64-bit frame length")
             }
@@ -363,6 +374,11 @@ fn (c mut Conn) read_frame() -> [Frame, err] {
     }
     [data, de] = c.read_exact(n)
     if de != nil {
+        // poll-fail mid-frame: put the consumed header bytes back so
+        // the next poll sees the frame boundary intact (P6).
+        if http.IsPollErr(de) {
+            c.readbuf = append_bytes(hdr, c.readbuf)
+        }
         return Frame{fin: false, opcode: 0, data: nil}, de
     }
     return Frame{fin: fin, opcode: op, data: data}, nil
@@ -371,9 +387,11 @@ fn (c mut Conn) read_frame() -> [Frame, err] {
 fn (c mut Conn) read_exact(n: int) -> [own []byte, err] {
     out := mkslice(byte, 0)
     i := 0
+    rb0 := len(c.readbuf)
     for len(out) < n {
         rem := c.remaining()
         if rem <= 0 {
+            c.restore_read(rb0, out)
             return nil, fail("read deadline exceeded")
         }
         set_rcvtimo_ms(c.wire.rawfd(), rem)
@@ -397,9 +415,11 @@ fn (c mut Conn) read_exact(n: int) -> [own []byte, err] {
         scratch := mkslice(byte, take)
         [got, e] = c.wire.read(scratch)
         if e != nil {
+            c.restore_read(rb0, out)
             return nil, e
         }
         if got <= 0 {
+            c.restore_read(rb0, out)
             return nil, fail("connection closed mid-frame")
         }
         i = 0
@@ -409,6 +429,44 @@ fn (c mut Conn) read_exact(n: int) -> [own []byte, err] {
         }
     }
     return new(out), nil
+}
+
+// restore_read pushes undelivered bytes back onto readbuf in stream
+// order: the portion drained from readbuf first, then the remainder
+// of readbuf, then the socket bytes — the poll-sentinel path loses
+// nothing (P6).
+fn (c mut Conn) restore_read(rb0: int, out: []byte) {
+    if len(out) == 0 {
+        return
+    }
+    rb_used := rb0 - len(c.readbuf)
+    if rb_used > len(out) {
+        rb_used = len(out)
+    }
+    tail := out[rb_used:len(out)]
+    mid := append_bytes(out[0:rb_used], c.readbuf)
+    c.readbuf = append_bytes(mid, tail)
+}
+
+// poll_message is the interactive-worker's read (P6): the PollWire
+// sentinel passes through without touching conn state — no close, no
+// protocol teardown — so the worker can retry next tick. Real errors
+// get read_message's teardown.
+fn (c mut Conn) poll_message() -> [Message, err] {
+    [m, e] = c.read_message_inner()
+    if e != nil && !http.IsPollErr(e) && c.closed == 0 {
+        if c.protocol_error != 0 && c.close_sent == 0 {
+            payload := mkslice(byte, 2)
+            payload[0] = 3
+            payload[1] = 234
+            if c.send_frame(8, true, payload) == nil {
+                c.close_sent = 1
+            }
+        }
+        c.closed = 1
+        c.wire.close()
+    }
+    return m, e
 }
 
 // close sends a close frame and completes the close handshake.

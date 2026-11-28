@@ -258,6 +258,55 @@ fn (client ref GRPCClient) open_transport() -> [own http2.Conn, err] {
     return c2, nil
 }
 
+// open_transport_stream is the interactive (worker-driven) transport
+// (WI-0021 P6): plaintext is identical to open_transport; TLS runs
+// over a loopback bridge — TLS record reads can't be polled directly
+// (sock_readn drops partial records on socket timeout), so the
+// bridge's record-atomic pump feeds the TLS inner socket complete
+// records only, making short SO_RCVTIMEO polls lossless.
+fn (client ref GRPCClient) open_transport_stream() -> [own http2.Conn, err] {
+    if !client.target.tls {
+        return client.open_transport()
+    }
+    host := split_authority(client.target.authority)
+    [port, pe] = strconv.atoi(substr(client.target.authority, len(host) + 1, len(client.target.authority)))
+    if pe != nil {
+        return nil, gerr("invalid target port")
+    }
+    tmo := client.timeout_ms
+    [raw, de] = http.DialOwnedTCP(host, port, tmo)
+    if de != nil {
+        return nil, de
+    }
+    [pair, be] = http.LoopbackPair(tmo)
+    if be != nil {
+        raw.close()
+        return nil, be
+    }
+    dead := mkshared(0)
+    spawnBlocking http.BridgeIn(pair.relay, raw, dead)
+    spawnBlocking http.BridgeOut(pair.relay, raw, dead)
+    sni := split_authority(client.authority)
+    [tv, te] = http.WrapOwnedTLS(pair.inner, sni, client.req, tmo)
+    if te != nil {
+        pair.inner.close()
+        raw.close()
+        return nil, te
+    }
+    secure := new(tv)
+    if secure.negotiated_alpn() != "h2" {
+        secure.close()
+        return nil, gerr("TLS peer did not negotiate HTTP/2")
+    }
+    [c2, ce2] = http2.new_conn_timeout(secure.asreadwriter(), secure.rawfd(), tmo)
+    if ce2 != nil {
+        secure.close()
+        return nil, ce2
+    }
+    c2.closer = secure.ascloser()
+    return c2, nil
+}
+
 // Begin starts an RPC. interactive = true marks a caller-held stream
 // (client/bidi): no grpc-timeout header and no read deadline after
 // connect (G5); false = connect+unary budget on the whole exchange.
@@ -280,13 +329,22 @@ fn (client ref GRPCClient) Begin(path: str, metadata: []Metadata, interactive: b
     if !acquire_call_slot() {
         return nil, gerr("concurrent call limit of 16 reached")
     }
-    [conn, de] = client.open_transport()
-    if de != nil {
-        release_call_slot()
-        return nil, errors.wrap("grpc: dial", de)
-    }
+    let conn: own http2.Conn = nil
     if interactive {
+        [conn2, de] = client.open_transport_stream()
+        conn = conn2
+        if de != nil {
+            release_call_slot()
+            return nil, errors.wrap("grpc: dial", de)
+        }
         conn.deadline_ms = 0
+    } else {
+        [conn2, de] = client.open_transport()
+        conn = conn2
+        if de != nil {
+            release_call_slot()
+            return nil, errors.wrap("grpc: dial", de)
+        }
     }
     scheme := "http"
     if client.target.tls {
@@ -627,6 +685,11 @@ fn (call mut GRPCCall) read_until_event() -> err {
     for !call.finished {
         [event, ee] = call.conn.next_event()
         if ee != nil {
+            // PollRW sentinel (interactive worker): no full frame within
+            // the poll budget — retryable, do NOT finish the call (P6).
+            if http.IsPollErr(ee) {
+                return ee
+            }
             call.finished = true
             if deadline_error(ee) {
                 call.status = mkstatus(4, "deadline exceeded")

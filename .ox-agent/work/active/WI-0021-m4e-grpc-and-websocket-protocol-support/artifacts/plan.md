@@ -230,3 +230,80 @@ staging.
   `else`; multi-return fns must be `[T, err]` only; `[]byte == nil`
   does not compile (use `drained()`-style bools or `own` nil checks).
 - json_name is FieldDescriptorProto field **10** (8 is oneof_index).
+- **P6 concurrency probes (verified by compile)**: params/fields declare
+  `chan own T`; `mkchan(T, n)`; `send(ch, new(T{...}))`; `recv` on a
+  closed+drained chan returns 0/nil. `spawnBlocking` = one real thread
+  per task for blocking externs (fixtures already use it); plain
+  `spawn` tasks suspend on chan/select (worker loop). `mkchan()` untyped
+  carries word-sized values only; `mkchan(int,1)` fails ("undefined
+  int") — ctl chans are untyped `mkchan(n)`. Iface-dispatched methods
+  may NOT suspend (vtable rule) → PollRW read/write use only sync
+  externs. `mkshared(int)` = shared cell, copyable into spawn args;
+  `sget/sset`.
+- **P6 TLS design — RESOLVED**: `tls.Conn` is single-`own`, can't split
+  read/write across tasks; iface-boxed `mut` aliases work cross-task
+  ONLY mutex-serialized, but std http2/ws internals can't be locked
+  (send_window/WINDOW_UPDATE/decoder races) → cross-task sharing of a
+  protocol conn is unsafe. rcvtimo-polling under TLS corrupts:
+  `sock_readn` (std/tls/record.oxl:185) drops partially-filled record
+  bytes on inner-read timeout → cipher stream desync. **Fix — loopback
+  bridge**: `loopback_pair()` (127.0.0.1 listen+connect+accept via
+  rt_sock_*) gives conn1↔conn2; TLS.inner = conn1; two `spawnBlocking`
+  pumps shuttle real_sock↔conn2. INBOUND pump is record-atomic: buffers
+  ciphertext, parses 5-byte TLS record headers, writes each WHOLE
+  record to conn2 in one shot → conn1's kernel buffer only ever holds
+  complete records → arming short SO_RCVTIMEO on conn1fd can never
+  split a record mid-fill → TLS reads stay lossless. Outbound pump
+  shuttles raw bytes. PollRW (fd=conn1fd, inner=tls) then polls safely:
+  an inner timeout means "no complete record within budget". Records
+  >~17KiB kill the bridge (bogus); TLS max plaintext+overhead=16645.
+- **PollRW (core/http)**: `read(b)` = fill b fully from stash + bounded
+  inner reads (rcvtimo armed on `fd` per read, budget = poll_ms), else
+  stash back + `[0, pollrw_nodata()]` sentinel (text "pollrw: no data",
+  detected via substring `pollrw` in wrapped errors — propagates
+  through http2 "truncated frame:" wraps). Timeout-vs-real-err
+  classification: rcvtimo can't fire early — an inner err after budget
+  end OR with timeout-text is retry; else propagate. PollRW also
+  implements ws `Wire` (read/write/close/rawfd) — one type, two views.
+- **ws conn polling**: `conn.wire = pollwire`; `poll_message()` calls
+  read_message_inner but does NOT close on the sentinel. Byte safety
+  needs restoring at TWO levels in OUR conn.oxl: `read_exact` on
+  failure restores `readbuf = out[0:rb_used] ++ readbuf ++ out[rb_used:]`
+  (rb_used = bytes drained from readbuf this call — preserves
+  chronological order), and `read_frame` pushes consumed h/ext bytes
+  back on payload failure. frag state only mutates on complete frames.
+- **grpc poll**: `read_until_event` returns the sentinel WITHOUT
+  `call.finished = true` (early branch); `ReceiveMessage` propagates it
+  → worker's tick-drain loops ReceiveMessage until sentinel. Edge:
+  sentinel inside read_event's CONTINUATION loop → "invalid
+  CONTINUATION sequence" (fatal) — needs headers split >poll_ms; rare,
+  upstream-issue candidate (std http2 next_event_poll).
+- **Worker shape (both kinds)**: ONE suspendable task per conn —
+  `select { it := recv(send_ch); c := recv(ctl_ch); timeout(40ms) =>
+  drain }`; drain loops ReceiveMessage/poll_message until sentinel.
+  Single owner → no races → plaintext AND bridged-TLS identical code.
+- **core/model additions**: `StreamItem{data: own []byte, binary}`;
+  `StreamHandle{send_ch, ctl_ch, evt_ch, resp_ch, state, code}`;
+  STREAM_MAX_EVENTS=10000, STREAM_MAX_BYTES=67108864,
+  STREAM_QUEUE_SIZE=32, STREAM_CTL_END=1/CANCEL=2. Resp += ws_code/
+  ws_reason.
+- **Upstream texts pinned @32c4566**: ws limit err =
+  "WebSocket log limit reached (10,000 messages or 64 MiB)"
+  (websocket.go:275 — record returns err → exchange ENDS). grpc log
+  cap = info event "Log limit reached; further messages are not
+  recorded" (grpc_stream.go:173 — recording stops, call CONTINUES);
+  grpc 64MiB body cap → CANCELLED + "response truncated at 64.00 MB"
+  (grpc.go:702 — received += len(pretty) + 2*count('\n') + 4 per
+  server-streaming msg; client-stream msgs count plain len). Lifecycle:
+  ws "WebSocket connected" / "WebSocket disconnected: <code>[ ·
+  reason]" / "WebSocket interrupted: <err>"; grpc "Call started" /
+  "Sending finished" / "Call ended: CODENAME[ · msg]" (error kind when
+  code!=0). ws socketEvent: FrameType text/binary, ContentType
+  text/plain → application/json when json.Valid → octet-stream binary.
+  Per-write timeout = request budget; ws close bounded 250ms.
+- **send-request semantics**: ws ctl END = bounded normal close
+  (1000); grpc ctl END = CloseSend + "Sending finished"; grpc ctl
+  CANCEL = Cancel (CANCELLED keeps arrived). ws ctl CANCEL = abort.
+- **Ordering for resp**: worker owns call+registry → builds final Resp
+  via response_of internally, `send(resp_ch, new(resp))` once, then
+  exits; evt_ch receives live StreamEvents as they happen.

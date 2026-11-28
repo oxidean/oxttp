@@ -1,0 +1,141 @@
+package websocket
+
+// WebSocket exchange-worker e2e tests (WI-0021 P6, acceptance A6/A7):
+// StreamOpen against the ws fixture — send/recv through the handle
+// while the worker polls, ctl END (bounded 1000 close), server close,
+// and the interrupted path.
+import "std/testing"
+
+import "github.com/oxidean/oxttp/core/model"
+
+// ww_resp waits out the worker's final response (bounded).
+fn ww_resp(h: own model.StreamHandle) -> own model.Resp {
+    i := 0
+    for i < 300 {
+        select {
+            r := recv(h.resp_ch) => { return r }
+            timeout(10) => { }
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+fn ww_titles(ev: []model.StreamEvent) -> str {
+    out := ""
+    i := 0
+    for i < len(ev) {
+        out = out + "|" + ev[i].title
+        i = i + 1
+    }
+    return out
+}
+
+fn ww_open(port: int) -> StreamOpenResult {
+    [u, ue] = ParseWsUrl("ws://127.0.0.1:" + itoa(port) + "/chat")
+    testing.expect(ue == nil, "url parse")
+    [r, e] = StreamOpen(u, ws_req(), "", nil, 30000, 0, 0)
+    testing.expect(e == nil, "open: " + errstr(e))
+    return r
+}
+
+fn test_ws_worker_echo() {
+    f := ws_start("E\nE")
+    r := ww_open(f.port)
+    i0 := 0
+    for sget(r.handle.state) != model.STREAM_OPEN && i0 < 200 {
+        msleep(5)
+        i0 = i0 + 1
+    }
+    testing.expect_eq(sget(r.handle.state), model.STREAM_OPEN, "state open")
+    testing.expect(model.stream_send(r.handle, "hi" as []byte, false), "send queued")
+    msleep(120)
+    model.stream_end(r.handle)
+    resp := ww_resp(r.handle)
+    testing.expect(resp != nil, "resp arrived")
+    testing.expect_eq(resp.status, 101, "upgrade status")
+    testing.expect_streq(resp.version, "WebSocket", "proto token")
+    ev := resp.events
+    titles := ww_titles(ev)
+    testing.expect(find(titles, "WebSocket connected") >= 0, "connected row: " + titles)
+    testing.expect(find(titles, "WebSocket disconnected: 1000") >= 0, "disconnected row: " + titles)
+    sent := 0
+    got := 0
+    got_body := ""
+    i := 0
+    for i < len(ev) {
+        if ev[i].kind == 0 {
+            sent = sent + 1
+            testing.expect_streq(ev[i].event, "text", "sent frame type")
+            testing.expect_streq(ev[i].content_type, "text/plain", "sent ctype")
+        }
+        if ev[i].kind == 1 {
+            got = got + 1
+            got_body = ev[i].body as str
+        }
+        i = i + 1
+    }
+    testing.expect_eq(sent, 1, "one sent row: " + titles)
+    testing.expect_eq(got, 1, "one received row: " + titles)
+    testing.expect_streq(got_body, "hi", "echo body")
+    dump := ws_wait(f)
+    testing.expect(find(dump, "F 1 1 1 2 6869") >= 0, "client text frame: " + dump)
+    testing.expect(find(dump, "F 8 1 1") >= 0, "client close frame: " + dump)
+    f.l.close()
+}
+
+fn test_ws_worker_server_close() {
+    f := ws_start("C 1001 gone")
+    r := ww_open(f.port)
+    resp := ww_resp(r.handle)
+    testing.expect(resp != nil, "resp arrived")
+    titles := ww_titles(resp.events)
+    testing.expect(find(titles, "WebSocket disconnected: 1001 · gone") >= 0, "close row: " + titles)
+    testing.expect_eq(sget(r.handle.code), 1001, "code cell")
+    testing.expect_streq(resp.stream_error, "", "clean close has no error")
+    f.l.close()
+}
+
+fn test_ws_worker_interrupted() {
+    // X = socket close with no close frame → the stream is
+    // interrupted, not disconnected.
+    f := ws_start("X")
+    r := ww_open(f.port)
+    resp := ww_resp(r.handle)
+    testing.expect(resp != nil, "resp arrived")
+    titles := ww_titles(resp.events)
+    testing.expect(find(titles, "WebSocket interrupted:") >= 0, "interrupted row: " + titles)
+    testing.expect_eq(sget(r.handle.state), model.STREAM_ENDED, "state ended")
+    f.l.close()
+}
+
+fn test_ws_worker_binary_and_json() {
+    // E echoes both frames back; binary flag + json ctype surface on
+    // the event rows.
+    f := ws_start("E\nE")
+    r := ww_open(f.port)
+    testing.expect(model.stream_send(r.handle, ws_unhex("00ff"), true), "binary queued")
+    testing.expect(model.stream_send(r.handle, "{\"a\":1}" as []byte, false), "json text queued")
+    msleep(140)
+    model.stream_end(r.handle)
+    resp := ww_resp(r.handle)
+    testing.expect(resp != nil, "resp arrived")
+    ev := resp.events
+    bintype := ""
+    jsontype := ""
+    i := 0
+    for i < len(ev) {
+        if ev[i].kind == 0 && ev[i].event == "binary" {
+            bintype = ev[i].content_type
+        }
+        if ev[i].kind == 0 && ev[i].event == "text" && ev[i].content_type == "application/json" {
+            jsontype = ev[i].content_type
+        }
+        i = i + 1
+    }
+    testing.expect_streq(bintype, "application/octet-stream", "binary ctype")
+    testing.expect_streq(jsontype, "application/json", "json text ctype")
+    dump := ws_wait(f)
+    testing.expect(find(dump, "F 2 1 1 2 00ff") >= 0, "binary frame on wire: " + dump)
+    f.l.close()
+}

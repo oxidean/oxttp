@@ -1,0 +1,36 @@
+package websocket
+
+// PollWire — the ws view of the polling wrapper (WI-0021 P6): a Wire
+// whose read is all-or-nothing (stash + bounded inner reads under an
+// armed rcvtimo), so conn.read_message can be polled at frame
+// boundaries without losing partial bytes. Shares the PollRead core
+// with grpc's PollRW.
+import "github.com/oxidean/oxttp/core/http"
+
+struct PollWire {
+    inner: Wire,
+    poll_ms: int,
+    stash: []byte,
+}
+
+fn (p mut PollWire) read(b: []byte) -> [int, err] {
+    [r, e] = http.PollRead(p.inner, p.inner.rawfd(), p.poll_ms, p.stash, b)
+    p.stash = r.stash
+    return r.n, e
+}
+
+fn (p mut PollWire) write(b: []byte) -> [int, err] {
+    return p.inner.write(b)
+}
+
+fn (p mut PollWire) close() -> err {
+    return p.inner.close()
+}
+
+fn (p mut PollWire) rawfd() -> int {
+    return p.inner.rawfd()
+}
+
+fn (p mut PollWire) aswire() -> Wire {
+    return p
+}

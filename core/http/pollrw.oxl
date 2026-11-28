@@ -1,0 +1,159 @@
+package http
+
+// PollRW — an all-or-nothing polling read wrapper used by the
+// interactive stream workers (WI-0021 P6, ADR-0058). oxl has no
+// socket-poll primitive, and deadline-bounded reads normally lose
+// partial bytes on timeout — PollRW fixes that below the protocol
+// layers: read(b) fills b completely (stash first, then bounded inner
+// reads under SO_RCVTIMEO on `fd`) or returns the "pollrw: no data"
+// sentinel having delivered nothing — bytes pulled but not delivered
+// go back into the stash, so a poll timeout never corrupts a frame
+// boundary. The sentinel is a retry signal, not a connection failure;
+// real errors pass straight through.
+import "std/errors"
+
+import "std/io"
+
+extern fn set_rcvtimo_ms(fd: int, ms: int)
+
+extern fn now_ms() -> int
+
+// POLL_SENTINEL is the marker every poll-nodata error carries;
+// substring-matching works through wrapper prefixes (e.g. http2's
+// "truncated frame:").
+let POLL_SENTINEL = "pollrw: no data"
+
+fn poll_nodata() -> err {
+    return errors.new(POLL_SENTINEL)
+}
+
+// IsPollErr reports whether e (possibly wrapped — the sentinel is
+// interned, so errors.is matches it anywhere in the cause chain) is
+// the poll-nodata outcome — the worker's "no full frame within the
+// tick" retry signal.
+fn IsPollErr(e: err) -> bool {
+    return errors.is(e, poll_nodata())
+}
+
+// append_bytes concatenates b onto a.
+fn append_bytes(a: []byte, b: []byte) -> []byte {
+    i := 0
+    for i < len(b) {
+        a = push(a, b[i])
+        i = i + 1
+    }
+    return a
+}
+
+// poll_retry reports whether an inner error inside the poll window is
+// a timeout (retry): the budget can't fire early, so an error after
+// the deadline — or any timeout-text error — means "no data".
+fn poll_retry(e: err, deadline: int) -> bool {
+    if now_ms() >= deadline {
+        return true
+    }
+    m := errors.msg(e)
+    return find(m, "temporarily") >= 0 || find(m, "timed out") >= 0 || find(m, "timeout") >= 0 || find(m, "unavailable") >= 0
+}
+
+// PollOutcome is PollRead's result: n bytes delivered into b and the
+// updated stash (undelivered socket bytes in stream order).
+struct PollOutcome { n: int, stash: []byte }
+
+// PollRead is the shared all-or-nothing read used by PollRW and the
+// websocket PollWire: try to fill b fully from stash + bounded inner
+// reads; on shortfall append the freshly-read socket bytes to the
+// stash (chronological order — stash bytes are always older) and
+// return the sentinel. `stash` moves in and out by value — fields
+// can't be borrowed across packages.
+fn PollRead(inner: io.ReadWriter, fd: int, poll_ms: int, stash: []byte, b: []byte) -> [PollOutcome, err] {
+    out := PollOutcome{n: 0, stash: stash}
+    need := len(b)
+    if need == 0 {
+        return out, nil
+    }
+    extra := mkslice(byte, 0)
+    deadline := now_ms() + poll_ms
+    scratch := mkslice(byte, 16384)
+    for len(out.stash) + len(extra) < need {
+        rem := deadline - now_ms()
+        if rem <= 0 {
+            break
+        }
+        set_rcvtimo_ms(fd, rem)
+        n := need - len(out.stash) - len(extra)
+        if n > len(scratch) {
+            n = len(scratch)
+        }
+        [g, e] = inner.read(scratch[0:n])
+        if g > 0 {
+            i := 0
+            for i < g {
+                extra = push(extra, scratch[i])
+                i = i + 1
+            }
+            continue
+        }
+        if e != nil {
+            if poll_retry(e, deadline) {
+                break
+            }
+            out.stash = append_bytes(out.stash, extra)
+            return out, e
+        }
+        break
+    }
+    if len(out.stash) + len(extra) < need {
+        out.stash = append_bytes(out.stash, extra)
+        return out, poll_nodata()
+    }
+    // deliver: oldest stash bytes first, then the fresh reads
+    take := need
+    if take > len(out.stash) {
+        take = len(out.stash)
+    }
+    i := 0
+    for i < take {
+        b[i] = out.stash[i]
+        i = i + 1
+    }
+    out.stash = out.stash[take:len(out.stash)]
+    j := 0
+    for i < need {
+        b[i] = extra[j]
+        j = j + 1
+        i = i + 1
+    }
+    // any socket surplus past the fill goes back to the stash tail
+    for j < len(extra) {
+        out.stash = push(out.stash, extra[j])
+        j = j + 1
+    }
+    out.n = need
+    return out, nil
+}
+
+// PollRW wraps an io.ReadWriter (socket or tls.Conn) — grpc's conn.rw
+// view. poll_ms bounds each poll; fd is the socket rcvtimo arms on
+// (the raw socket for plaintext, the loopback inner fd for bridged
+// TLS — see bridge.oxl).
+struct PollRW {
+    inner: io.ReadWriter,
+    fd: int,
+    poll_ms: int,
+    stash: []byte,
+}
+
+fn (p mut PollRW) read(b: []byte) -> [int, err] {
+    [r, e] = PollRead(p.inner, p.fd, p.poll_ms, p.stash, b)
+    p.stash = r.stash
+    return r.n, e
+}
+
+fn (p mut PollRW) write(b: []byte) -> [int, err] {
+    return p.inner.write(b)
+}
+
+fn (p mut PollRW) asreadwriter() -> io.ReadWriter {
+    return p
+}

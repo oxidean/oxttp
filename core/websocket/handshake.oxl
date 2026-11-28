@@ -476,6 +476,64 @@ fn Dial(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_
     return dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
 }
 
+// DialInteractive is Dial for the worker-driven session (WI-0021 P6):
+// after the handshake the conn's wire is swapped for a PollWire so the
+// worker can poll reads without losing partial frames. For wss the
+// real socket is loopback-bridged first — TLS reads can't be polled
+// directly (sock_readn drops partial records on socket timeout), so
+// the bridge's record-atomic pump feeds the TLS inner socket complete
+// records only.
+fn DialInteractive(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    ve := ValidateSubprotocols(subs)
+    if ve != nil {
+        return badresult(ve)
+    }
+    if timeout_ms <= 0 {
+        timeout_ms = 10000
+    }
+    if max_frame <= 0 {
+        max_frame = 1048576
+    }
+    if max_message <= 0 {
+        max_message = 4194304
+    }
+    [raw, de] = http.DialOwnedTCP(u.host, u.port, timeout_ms)
+    if de != nil {
+        return badresult(de)
+    }
+    if u.secure {
+        [pair, be] = http.LoopbackPair(timeout_ms)
+        if be != nil {
+            raw.close()
+            return badresult(be)
+        }
+        dead := mkshared(0)
+        spawnBlocking http.BridgeIn(pair.relay, raw, dead)
+        spawnBlocking http.BridgeOut(pair.relay, raw, dead)
+        reqbox := new(req)
+        [tv, te] = http.WrapOwnedTLS(pair.inner, u.host, reqbox, timeout_ms)
+        if te != nil {
+            pair.inner.close()
+            raw.close()
+            return badresult(te)
+        }
+        [res, e2] = dial_finish(as_wire_tls(tv), u, extra, subs, timeout_ms, max_frame, max_message)
+        if e2 != nil {
+            return res, e2
+        }
+        pw := new(PollWire{inner: res.conn.wire, poll_ms: model.STREAM_POLL_MS, stash: mkslice(byte, 0)})
+        res.conn.wire = pw.aswire()
+        return res, nil
+    }
+    [res2, e3] = dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
+    if e3 != nil {
+        return res2, e3
+    }
+    pw2 := new(PollWire{inner: res2.conn.wire, poll_ms: model.STREAM_POLL_MS, stash: mkslice(byte, 0)})
+    res2.conn.wire = pw2.aswire()
+    return res2, nil
+}
+
 fn dial_finish(c: Wire, u: WsUrl, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
     [nonce, ne] = Nonce()
     if ne != nil {

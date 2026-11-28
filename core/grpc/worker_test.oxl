@@ -1,0 +1,109 @@
+package grpc
+
+// gRPC exchange-worker e2e tests (WI-0021 P6, acceptance A6/A7):
+// StreamOpen against the g2 fixture — live send/recv interleave
+// through the handle, ctl END (CloseSend + "Sending finished"), ctl
+// CANCEL (RST_STREAM, keeps arrived messages), and the protojson
+// refusal path.
+import "std/testing"
+
+import "github.com/oxidean/oxttp/core/model"
+
+// wk_resp waits out the worker's final response (bounded).
+fn wk_resp(h: own model.StreamHandle) -> own model.Resp {
+    i := 0
+    for i < 300 {
+        select {
+            r := recv(h.resp_ch) => { return r }
+            timeout(10) => { }
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+fn wk_titles(ev: []model.StreamEvent) -> str {
+    out := ""
+    i := 0
+    for i < len(ev) {
+        out = out + "|" + ev[i].title
+        i = i + 1
+    }
+    return out
+}
+
+fn test_worker_bidi() {
+    reply1 := "B " + r_hexframe(textmsg("r1"))
+    reply2 := "B " + r_hexframe(textmsg("r2"))
+    f := g2_start("H :status:200|content-type:application/grpc\nW\n" + reply1 + "\nW\n" + reply2 + "\nW\nT grpc-status:0")
+    o := g2_send(f.port, "test.SvcA.Bidi", "[{\"text\":\"a\"}]")
+    [h, e] = StreamOpen(o)
+    testing.expect(e == nil, "open: " + cerrs(e))
+    testing.expect(model.stream_send(h, "{\"text\":\"b\"}" as []byte, false), "send queued")
+    msleep(120)
+    model.stream_end(h)
+    resp := wk_resp(h)
+    testing.expect(resp != nil, "resp arrived")
+    testing.expect_eq(resp.grpc_code, 0, "code ok")
+    testing.expect_streq(resp.reason, "OK", "status name")
+    testing.expect(find(resp.body as str, "\"text\": \"r1\"") >= 0, "r1 decoded: " + (resp.body as str))
+    testing.expect(find(resp.body as str, "\"text\": \"r2\"") >= 0, "r2 decoded: " + (resp.body as str))
+    ev := resp.events
+    titles := wk_titles(ev)
+    testing.expect(find(titles, "Call started") >= 0, "started row: " + titles)
+    testing.expect(find(titles, "Sending finished") >= 0, "finished row: " + titles)
+    testing.expect(find(titles, "Call ended: OK") >= 0, "ended row: " + titles)
+    sent := 0
+    got := 0
+    i := 0
+    for i < len(ev) {
+        if ev[i].kind == 0 {
+            sent = sent + 1
+        }
+        if ev[i].kind == 1 {
+            got = got + 1
+        }
+        i = i + 1
+    }
+    testing.expect_eq(sent, 2, "two sent rows: " + titles)
+    testing.expect_eq(got, 2, "two received rows: " + titles)
+    dump := wait_cap(f)
+    testing.expect(find(dump, ":path: /test.SvcA/Bidi") >= 0, "path")
+    testing.expect(find(dump, "rst") < 0, "clean close, no rst: " + dump)
+    f.l.close()
+}
+
+fn test_worker_cancel() {
+    f := g2_start("H :status:200|content-type:application/grpc")
+    o := g2_send(f.port, "test.SvcA.Bidi", "")
+    [h, e] = StreamOpen(o)
+    testing.expect(e == nil, "open: " + cerrs(e))
+    testing.expect(model.stream_send(h, "{\"text\":\"x\"}" as []byte, false), "send queued")
+    msleep(80)
+    model.stream_cancel(h)
+    resp := wk_resp(h)
+    testing.expect(resp != nil, "resp arrived")
+    testing.expect_eq(resp.grpc_code, 1, "CANCELLED")
+    titles := wk_titles(resp.events)
+    testing.expect(find(titles, "Call ended: CANCELLED") >= 0, "ended row: " + titles)
+    dump := wait_cap(f)
+    testing.expect(find(dump, "rst") >= 0, "RST_STREAM sent: " + dump)
+    f.l.close()
+}
+
+fn test_worker_refusal() {
+    f := g2_start("H :status:200|content-type:application/grpc\nW\nT grpc-status:0")
+    o := g2_send(f.port, "test.SvcA.Bidi", "")
+    [h, e] = StreamOpen(o)
+    testing.expect(e == nil, "open: " + cerrs(e))
+    testing.expect(model.stream_send(h, "{definitely not json" as []byte, false), "send queued")
+    resp := wk_resp(h)
+    testing.expect(resp != nil, "resp arrived")
+    testing.expect_eq(resp.grpc_code, 0, "status ok despite refusal")
+    testing.expect(len(resp.stream_error) > 0, "refusal surfaced: " + resp.stream_error)
+    titles := wk_titles(resp.events)
+    testing.expect(find(titles, "Sending finished") >= 0, "sends close after refusal: " + titles)
+    dump := wait_cap(f)
+    testing.expect(find(dump, "rst") < 0, "no rst on refusal: " + dump)
+    f.l.close()
+}

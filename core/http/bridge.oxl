@@ -1,0 +1,126 @@
+package http
+
+// Loopback bridge for TLS-interactive streams (WI-0021 P6). TLS reads
+// can't be polled with SO_RCVTIMEO — sock_readn drops a partially
+// filled record on socket timeout and desyncs the cipher stream. The
+// bridge gives the TLS conn a private inner socket whose kernel buffer
+// only ever contains COMPLETE TLS records: the inbound pump parses
+// 5-byte record headers and writes each whole record in one shot, so
+// an armed rcvtimo on the inner fd can never split a record mid-fill.
+// Outbound bytes shuttle unframed. Both pumps are spawnBlocking tasks
+// (real threads) — they block on socket reads for the conn's life.
+import "std/errors"
+
+import "std/net"
+
+// LoopPair is one end of the loopback bridge: inner is the socket the
+// TLS conn reads/writes, relay is the pump side.
+struct LoopPair { inner: net.Conn, relay: net.Conn }
+
+// LoopbackPair builds a connected TCP pair on 127.0.0.1 — the
+// portable socketpair (throwaway listener + dial + accept).
+fn LoopbackPair(tmo_ms: int) -> [LoopPair, err] {
+    bad := LoopPair{inner: net.mkconn(0 - 1), relay: net.mkconn(0 - 1)}
+    [l, le] = net.listen(0)
+    if le != nil {
+        return bad, le
+    }
+    [c1, de] = DialOwnedTCP("127.0.0.1", l.port(), tmo_ms)
+    if de != nil {
+        l.close()
+        return bad, errors.wrap("loopback dial", de)
+    }
+    [c2, ae] = l.accept()
+    l.close()
+    if ae != nil {
+        c1.close()
+        return bad, errors.wrap("loopback accept", ae)
+    }
+    return LoopPair{inner: c1, relay: c2}, nil
+}
+
+// TLS_RECORD_CAP — 5-byte header + max plaintext 16384 + 256 bytes of
+// AEAD/padding overhead. A claimed record larger than this is bogus
+// and kills the bridge.
+let TLS_RECORD_CAP = 17408
+
+fn bridge_werr(dead: shared) {
+    sset(dead, 1)
+}
+
+// BridgeIn is the record-atomic inbound pump: real → relay. Reads
+// ciphertext off the real socket, accumulates complete TLS records,
+// and writes each record to the relay in one write call.
+fn BridgeIn(relay: net.Conn, real: net.Conn, dead: shared) {
+    buf := mkslice(byte, 0)
+    scratch := mkslice(byte, 16384)
+    for sget(dead) == 0 {
+        [n, e] = real.read(scratch)
+        if n > 0 {
+            i := 0
+            for i < n {
+                buf = push(buf, scratch[i])
+                i = i + 1
+            }
+        }
+        flush_ok := true
+        for len(buf) >= 5 {
+            rl := buf[3] * 256 + buf[4] + 5
+            if rl > TLS_RECORD_CAP {
+                flush_ok = false
+                break
+            }
+            if len(buf) < rl {
+                break
+            }
+            off := 0
+            for off < rl {
+                [w, we] = relay.write(buf[off:rl])
+                if we != nil || w <= 0 {
+                    flush_ok = false
+                    break
+                }
+                off = off + w
+            }
+            if !flush_ok {
+                break
+            }
+            buf = buf[rl:len(buf)]
+        }
+        if e != nil || n <= 0 || !flush_ok {
+            break
+        }
+    }
+    sset(dead, 1)
+    relay.close()
+    real.close()
+}
+
+// BridgeOut is the raw outbound pump: relay → real.
+fn BridgeOut(relay: net.Conn, real: net.Conn, dead: shared) {
+    scratch := mkslice(byte, 16384)
+    for sget(dead) == 0 {
+        [n, e] = relay.read(scratch)
+        if n > 0 {
+            off := 0
+            werr := false
+            for off < n {
+                [w, we] = real.write(scratch[off:n])
+                if we != nil || w <= 0 {
+                    werr = true
+                    break
+                }
+                off = off + w
+            }
+            if werr {
+                break
+            }
+        }
+        if e != nil || n <= 0 {
+            break
+        }
+    }
+    sset(dead, 1)
+    relay.close()
+    real.close()
+}
