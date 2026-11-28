@@ -1,0 +1,799 @@
+package grpc
+
+// H2 gRPC framing — a mirror of std/net/grpc over the owned transport
+// (WI-0021 P2, spec G5/G6/G7, C3/C5, ADR-0056). std's adapter is thin
+// framing over std/net/http2; the deltas here are the corpus behaviors
+// std cannot serve: caller :authority (pseudo-header + TLS SNI),
+// user-agent pass-through (D4), `-bin` metadata base64 (D5), and
+// grpc-timeout emitted only for connect-bounded calls — interactive
+// streams send no timeout header and read unbounded after connect (G5).
+// Payloads remain opaque serialized messages; protojson/reflection
+// live in core/proto + reflect.oxl.
+import "std/errors"
+
+import "std/net"
+
+import "std/net/http2"
+
+import "std/net/tls"
+
+import "std/strconv"
+
+import "std/sync"
+
+import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/model"
+
+import "github.com/oxidean/oxttp/core/http"
+
+import "github.com/oxidean/oxttp/shared/version"
+
+let MAX_MESSAGE_SIZE = 4194304
+
+let MAX_METADATA_SIZE = 8192
+
+let MAX_METADATA_FIELDS = 64
+
+let MAX_CONCURRENT_CALLS = 16
+
+let call_guard = sync.mutex()
+
+let active_calls = sync.counter()
+
+// The current H2 surface has no flow-control pump; cap each request
+// below the initial 65,535-byte send window until that transport API
+// is extended (deviation D3 — surfaced as an explicit send error).
+let MAX_OUTBOUND_BYTES = 60000
+
+// Metadata is one outgoing/incoming metadata pair.
+struct Metadata { name: str, value: str }
+
+// Status is the call's terminal gRPC status.
+struct Status { code: int, raw_code: int, message: str }
+
+// GRPCClient owns call-scoped dial configuration. One Begin per call
+// dials a dedicated H2 transport (G6 — nothing outlives a call).
+struct GRPCClient {
+    target: own GRPCTarget,
+    authority: str,
+    timeout_ms: int,
+    req: own model.Req,
+}
+
+// GRPCCall is one open RPC — the mirror of std/net/grpc's Call.
+struct GRPCCall {
+    conn: own http2.Conn,
+    stream_id: int,
+    tx_bytes: int,
+    rx: []byte,
+    response_headers: []Metadata,
+    response_trailers: []Metadata,
+    response_metadata_bytes: int,
+    response_metadata_fields: int,
+    status: Status,
+    got_status: bool,
+    finished: bool,
+    cancelled: bool,
+    send_closed: bool,
+    slot_owned: bool,
+    got_content_type: bool,
+}
+
+fn gerr(msg: str) -> err {
+    return errors.new("grpc: " + msg)
+}
+
+fn empty_status() -> Status {
+    return Status{code: 2, raw_code: 2, message: ""}
+}
+
+fn mkstatus(code: int, message: str) -> Status {
+    return Status{code: code, raw_code: code, message: message}
+}
+
+fn has_prefix(value: str, prefix: str) -> bool {
+    return len(value) >= len(prefix) && substr(value, 0, len(prefix)) == prefix
+}
+
+fn lwr(s: str) -> str {
+    b := s as []byte
+    out := mkslice(byte, len(s))
+    i := 0
+    for i < len(s) {
+        c := b[i]
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        out[i] = c
+        i = i + 1
+    }
+    return out as str
+}
+
+fn has_suffix(s: str, suffix: str) -> bool {
+    return len(s) >= len(suffix) && substr(s, len(s) - len(suffix), len(s)) == suffix
+}
+
+// split_authority returns the host part of a host[:port] authority —
+// the SNI/cert-name identity for the :authority override (G7).
+fn split_authority(authority: str) -> str {
+    i := find(authority, ":")
+    if i < 0 {
+        return authority
+    }
+    return substr(authority, 0, i)
+}
+
+// NewGRPCClient builds the call-scoped client. req carries the TLS
+// knobs (verify/ssl_min/ssl_max/cert_pem/key_pem); h2 is forced to
+// prior-knowledge ALPN since gRPC is h2-only. authority is the
+// collection grpc.authority override (G7) — "" → target authority.
+fn NewGRPCClient(target: GRPCTarget, req: model.Req, timeout_ms: int, authority: str) -> [own GRPCClient, err] {
+    if timeout_ms <= 0 {
+        return nil, gerr("timeout must be positive")
+    }
+    req.h2 = "prior"
+    owned := new(req)
+    if len(authority) == 0 {
+        authority = target.authority
+    }
+    return new(GRPCClient{target: new(target), authority: authority, timeout_ms: timeout_ms, req: owned}), nil
+}
+
+fn timeout_header(ms: int) -> str {
+    if ms <= 99999999 {
+        return itoa(ms) + "m"
+    }
+    seconds := ms / 1000
+    if ms % 1000 != 0 {
+        seconds = seconds + 1
+    }
+    if seconds <= 99999999 {
+        return itoa(seconds) + "S"
+    }
+    return "99999999H"
+}
+
+// metadata_error validates the outbound metadata block (C3): ≤64
+// fields, ≤8 KiB, valid h2 header-name charset after lowercasing, no
+// CR/LF values. Reserved wire keys (grpc-*, content-type, te) still
+// error — user-agent does not, it passes through (D4).
+fn metadata_error(metadata: []Metadata) -> err {
+    if len(metadata) > MAX_METADATA_FIELDS {
+        return gerr("metadata field count exceeds 64")
+    }
+    total := 0
+    i := 0
+    for i < len(metadata) {
+        m := metadata[i]
+        name := lwr(m.name)
+        if len(name) == 0 || len(name) > 128 {
+            return gerr("invalid metadata name")
+        }
+        j := 0
+        for j < len(name) {
+            c := byteat(name, j)
+            if !(c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 45 || c == 95 || c == 46) {
+                return gerr("metadata names must be lowercase ASCII")
+            }
+            j = j + 1
+        }
+        if has_prefix(name, "grpc-") || name == "content-type" || name == "te" {
+            return gerr("metadata name is reserved: " + name)
+        }
+        if find(m.value, "\r") >= 0 || find(m.value, "\n") >= 0 {
+            return gerr("metadata value contains CR/LF")
+        }
+        total = total + len(m.name) + len(m.value) + 32
+        if total > MAX_METADATA_SIZE {
+            return gerr("metadata exceeds 8KiB")
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+fn acquire_call_slot() -> bool {
+    sync.mlock(call_guard)
+    active := sync.cval(active_calls)
+    if active >= MAX_CONCURRENT_CALLS {
+        sync.munlock(call_guard)
+        return false
+    }
+    sync.cinc(active_calls)
+    sync.munlock(call_guard)
+    return true
+}
+
+fn release_call_slot() {
+    sync.mlock(call_guard)
+    if sync.cval(active_calls) > 0 {
+        sadd(active_calls, -1)
+    }
+    sync.munlock(call_guard)
+}
+
+// open_transport dials the target over the owned transport: plain TCP
+// via DialOwnedTCP, TLS via WrapOwnedTLS with the authority host as
+// SNI/cert identity (G7). h2 ALPN is mandatory on TLS (spec C1/D6 —
+// no h1 fallback).
+fn (client ref GRPCClient) open_transport() -> [own http2.Conn, err] {
+    host := split_authority(client.target.authority)
+    [port, pe] = strconv.atoi(substr(client.target.authority, len(host) + 1, len(client.target.authority)))
+    if pe != nil {
+        return nil, gerr("invalid target port")
+    }
+    tmo := client.timeout_ms
+    [raw, de] = http.DialOwnedTCP(host, port, tmo)
+    if de != nil {
+        return nil, de
+    }
+    if !client.target.tls {
+        socket := new(raw)
+        [c, ce] = http2.new_conn_timeout(socket.asreadwriter(), socket.rawfd(), tmo)
+        if ce != nil {
+            socket.close()
+            return nil, ce
+        }
+        c.closer = socket.ascloser()
+        return c, nil
+    }
+    sni := split_authority(client.authority)
+    [tv, te] = http.WrapOwnedTLS(raw, sni, client.req, tmo)
+    if te != nil {
+        return nil, te
+    }
+    secure := new(tv)
+    if secure.negotiated_alpn() != "h2" {
+        secure.close()
+        return nil, gerr("TLS peer did not negotiate HTTP/2")
+    }
+    [c2, ce2] = http2.new_conn_timeout(secure.asreadwriter(), secure.rawfd(), tmo)
+    if ce2 != nil {
+        secure.close()
+        return nil, ce2
+    }
+    c2.closer = secure.ascloser()
+    return c2, nil
+}
+
+// Begin starts an RPC. interactive = true marks a caller-held stream
+// (client/bidi): no grpc-timeout header and no read deadline after
+// connect (G5); false = connect+unary budget on the whole exchange.
+fn (client ref GRPCClient) Begin(path: str, metadata: []Metadata, interactive: bool) -> [own GRPCCall, err] {
+    if len(path) < 2 || byteat(path, 0) != 47 || find(path, "?") >= 0 || find(path, "#") >= 0 || find(path, "\r") >= 0 || find(path, "\n") >= 0 {
+        return nil, gerr("method path must be /service/method")
+    }
+    i := 0
+    for i < len(path) {
+        b := byteat(path, i)
+        if b <= 32 || b == 127 {
+            return nil, gerr("method path must be /service/method")
+        }
+        i = i + 1
+    }
+    me := metadata_error(metadata)
+    if me != nil {
+        return nil, me
+    }
+    if !acquire_call_slot() {
+        return nil, gerr("concurrent call limit of 16 reached")
+    }
+    [conn, de] = client.open_transport()
+    if de != nil {
+        release_call_slot()
+        return nil, errors.wrap("grpc: dial", de)
+    }
+    if interactive {
+        conn.deadline_ms = 0
+    }
+    scheme := "http"
+    if client.target.tls {
+        scheme = "https"
+    }
+    user_agent := "oxttp/" + version.get()
+    headers := mkslice(http2.Header, 0)
+    headers = push(headers, http2.Header{name: ":method", value: "POST"})
+    headers = push(headers, http2.Header{name: ":scheme", value: scheme})
+    headers = push(headers, http2.Header{name: ":path", value: path})
+    headers = push(headers, http2.Header{name: ":authority", value: client.authority})
+    headers = push(headers, http2.Header{name: "content-type", value: "application/grpc"})
+    headers = push(headers, http2.Header{name: "te", value: "trailers"})
+    if !interactive {
+        headers = push(headers, http2.Header{name: "grpc-timeout", value: timeout_header(client.timeout_ms)})
+    }
+    i = 0
+    for i < len(metadata) {
+        name := lwr(metadata[i].name)
+        value := metadata[i].value
+        if name == "user-agent" {
+            user_agent = value
+        } else {
+            if has_suffix(name, "-bin") {
+                value = base64.encode(value as []byte)
+            }
+            headers = push(headers, http2.Header{name: name, value: value})
+        }
+        i = i + 1
+    }
+    headers = push(headers, http2.Header{name: "user-agent", value: user_agent})
+    [id, oe] = conn.open_stream(headers, false)
+    if oe != nil {
+        conn.close()
+        release_call_slot()
+        return nil, errors.wrap("grpc: open RPC stream", oe)
+    }
+    return new(GRPCCall{conn: conn, stream_id: id, tx_bytes: 0, rx: mkslice(byte, 0), response_headers: mkslice(Metadata, 0), response_trailers: mkslice(Metadata, 0), response_metadata_bytes: 0, response_metadata_fields: 0, status: empty_status(), got_status: false, finished: false, cancelled: false, send_closed: false, slot_owned: true, got_content_type: false}), nil
+}
+
+fn append_bytes(dst: []byte, src: []byte) -> []byte {
+    out := dst
+    i := 0
+    for i < len(src) {
+        out = push(out, src[i])
+        i = i + 1
+    }
+    return out
+}
+
+fn message_frame(message: []byte) -> [[]byte, err] {
+    if len(message) > MAX_MESSAGE_SIZE {
+        return mkslice(byte, 0), gerr("message exceeds 4MiB limit")
+    }
+    frame := mkslice(byte, len(message) + 5)
+    frame[0] = 0
+    frame[1] = len(message) / 16777216 % 256
+    frame[2] = len(message) / 65536 % 256
+    frame[3] = len(message) / 256 % 256
+    frame[4] = len(message) % 256
+    i := 0
+    for i < len(message) {
+        frame[i + 5] = message[i]
+        i = i + 1
+    }
+    return frame, nil
+}
+
+fn deadline_error(e: err) -> bool {
+    message := errors.msg(e)
+    return find(message, "deadline") >= 0 || find(message, "timeout") >= 0
+}
+
+fn (call mut GRPCCall) fail_send(operation: str, cause: err) -> err {
+    if deadline_error(cause) {
+        call.status = mkstatus(4, "deadline exceeded")
+    } else {
+        call.status = mkstatus(14, "request write failed")
+    }
+    call.finished = true
+    call.cancelled = true
+    call.conn.cancel_stream(call.stream_id)
+    return errors.wrap("grpc: " + operation, cause)
+}
+
+// SendMessage writes one uncompressed payload. Outbound frames per
+// call are capped at 60,000 bytes — the explicit D3 send error.
+fn (call mut GRPCCall) SendMessage(message: []byte) -> err {
+    if call.finished || call.cancelled || call.send_closed {
+        return gerr("RPC is already finished")
+    }
+    [frame, fe] = message_frame(message)
+    if fe != nil {
+        return fe
+    }
+    limit := MAX_OUTBOUND_BYTES
+    if call.conn.peer_initial_window < limit {
+        limit = call.conn.peer_initial_window
+    }
+    stream_index := http2.stream_index(call.conn, call.stream_id)
+    if stream_index < 0 {
+        return gerr("HTTP/2 stream is not available")
+    }
+    available := call.conn.conn_send_window
+    if call.conn.streams[stream_index].send_window < available {
+        available = call.conn.streams[stream_index].send_window
+    }
+    if call.tx_bytes + len(frame) > limit {
+        return gerr("outbound stream exceeds 60000-byte HTTP/2 window budget")
+    }
+    if len(frame) > available {
+        return gerr("outbound message exceeds current HTTP/2 flow-control window")
+    }
+    pos := 0
+    for pos < len(frame) {
+        end := pos + 16384
+        if end > len(frame) {
+            end = len(frame)
+        }
+        e := call.conn.send_data(call.stream_id, frame[pos:end], false)
+        if e != nil {
+            return call.fail_send("send message", e)
+        }
+        pos = end
+    }
+    call.tx_bytes = call.tx_bytes + len(frame)
+    return nil
+}
+
+// CloseSend half-closes the request side after its last message.
+fn (call mut GRPCCall) CloseSend() -> err {
+    if call.finished || call.cancelled || call.send_closed {
+        return gerr("RPC is already finished")
+    }
+    e := call.conn.send_data(call.stream_id, mkslice(byte, 0), true)
+    if e != nil {
+        return call.fail_send("close send side", e)
+    }
+    call.send_closed = true
+    return nil
+}
+
+fn hex_value(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    return -1
+}
+
+fn decode_grpc_message(value: str) -> [str, err] {
+    out := mkslice(byte, 0)
+    i := 0
+    for i < len(value) {
+        c := byteat(value, i)
+        if c == 37 {
+            if i + 2 >= len(value) {
+                return "", gerr("malformed grpc-message escape")
+            }
+            hi := hex_value(byteat(value, i + 1))
+            lo := hex_value(byteat(value, i + 2))
+            if hi < 0 || lo < 0 {
+                return "", gerr("malformed grpc-message escape")
+            }
+            out = push(out, hi * 16 + lo)
+            i = i + 3
+        } else {
+            out = push(out, c)
+            i = i + 1
+        }
+    }
+    return out as str, nil
+}
+
+fn grpc_content_type(value: str) -> bool {
+    prefix := "application/grpc"
+    if len(value) < len(prefix) {
+        return false
+    }
+    i := 0
+    for i < len(prefix) {
+        ch := byteat(value, i)
+        if ch >= 65 && ch <= 90 {
+            ch = ch + 32
+        }
+        if ch != byteat(prefix, i) {
+            return false
+        }
+        i = i + 1
+    }
+    return len(value) == len(prefix) || byteat(value, len(prefix)) == 43 || byteat(value, len(prefix)) == 59
+}
+
+fn interim_response(headers: []http2.Header) -> bool {
+    status_count := 0
+    status_code := 0
+    status_valid := false
+    i := 0
+    for i < len(headers) {
+        if headers[i].name == ":status" {
+            status_count = status_count + 1
+            [code, e] = strconv.atoi(headers[i].value)
+            if e == nil {
+                status_code = code
+                status_valid = true
+            }
+        }
+        i = i + 1
+    }
+    return status_count == 1 && status_valid && status_code >= 100 && status_code < 200 && status_code != 101
+}
+
+fn grpc_status_for_http(code: int) -> int {
+    if code == 400 {
+        return 13
+    }
+    if code == 401 {
+        return 16
+    }
+    if code == 403 {
+        return 7
+    }
+    if code == 404 {
+        return 12
+    }
+    if code == 429 || code == 502 || code == 503 || code == 504 {
+        return 14
+    }
+    return 2
+}
+
+fn (call mut GRPCCall) capture_headers(headers: []http2.Header, trailers: bool) -> err {
+    metadata := mkslice(Metadata, 0)
+    total := 0
+    http_status := 0
+    content_type_seen := call.got_content_type
+    content_type_valid := false
+    i := 0
+    for i < len(headers) {
+        h := headers[i]
+        if h.name == ":status" {
+            [code, se] = strconv.atoi(h.value)
+            if se != nil {
+                return gerr("invalid HTTP status")
+            }
+            http_status = code
+        } else if h.name == "content-type" {
+            content_type_seen = true
+            content_type_valid = grpc_content_type(h.value)
+        } else if h.name == "grpc-status" {
+            if len(h.value) < 1 || len(h.value) > 3 {
+                return gerr("invalid grpc-status")
+            }
+            digits := true
+            j := 0
+            for j < len(h.value) {
+                b := byteat(h.value, j)
+                if b < 48 || b > 57 {
+                    digits = false
+                }
+                j = j + 1
+            }
+            if !digits {
+                return gerr("invalid grpc-status")
+            }
+            [code, ce] = strconv.atoi(h.value)
+            if ce != nil || code < 0 {
+                return gerr("invalid grpc-status")
+            }
+            call.status = Status{code: code, raw_code: code, message: call.status.message}
+            if code > 16 {
+                call.status.code = 2
+            }
+            call.got_status = true
+        } else if h.name == "grpc-message" {
+            [message, me] = decode_grpc_message(h.value)
+            if me != nil {
+                return me
+            }
+            call.status.message = message
+        } else if h.name == "grpc-encoding" && h.value != "" && h.value != "identity" {
+            call.status = mkstatus(12, "compressed gRPC messages are unsupported")
+            call.got_status = true
+            call.cancelled = true
+            call.conn.cancel_stream(call.stream_id)
+            return gerr("compressed messages are unsupported")
+        }
+        total = total + len(h.name) + len(h.value) + 32
+        if call.response_metadata_bytes + total > MAX_METADATA_SIZE {
+            return gerr("response metadata exceeds 8KiB")
+        }
+        if h.name != ":status" && h.name != "content-type" && h.name != "grpc-encoding" && h.name != "grpc-accept-encoding" && h.name != "grpc-status" && h.name != "grpc-message" {
+            if call.response_metadata_fields + len(metadata) >= MAX_METADATA_FIELDS {
+                return gerr("response metadata exceeds 64 fields")
+            }
+            metadata = push(metadata, Metadata{name: h.name, value: h.value})
+        }
+        i = i + 1
+    }
+    if !trailers {
+        if http_status != 200 {
+            call.status = mkstatus(grpc_status_for_http(http_status), "HTTP status " + itoa(http_status))
+            call.got_status = true
+            call.finished = true
+            return gerr("HTTP status " + itoa(http_status))
+        }
+        if !content_type_seen || !content_type_valid {
+            call.status = mkstatus(13, "invalid gRPC content-type")
+            call.finished = true
+            return gerr("response is not application/grpc")
+        }
+        call.got_content_type = true
+    } else if !call.got_content_type {
+        call.status = mkstatus(13, "missing gRPC content-type")
+        call.finished = true
+        return gerr("response is missing application/grpc content-type")
+    }
+    call.response_metadata_bytes = call.response_metadata_bytes + total
+    call.response_metadata_fields = call.response_metadata_fields + len(metadata)
+    if trailers {
+        call.response_trailers = metadata
+        if !call.got_status {
+            return gerr("response trailers lack grpc-status")
+        }
+        call.finished = true
+    } else {
+        call.response_headers = metadata
+    }
+    return nil
+}
+
+fn (call mut GRPCCall) read_until_event() -> err {
+    for !call.finished {
+        [event, ee] = call.conn.next_event()
+        if ee != nil {
+            call.finished = true
+            if deadline_error(ee) {
+                call.status = mkstatus(4, "deadline exceeded")
+            }
+            return errors.wrap("grpc: receive", ee)
+        }
+        if event.kind == 7 {
+            if event.last_stream_id < call.stream_id {
+                call.status = mkstatus(14, "peer did not process RPC stream")
+                call.finished = true
+                return gerr("peer did not process RPC stream")
+            }
+            continue
+        }
+        if event.stream_id != call.stream_id {
+            return gerr("unexpected HTTP/2 stream event")
+        }
+        if event.kind == 3 {
+            call.status = mkstatus(14, "HTTP/2 stream reset")
+            call.finished = true
+            return gerr("RPC stream reset")
+        } else if event.kind == 1 {
+            if !event.trailers && interim_response(event.headers) {
+                continue
+            }
+            e := call.capture_headers(event.headers, event.trailers)
+            if e != nil {
+                if !call.finished {
+                    call.finished = true
+                    if !call.cancelled {
+                        call.status = mkstatus(13, errors.msg(e))
+                        call.cancelled = true
+                        call.conn.cancel_stream(call.stream_id)
+                    }
+                }
+                return e
+            }
+            if !event.trailers && (event.flags & 1) != 0 {
+                if !call.got_status {
+                    call.finished = true
+                    call.status = mkstatus(13, "response ended without grpc-status")
+                    return gerr("response ended without grpc-status")
+                }
+                call.finished = true
+            }
+        } else if event.kind == 0 {
+            if len(call.rx) + len(event.payload) > MAX_MESSAGE_SIZE + 5 + 16384 {
+                call.status = mkstatus(8, "gRPC message exceeds 4MiB limit")
+                call.conn.cancel_stream(call.stream_id)
+                call.finished = true
+                return gerr("message exceeds 4MiB limit")
+            }
+            call.rx = append_bytes(call.rx, event.payload)
+            if event.flow_bytes > 0 {
+                ae := call.conn.ack_data(call.stream_id, event.flow_bytes)
+                if ae != nil {
+                    return errors.wrap("grpc: acknowledge response data", ae)
+                }
+            }
+            if (event.flags & 1) != 0 {
+                if !call.got_status {
+                    call.finished = true
+                    call.status = mkstatus(13, "response ended without grpc-status")
+                    return gerr("response ended without grpc-status")
+                }
+                call.finished = true
+            }
+            return nil
+        }
+    }
+    return nil
+}
+
+// ReceiveMessage returns a protobuf payload, EOF after OK trailers,
+// or a status error. The 5-byte prefix and payload bound at 4MiB + 5.
+fn (call mut GRPCCall) ReceiveMessage() -> [[]byte, err] {
+    for true {
+        if len(call.rx) >= 5 {
+            compressed := call.rx[0]
+            size := call.rx[1] * 16777216 + call.rx[2] * 65536 + call.rx[3] * 256 + call.rx[4]
+            if compressed != 0 {
+                call.status = mkstatus(12, "compressed gRPC messages are unsupported")
+                call.conn.cancel_stream(call.stream_id)
+                call.finished = true
+                return mkslice(byte, 0), gerr("compressed messages are unsupported")
+            }
+            if size > MAX_MESSAGE_SIZE {
+                call.status = mkstatus(8, "gRPC message exceeds 4MiB limit")
+                call.conn.cancel_stream(call.stream_id)
+                call.finished = true
+                return mkslice(byte, 0), gerr("message exceeds 4MiB limit")
+            }
+            if len(call.rx) >= size + 5 {
+                message := call.rx[5:size + 5]
+                call.rx = call.rx[size + 5:len(call.rx)]
+                return message, nil
+            }
+        }
+        if call.finished {
+            if call.got_status && call.status.code != 0 {
+                return mkslice(byte, 0), gerr("status " + itoa(call.status.code) + ": " + call.status.message)
+            }
+            if len(call.rx) > 0 {
+                call.status = mkstatus(13, "truncated gRPC message frame")
+                return mkslice(byte, 0), gerr("truncated message frame")
+            }
+            if call.got_status {
+                return mkslice(byte, 0), errors.new("EOF")
+            }
+            return mkslice(byte, 0), gerr("RPC ended without status")
+        }
+        e := call.read_until_event()
+        if e != nil {
+            return mkslice(byte, 0), e
+        }
+    }
+}
+
+fn (call mut GRPCCall) Cancel() -> err {
+    if call.finished || call.cancelled {
+        return nil
+    }
+    e := call.conn.cancel_stream(call.stream_id)
+    call.cancelled = true
+    call.finished = true
+    call.status = mkstatus(1, "cancelled")
+    return e
+}
+
+fn (call mut GRPCCall) Close() -> err {
+    if !call.finished && !call.cancelled {
+        call.Cancel()
+    }
+    if call.slot_owned {
+        call.slot_owned = false
+        release_call_slot()
+    }
+    return call.conn.close()
+}
+
+fn (call ref GRPCCall) GetStatus() -> Status {
+    return call.status
+}
+
+fn (call ref GRPCCall) Headers() -> []Metadata {
+    return call.response_headers
+}
+
+fn (call ref GRPCCall) Trailers() -> []Metadata {
+    return call.response_trailers
+}
+
+// frame_decode validates and extracts one complete, uncompressed
+// envelope — exposed for the client/tests.
+fn FrameDecode(frame: []byte) -> [[]byte, err] {
+    if len(frame) < 5 {
+        return mkslice(byte, 0), gerr("truncated 5-byte message header")
+    }
+    if frame[0] != 0 {
+        return mkslice(byte, 0), gerr("compressed messages are unsupported")
+    }
+    size := frame[1] * 16777216 + frame[2] * 65536 + frame[3] * 256 + frame[4]
+    if size > MAX_MESSAGE_SIZE {
+        return mkslice(byte, 0), gerr("message exceeds 4MiB limit")
+    }
+    if len(frame) != size + 5 {
+        return mkslice(byte, 0), gerr("frame length does not match 5-byte header")
+    }
+    return frame[5:len(frame)], nil
+}

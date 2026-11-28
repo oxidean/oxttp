@@ -326,6 +326,19 @@ fn dial_h1(host: str, port: int, tmo_ms: int) -> [net.Conn, err] {
     return net.mkconn(fd), nil
 }
 
+// DialOwnedTCP exposes the non-suspending dial to sibling protocol
+// packages (core/grpc, core/websocket — ADR-0056 mirrors) so the
+// socket externs stay declared exactly once, here.
+fn DialOwnedTCP(host: str, port: int, tmo_ms: int) -> [net.Conn, err] {
+    return dial_h1(host, port, tmo_ms)
+}
+
+// WrapOwnedTLS exposes tls_wrap the same way — server_name doubles as
+// the SNI and hostname-check identity (the grpc :authority override).
+fn WrapOwnedTLS(c: net.Conn, server_name: str, req: ref model.Req, tmo_ms: int) -> [tls.Conn, err] {
+    return tls_wrap(c, server_name, req, tmo_ms)
+}
+
 // roundtrip performs one request/response exchange on a fresh
 // connection and fills the stage timings on the way out.
 fn (t H1) roundtrip(req: ref model.Req, cap: mut model.Hop) -> [model.Resp, err] {
