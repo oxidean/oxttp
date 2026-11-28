@@ -34,7 +34,7 @@ fn ww_titles(ev: []model.StreamEvent) -> str {
 fn ww_open(port: int) -> StreamOpenResult {
     [u, ue] = ParseWsUrl("ws://127.0.0.1:" + itoa(port) + "/chat")
     testing.expect(ue == nil, "url parse")
-    [r, e] = StreamOpen(u, ws_req(), "", nil, 30000, 0, 0)
+    [r, e] = StreamOpen(u, new(ws_req()), "", nil, 30000, 0, 0)
     testing.expect(e == nil, "open: " + errstr(e))
     return r
 }
@@ -53,7 +53,7 @@ fn test_ws_worker_echo() {
     model.stream_end(r.handle)
     resp := ww_resp(r.handle)
     testing.expect(resp != nil, "resp arrived")
-    testing.expect_eq(resp.status, 101, "upgrade status")
+    testing.expect_eq(resp.status, 1000, "close code (W7)")
     testing.expect_streq(resp.version, "WebSocket", "proto token")
     ev := resp.events
     titles := ww_titles(ev)

@@ -129,12 +129,12 @@ fn split_authority(authority: str) -> str {
 // knobs (verify/ssl_min/ssl_max/cert_pem/key_pem); h2 is forced to
 // prior-knowledge ALPN since gRPC is h2-only. authority is the
 // collection grpc.authority override (G7) — "" → target authority.
-fn NewGRPCClient(target: GRPCTarget, req: model.Req, timeout_ms: int, authority: str) -> [own GRPCClient, err] {
+fn NewGRPCClient(target: GRPCTarget, req: own model.Req, timeout_ms: int, authority: str) -> [own GRPCClient, err] {
     if timeout_ms <= 0 {
         return nil, gerr("timeout must be positive")
     }
     req.h2 = "prior"
-    owned := new(req)
+    owned := req
     if len(authority) == 0 {
         authority = target.authority
     }

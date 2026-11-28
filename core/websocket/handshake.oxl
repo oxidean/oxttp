@@ -483,7 +483,7 @@ fn Dial(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_
 // directly (sock_readn drops partial records on socket timeout), so
 // the bridge's record-atomic pump feeds the TLS inner socket complete
 // records only.
-fn DialInteractive(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+fn DialInteractive(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
     ve := ValidateSubprotocols(subs)
     if ve != nil {
         return badresult(ve)
@@ -510,8 +510,7 @@ fn DialInteractive(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms
         dead := mkshared(0)
         spawnBlocking http.BridgeIn(pair.relay, raw, dead)
         spawnBlocking http.BridgeOut(pair.relay, raw, dead)
-        reqbox := new(req)
-        [tv, te] = http.WrapOwnedTLS(pair.inner, u.host, reqbox, timeout_ms)
+        [tv, te] = http.WrapOwnedTLS(pair.inner, u.host, req, timeout_ms)
         if te != nil {
             pair.inner.close()
             raw.close()

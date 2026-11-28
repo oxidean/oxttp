@@ -21,7 +21,7 @@ struct StreamOpenResult {
 
 // StreamOpen dials and spawns the exchange worker. Interactive ws
 // traffic — send while receiving — goes through the handle.
-fn StreamOpen(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [StreamOpenResult, err] {
+fn StreamOpen(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [StreamOpenResult, err] {
     bad := StreamOpenResult{handle: nil, header: "", protocol: ""}
     [res, e] = DialInteractive(u, req, extra, subs, timeout_ms, max_frame, max_message)
     if e != nil {
@@ -64,7 +64,8 @@ fn ws_frame_type(binary: bool) -> str {
 // "HTTP/1.1 101 Switching Protocols".
 struct HeadStatus { code: int, reason: str }
 
-fn head_status(header: str) -> HeadStatus {
+// ParseHeadStatus is exported for the TUI's W8 rejected-upgrade render.
+fn ParseHeadStatus(header: str) -> HeadStatus {
     e := find(header, "\r\n")
     if e < 0 {
         e = len(header)
@@ -103,8 +104,9 @@ fn atoi_or(s: str, d: int) -> int {
     return v
 }
 
-// head_headers splits the upgrade head's header lines into rows.
-fn head_headers(header: str) -> []model.Header {
+// ParseHeadHeaders splits the upgrade head's header lines into rows —
+// exported for the TUI's W8 rejected-upgrade render.
+fn ParseHeadHeaders(header: str) -> []model.Header {
     let out: []model.Header = nil
     start := find(header, "\r\n")
     if start < 0 {
@@ -238,10 +240,12 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
     log.push_event(model.StreamEvent{at_ms: now_ms(), kind: kind, title: title, body: nil, content_type: "", event: "", id: ""})
     sset(state, model.STREAM_ENDED)
     resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: stream_error, trailers: nil, grpc_code: 0}
-    hs := head_status(header)
-    resp.status = hs.code
-    resp.reason = hs.reason
-    resp.headers = head_headers(header)
+    hs := ParseHeadStatus(header)
+    // W7: the exchange's status line is the close code/reason — the
+    // upgrade head's 101 stays visible through the headers rows.
+    resp.status = ws_code
+    resp.reason = ws_reason
+    resp.headers = ParseHeadHeaders(header)
     resp.events = new(log.events)
     send(resp_ch, new(resp))
     close(evt_ch)

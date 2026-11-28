@@ -350,7 +350,7 @@ fn g2_req() -> model.Req {
 }
 
 fn g2_client(port: int, authority: str) -> own GRPCClient {
-    [c, e] = NewGRPCClient(g2_target(port), g2_req(), 30000, authority)
+    [c, e] = NewGRPCClient(g2_target(port), new(g2_req()), 30000, authority)
     testing.expect(e == nil, "client build")
     return c
 }

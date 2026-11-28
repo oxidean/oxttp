@@ -120,7 +120,7 @@ fn rf_fd_plain(name: str, pkg: str, dep: str) -> []byte {
 }
 
 fn r_client(port: int) -> own GRPCClient {
-    [c, e] = NewGRPCClient(g2_target(port), g2_req(), 30000, "")
+    [c, e] = NewGRPCClient(g2_target(port), new(g2_req()), 30000, "")
     testing.expect(e == nil, "client")
     return c
 }

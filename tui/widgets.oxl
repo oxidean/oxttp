@@ -647,19 +647,18 @@ fn parent_of(nodes: []TreeNode, i: int) -> int {
 fn new_text_view(text: str) -> TextView {
     v := TextView{lines: mkslice(str, 0), cx: 0, cy: 0, top: 0,
         anchor_x: -1, anchor_y: -1, search: "", search_hits: mkslice(int, 0), search_idx: 0}
-    // split on \n
-    cur := ""
+    // split on \n — slice each line once; byte-wise concat is O(n²)
+    // and hangs on large single-line bodies.
+    start := 0
     i := 0
     for i < len(text) {
         if byteat(text, i) == 10 {
-            v.lines = push(v.lines, cur)
-            cur = ""
-        } else {
-            cur = cur + substr(text, i, i + 1)
+            v.lines = push(v.lines, substr(text, start, i))
+            start = i + 1
         }
         i = i + 1
     }
-    v.lines = push(v.lines, cur)
+    v.lines = push(v.lines, substr(text, start, len(text)))
     return v
 }
 

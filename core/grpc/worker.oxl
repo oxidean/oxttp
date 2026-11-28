@@ -27,6 +27,7 @@ fn StreamOpen(o: ref GRPCSend) -> [own model.StreamHandle, err] {
     if timeout <= 0 {
         timeout = 5000
     }
+    req_headers := o.req.headers
     [client, ce] = NewGRPCClient(target, o.req, timeout, o.authority)
     if ce != nil {
         return nil, ce
@@ -47,7 +48,7 @@ fn StreamOpen(o: ref GRPCSend) -> [own model.StreamHandle, err] {
     if pe != nil {
         return nil, pe
     }
-    [md_out, oe] = outgoing_metadata(o.req.headers)
+    [md_out, oe] = outgoing_metadata(req_headers)
     if oe != nil {
         return nil, oe
     }

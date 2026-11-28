@@ -1,0 +1,145 @@
+package grpc
+
+// grpcurl export (WI-0021 P7/P8, corpus §7.7, spec G10): assembles
+// the equivalent grpcurl invocation for a gRPC request. Shared by the
+// TUI export dialog and run-mode --export; the unix flag reports the
+// AF_UNIX deviation so callers can show the note while still emitting
+// a command line grpcurl itself would accept.
+import "github.com/oxidean/oxttp/core/model"
+
+struct GrpcurlResult { text: str, unix: bool }
+
+// gq quotes a shell word: bare when safe, single-quoted with the
+// '\'' escape otherwise.
+fn gq(s: str) -> str {
+    ok := len(s) > 0
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 47 || c == 58 || c == 44 || c == 61 || c == 64 || c == 43) {
+            ok = false
+        }
+        i = i + 1
+    }
+    if ok {
+        return s
+    }
+    out := "'"
+    i = 0
+    for i < len(s) {
+        if byteat(s, i) == 39 {
+            out = out + "'\\''"
+        } else {
+            out = out + substr(s, i, i + 1)
+        }
+        i = i + 1
+    }
+    return out + "'"
+}
+
+// gabs absolutizes a proto path against the collection root.
+fn gabs(p: str, root: str) -> str {
+    if len(p) > 0 && byteat(p, 0) == 47 {
+        return p
+    }
+    if len(root) == 0 {
+        return p
+    }
+    return root + "/" + p
+}
+
+// Export builds the grpcurl command per the §7.7 matrix. url is the
+// request address verbatim — unresolved-$VAR text passes through.
+// headers are the ENABLED metadata rows as they go on the wire.
+// timeout_ms <= 0 omits -max-time. verify "no" emits -insecure.
+// ca/cert/key are path strings ("" when unset).
+fn Export(url: str, method: str, message: str, authority: str, headers: []model.Header, timeout_ms: int, verify: str, ca: str, cert: str, key: str, proto_files: []str, proto_paths: []str, root: str) -> GrpcurlResult {
+    r := GrpcurlResult{text: "grpcurl", unix: false}
+    addr := url
+    url_is_unix := has_prefix(url, "unix:")
+    if url_is_unix {
+        // grpcurl -unix <socket>: oxttp can't dial it (deviation D2)
+        // but the emitted command is still valid for grpcurl.
+        r.unix = true
+        sock := substr(url, 5, len(url))
+        if has_prefix(sock, "//") {
+            sock = substr(sock, 2, len(sock))
+        }
+        r.text = r.text + " -unix " + gq(sock)
+        addr = sock
+    } else {
+        tls := true
+        if has_prefix(url, "grpc://") || has_prefix(url, "http://") {
+            tls = false
+            addr = substr(url, 7, len(url))
+        } else if has_prefix(url, "grpcs://") || has_prefix(url, "https://") {
+            addr = substr(url, 8, len(url))
+        } else {
+            // scheme-less: loopback/unspecified is plaintext, other
+            // hosts assume TLS (upstream export rule).
+            host := url
+            ci := find(host, ":")
+            if ci >= 0 {
+                host = substr(host, 0, ci)
+            }
+            tls = !is_loopback(host)
+        }
+        if tls {
+            if verify == "no" {
+                r.text = r.text + " -insecure"
+            }
+        } else {
+            r.text = r.text + " -plaintext"
+        }
+        if len(ca) > 0 {
+            r.text = r.text + " -cacert " + gq(ca)
+        }
+        if len(cert) > 0 {
+            r.text = r.text + " -cert " + gq(cert)
+        }
+        if len(key) > 0 {
+            r.text = r.text + " -key " + gq(key)
+        }
+    }
+    if len(authority) > 0 {
+        r.text = r.text + " -authority " + gq(authority)
+    }
+    i := 0
+    for i < len(headers) {
+        h := headers[i]
+        r.text = r.text + " -H " + gq(h.name + ": " + h.value)
+        i = i + 1
+    }
+    if len(message) > 0 {
+        r.text = r.text + " -d " + gq(message)
+    }
+    if timeout_ms > 0 {
+        r.text = r.text + " -max-time " + itoa((timeout_ms + 999) / 1000)
+    }
+    i = 0
+    for i < len(proto_paths) {
+        if len(proto_paths[i]) > 0 {
+            r.text = r.text + " -import-path " + gq(gabs(proto_paths[i], root))
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(proto_files) {
+        f := proto_files[i]
+        if len(f) == 0 {
+            i = i + 1
+            continue
+        }
+        flag := " -proto "
+        if has_suffix(f, ".protoset") || has_suffix(f, ".pb") {
+            flag = " -protoset "
+        }
+        r.text = r.text + flag + gq(gabs(f, root))
+        i = i + 1
+    }
+    r.text = r.text + " " + gq(addr)
+    if len(method) > 0 {
+        r.text = r.text + " " + gq(method)
+    }
+    return r
+}

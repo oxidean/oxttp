@@ -95,13 +95,13 @@ fn test_begin_send_plan_err() {
         gi = gi + 1
     }
     testing.expect_streq(gacc, "application/graphql-response+json, application/json", "graphql accept")
-    // grpc/websocket still degrade through plan_req.
+    // grpc/websocket are stream kinds now (WI-0021): they route to the
+    // stream send path instead of degrading through plan_req.
     a3 := new_app()
     a3.kind = KGrpc
-    a3.url.text = "http://x"
+    a3.url.text = "x:443"
     fx3 := begin_send(a3)
-    testing.expect_eq(fx3, ENone, "grpc send degrades")
-    testing.expect(str_contains(a3.toasts[0].msg, "M4"), "kind toast names M4")
+    testing.expect_eq(fx3, ESend, "grpc send plans a stream")
 }
 
 fn test_begin_send_ok() {

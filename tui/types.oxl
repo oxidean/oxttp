@@ -117,15 +117,24 @@ struct RDraft {
     gql_op_on: bool,     // operation-name edit focus on the Query tab
     resp_view: TextView,
     resp_rows: ListCur,
-    resp_events: own []model.StreamEvent, // SSE stream log; nil for unary
+    resp_events: []model.StreamEvent, // SSE/stream log; nil for unary
     resp_is_sse: bool,   // response CT was text/event-stream → "Events" label
+    resp_is_grpc: bool,  // gRPC response → "Trailers" label on the cookie slot
     msg_detail: int,     // >=0 = inspecting that event's body
     msg_following: bool,
     msg_rows: []str,     // formatted Messages/Events rows (install-time)
     resp_body: str,  // received body text (resp_view may re-indent it)
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
+    resp_tlr_rows: []str, // gRPC trailers (grpc-status/grpc-message first)
     resp_tr_rows: []str,
+    // stream-kind editors (gRPC Proto tab / WS draft, corpus §4.1/T1)
+    grpc_method: LineEdit,
+    grpc_authority: LineEdit,
+    proto_files: KVTable,
+    proto_paths: KVTable,
+    ws_binary: bool,
+    stream: own model.StreamHandle, // live exchange worker; nil = closed
     resp_title: str,
     resp_class: int, // status_class for title color; -1 = no response
     path: str,       // backing .posting.yaml — "" = unsaved
@@ -304,11 +313,22 @@ struct App {
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
     resp_tr_rows: []str,
-    resp_events: own []model.StreamEvent,
+    resp_events: []model.StreamEvent,
     resp_is_sse: bool,
+    resp_is_grpc: bool,
     msg_detail: int,
     msg_following: bool,
     msg_rows: []str,
+    resp_tlr_rows: []str,
+    grpc_method: LineEdit,
+    grpc_authority: LineEdit,
+    proto_files: KVTable,
+    proto_paths: KVTable,
+    ws_binary: bool,
+    stream: own model.StreamHandle,
+    stream_kind: int,     // draft kind the stream opened under
+    proto_sel: int,       // Proto tab focus: 0 method, 1 authority, 2 files, 3 paths
+    grpcurl_text: str,    // export dialog content (MGrpcurl)
     resp_title: str,
     resp_class: int,
     path: str,           // live draft backing file (mirrors RDraft.path)
@@ -362,7 +382,7 @@ struct App {
     heading_ver: bool,
     heading_hostname: str,
     url_preview_on: bool, // url_bar.show_value_preview
-    url_mask_secrets: bool, // url_bar secrets-in-preview gate
+    url_mask_secrets: bool // url_bar secrets-in-preview gate
     focus_open: str,      // focus.on_request_open
     focus_resp: str,      // focus.on_response
     focus_start: str,     // focus.on_startup
@@ -433,6 +453,7 @@ let MGradient = 12
 let MCurl = 13
 let MSaveResp = 14
 let MVarEdit = 15
+let MGrpcurl = 16
 
 // dispatch effects returned to the loop.
 let ENone = 0

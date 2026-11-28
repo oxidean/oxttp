@@ -114,7 +114,7 @@ fn ctf_reg() -> own proto.Registry {
 // g2_send builds a GRPCSend aimed at the fixture with the local
 // descriptor set as schema.
 fn g2_send(port: int, method: str, message: str) -> own GRPCSend {
-    return new(GRPCSend{url: "grpc://127.0.0.1:" + itoa(port), req: g2_req(), method: method, message: message, authority: "", proto_files: push(mkslice(str, 0), "a.protoset"), proto_paths: nil, root: ctf_dir(), interactive: false})
+    return new(GRPCSend{url: "grpc://127.0.0.1:" + itoa(port), req: new(g2_req()), method: method, message: message, authority: "", proto_files: push(mkslice(str, 0), "a.protoset"), proto_paths: nil, root: ctf_dir(), interactive: false})
 }
 
 // textmsg wires a Req/Resp {text: v} payload.

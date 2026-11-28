@@ -23,7 +23,7 @@ import "github.com/oxidean/oxttp/core/proto"
 // path (empty files → server reflection).
 struct GRPCSend {
     url: str,
-    req: model.Req,
+    req: own model.Req,
     method: str,
     message: str,
     authority: str,
@@ -373,6 +373,7 @@ fn send_grpc(o: ref GRPCSend, stream: own Stream) -> [model.Resp, err] {
     if timeout <= 0 {
         timeout = 5000
     }
+    req_headers := o.req.headers
     [client, ce] = NewGRPCClient(target, o.req, timeout, o.authority)
     if ce != nil {
         return bad, ce
@@ -393,7 +394,7 @@ fn send_grpc(o: ref GRPCSend, stream: own Stream) -> [model.Resp, err] {
     if pe != nil {
         return bad, pe
     }
-    [md_out, oe] = outgoing_metadata(o.req.headers)
+    [md_out, oe] = outgoing_metadata(req_headers)
     if oe != nil {
         return bad, oe
     }

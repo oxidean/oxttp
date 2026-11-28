@@ -2067,11 +2067,39 @@ fn plan_req_for_forget(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll
 }
 
 fn plan_req_mode(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: str, validate_oauth: bool) -> SendPlan {
+    return plan_req_mode2(r, envset, jar, coll_dir, validate_oauth, false)
+}
+
+// plan_stream plans a grpc/websocket send (WI-0021 P7): the shared
+// materialization (headers/auth/cookies/options/OAuth) runs through
+// plan_req_mode2 while the kind keeps its own scheme handling —
+// gRPC's scheme-less target rules and ws:// URL rewriting happen
+// inside. Upstream's gRPC field rejection applies first (spec §7).
+fn plan_stream(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: str) -> SendPlan {
+    sp := SendPlan{req: nil, oauth: nil, warns: nil, err: ""}
+    if r.kind == "grpc" {
+        if len(r.method) > 0 || r.body != nil || len(r.params) > 0 || len(r.path_params) > 0 {
+            sp.err = "gRPC requests can't have method, body, params, or path_params"
+            return sp
+        }
+        if r.options != nil && (r.options.set_mask & 21) != 0 {
+            sp.err = "gRPC requests can't have follow_redirects, attach_cookies, or proxy_url options"
+            return sp
+        }
+    } else if r.kind != "websocket" {
+        sp.err = "plan_stream: " + r.kind + " is not a stream kind"
+        return sp
+    }
+    return plan_req_mode2(r, envset, jar, coll_dir, true, true)
+}
+
+fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: str, validate_oauth: bool, stream: bool) -> SendPlan {
     sp := SendPlan{req: nil, oauth: nil, warns: nil, err: ""}
     if len(r.kind) > 0 && r.kind != "graphql" {
-        // grpc/websocket sends land M4e; graphql lowers to HTTP here
-        sp.err = "kind " + r.kind + " sends land M4 — unsupported in this build"
-        return sp
+        if !stream || (r.kind != "grpc" && r.kind != "websocket") {
+            sp.err = "kind " + r.kind + " sends land M4 — unsupported in this build"
+            return sp
+        }
     }
     es := scoped_env(r, envset)
     [u, ue] = subst_url(r.url, es)
@@ -2084,7 +2112,11 @@ fn plan_req_mode(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: 
         return sp
     }
     if find(u, "://") < 0 {
-        if len(u) > 1 && substr(u, 0, 2) == "//" {
+        if stream && r.kind == "grpc" {
+            // ParseGRPCTarget applies the G1 scheme table itself —
+            // prefixing http:// would force plaintext where
+            // scheme-less non-loopback means TLS.
+        } else if len(u) > 1 && substr(u, 0, 2) == "//" {
             // scheme-relative "//host/path" → "http://host/path"
             // (prefixing http:// would mangle to http:////host/path)
             u = "http:" + u
@@ -2131,6 +2163,15 @@ fn plan_req_mode(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: 
         sep = "&"
     }
     u = u + frag
+    if stream && r.kind == "websocket" {
+        // ws upgrades keep the plan's http(s) fallback scheme as
+        // ws/wss — an explicit ws:// or wss:// passes through.
+        if len(u) > 7 && substr(u, 0, 7) == "http://" {
+            u = "ws" + substr(u, 4, len(u))
+        } else if len(u) > 8 && substr(u, 0, 8) == "https://" {
+            u = "wss" + substr(u, 5, len(u))
+        }
+    }
     // headers — enabled rows, name/value substituted
     let hdrs: []model.Header = nil
     i = 0
@@ -2209,7 +2250,7 @@ fn plan_req_mode(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: 
             gv = gv2
         }
         b = model.Body.Raw{ctype: "application/json", text: gql_document(gq, gv, gn)}
-    } else if r.body != nil {
+    } else if r.body != nil && !stream {
         if r.body.has_content {
             text := r.body.content
             if subbody {
