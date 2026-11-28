@@ -198,3 +198,35 @@ P1→P3→P4→P6→P7→P9.
 `oxl test ./cli && oxl test ./tui && oxl test ./core/session` at every
 stage boundary; commit-check clean; no AI attribution; explicit-path
 staging.
+
+## Implementation notes (as stages land)
+
+- **P4 landed** (`a81a538`): `core/grpc/client.oxl` (send_grpc,
+  describe, methodRef/lookup/parseMessages/outgoingMetadata,
+  messagesBody/statusBody/details_json), `stream.oxl` (Stream queue +
+  refusal + wake chan; `drained()` + `next()` — next() parks on wake
+  while open), `client_test.oxl` (4 shapes e2e via in-test descriptor
+  set `ctf_*` wire helpers; reflection-path send via `=NEXT=`).
+  `model.Resp` gained `trailers` + `grpc_code`; all Resp literals
+  require full-field inits (sed'ed `stream_error: ""}` sites).
+- **P6 worker interleave — RESOLVED design**: oxl `spawn` args can't
+  carry `ref`/`mut`, `sync` has no try-lock, and there is NO socket
+  poll/readable primitive (`rt_sock_read` only). `read_exact_deadline`
+  / `read_frame_deadline` consume partial bytes then error on deadline
+  expiry → naive deadline-polling corrupts mid-frame. **Fix**: wrap
+  `conn.rw` in a stash io.ReadWriter whose `read(b)` is all-or-nothing
+  — fills `b` fully from stash+one bounded socket read, else pushes
+  consumed bytes back into stash and returns a sentinel
+  "no-data" err. Frame-level deadline polling then never loses bytes;
+  the worker is ONE task running `select { recv(send_ch),
+  recv(end_ch); timeout(tick) => drain pending events + try one frame
+  }`. Caveat: a poll-fail between HEADERS and its CONTINUATION frames
+  drops the first fragment → protocol error (edge case; document as
+  upstream-issue candidate in P9). Non-interactive paths keep
+  `ReceiveMessage` blocking (deadline_ms>0), no PollRW needed.
+- **Typed chans**: `mkchan(T, n)`/`smkchan(T,n,scope)` carry `own T`;
+  `mkchan()`/`mkchan(n)` carry untyped words (recv → int). `try_send`
+  never parks. `select` = recv arms + at most one `timeout(ms)` or
+  `else`; multi-return fns must be `[T, err]` only; `[]byte == nil`
+  does not compile (use `drained()`-style bools or `own` nil checks).
+- json_name is FieldDescriptorProto field **10** (8 is oneof_index).
