@@ -1,0 +1,12 @@
+schema_version: 1
+request_id: IN-0020
+work_item_id: WI-0021
+run_id: run_1795908450384_30b2cc
+kind: decision
+question: 'human merge approval required for WI-0021 after PR #29 is green and review-complete'
+options:
+    - Approve merge when green
+    - Hold — changes requested
+status: pending
+created_by: ox-agent
+created_at: "2026-11-28T23:28:14Z"
