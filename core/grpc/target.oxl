@@ -1,0 +1,266 @@
+package grpc
+
+// ParseGRPCTarget port — verbatim upstream semantics from posting
+// internal/model/grpc.go @32c4566 (WI-0021 P2, acceptance A1), with the
+// spec's D2 deviations: unix-socket and IPv6 targets are hard errors
+// naming the oxl limitation rather than silent fallbacks (no AF_UNIX,
+// IPv4-only in std/net v0.26.0 — parity matrix rows stay oxl-blocked).
+import "std/errors"
+
+import "std/strconv"
+
+// GRPCTarget is where a gRPC call goes. Unlike upstream there is no
+// Socket member — unix targets never parse successfully (D2).
+struct GRPCTarget { authority: str, tls: bool }
+
+// grpc_code_names are the canonical names of codes 0 to 16 (upstream
+// model/grpc.go table, kept in the same order).
+let grpc_code_names = "OK CANCELLED UNKNOWN INVALID_ARGUMENT DEADLINE_EXCEEDED NOT_FOUND ALREADY_EXISTS PERMISSION_DENIED RESOURCE_EXHAUSTED FAILED_PRECONDITION ABORTED OUT_OF_RANGE UNIMPLEMENTED INTERNAL UNAVAILABLE DATA_LOSS UNAUTHENTICATED"
+
+// GRPCCodeName names gRPC status code c: "NOT_FOUND", or "CODE(c)" for
+// a code outside the standard set — verbatim upstream behavior.
+fn GRPCCodeName(c: int) -> str {
+    if c >= 0 && c <= 16 {
+        // the names are fixed-width uppercase words; indexing the table
+        // by scanning is simplest without a slice literal
+        return codename_at(c)
+    }
+    return "CODE(" + strconv.itoa(c) + ")"
+}
+
+// codename_at walks the space-separated table to entry n.
+fn codename_at(n: int) -> str {
+    i := 0
+    idx := 0
+    start := 0
+    for i <= len(grpc_code_names) {
+        if i == len(grpc_code_names) || byteat(grpc_code_names, i) == 32 {
+            if idx == n {
+                return substr(grpc_code_names, start, i)
+            }
+            idx = idx + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// CutResult is a strings.Cut port — multi-returns past [v, err]
+// aren't a language shape, so the triple rides a struct.
+struct CutResult { before: str, after: str, found: bool }
+
+// cut splits s at the first sep — upstream strings.Cut.
+fn cut(s: str, sep: str) -> CutResult {
+    i := find(s, sep)
+    if i < 0 {
+        return CutResult{before: s, after: "", found: false}
+    }
+    return CutResult{before: substr(s, 0, i), after: substr(s, i + len(sep), len(s)), found: true}
+}
+
+// trimsl strips leading/trailing '/' characters (upstream strings.Trim
+// with cutset "/").
+fn trimsl(s: str) -> str {
+    lo := 0
+    for lo < len(s) && byteat(s, lo) == 47 {
+        lo = lo + 1
+    }
+    hi := len(s)
+    for hi > lo && byteat(s, hi - 1) == 47 {
+        hi = hi - 1
+    }
+    return substr(s, lo, hi)
+}
+
+// indexany3 returns the first index of '/', '?' or '#' in s, or -1.
+fn indexany3(s: str) -> int {
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 47 || c == 63 || c == 35 {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// trimspace strips ASCII whitespace both ends (upstream strings.TrimSpace).
+fn trimspace(s: str) -> str {
+    lo := 0
+    for lo < len(s) {
+        c := byteat(s, lo)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break
+        }
+        lo = lo + 1
+    }
+    hi := len(s)
+    for hi > lo {
+        c := byteat(s, hi - 1)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            break
+        }
+        hi = hi - 1
+    }
+    return substr(s, lo, hi)
+}
+
+// eqfold ASCII case-insensitive compare.
+fn eqfold(a: str, b: str) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    i := 0
+    for i < len(a) {
+        ca := byteat(a, i)
+        cb := byteat(b, i)
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32
+        }
+        if ca != cb {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// is_v4_loopback reports whether host is a dotted-quad IPv4 in 127/8 or
+// 0.0.0.0 — the unspecified address servers print when listening on
+// every interface (upstream net.ParseIP IsLoopback/IsUnspecified).
+fn is_v4_loopback(host: str) -> bool {
+    if host == "0.0.0.0" {
+        return true
+    }
+    if len(host) < 9 {
+        return false
+    }
+    if substr(host, 0, 4) != "127." {
+        return false
+    }
+    // validate the rest is digits-and-dots so "127.evil" doesn't count
+    i := 4
+    dots := 1
+    digits := 0
+    for i < len(host) {
+        c := byteat(host, i)
+        if c == 46 {
+            dots = dots + 1
+        } else {
+            if c < 48 || c > 57 {
+                return false
+            }
+            digits = digits + 1
+        }
+        i = i + 1
+    }
+    return dots == 3 && digits > 0
+}
+
+// is_loopback ports upstream isLoopback minus the IPv6 branches (D2 —
+// IPv6 never reaches here, it errors earlier).
+fn is_loopback(host: str) -> bool {
+    if eqfold(host, "localhost") {
+        return true
+    }
+    return is_v4_loopback(host)
+}
+
+// count_char counts occurrences of byte c in s.
+fn count_char(s: str, c: int) -> int {
+    n := 0
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == c {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// ParseGRPCTarget reads a resolved gRPC server address — a verbatim
+// port of upstream internal/model/grpc.go ParseGRPCTarget with two
+// documented deviations (spec D2): unix: targets and IPv6 hosts are
+// hard errors naming the oxl limitation.
+fn ParseGRPCTarget(address: str) -> [GRPCTarget, err] {
+    bad := GRPCTarget{authority: "", tls: false}
+    address = trimspace(address)
+    if address == "" {
+        return bad, errors.new("enter the server's address, e.g. localhost:50051")
+    }
+    uc := cut(address, ":")
+    if uc.found && eqfold(uc.before, "unix") {
+        // upstream: plaintext Unix socket target. D2: no AF_UNIX in
+        // oxl std/net — the deviation is explicit, never silent.
+        return bad, errors.new("oxttp: unix socket gRPC targets unsupported: oxl std/net has no AF_UNIX sockets (deviation D2); upstream posting would dial " + address)
+    }
+    rest := address
+    tls := false
+    explicit := false
+    sc := cut(address, "://")
+    if sc.found {
+        if eqfold(sc.before, "grpc") || eqfold(sc.before, "http") {
+            tls = false
+        } else {
+            if eqfold(sc.before, "grpcs") || eqfold(sc.before, "https") {
+                tls = true
+            } else {
+                return bad, errors.new("unsupported scheme \"" + sc.before + "\": use grpc:// for plaintext or grpcs:// for TLS")
+            }
+        }
+        rest = sc.after
+        explicit = true
+    }
+    i := indexany3(rest)
+    if i >= 0 {
+        if trimsl(substr(rest, i, len(rest))) != "" {
+            return bad, errors.new("\"" + address + "\" has a path: the address is just host:port, and the method goes in the Method field")
+        }
+        rest = substr(rest, 0, i)
+    }
+    // IPv6 detection precedes host:port splitting — bracketed hosts or
+    // multi-colon bare hosts are IPv6-shaped and unsupported (D2).
+    if len(rest) > 0 && byteat(rest, 0) == 91 {
+        return bad, errors.new("oxttp: IPv6 gRPC targets unsupported: oxl std/net is IPv4-only (deviation D2)")
+    }
+    if count_char(rest, 58) > 1 {
+        return bad, errors.new("oxttp: IPv6 gRPC targets unsupported: oxl std/net is IPv4-only (deviation D2)")
+    }
+    host := rest
+    port := ""
+    ci := -1
+    j := 0
+    for j < len(rest) {
+        if byteat(rest, j) == 58 {
+            ci = j
+        }
+        j = j + 1
+    }
+    if ci >= 0 {
+        host = substr(rest, 0, ci)
+        port = substr(rest, ci + 1, len(rest))
+    }
+    if host == "" {
+        return bad, errors.new("\"" + address + "\" has no host")
+    }
+    if !explicit {
+        tls = !is_loopback(host)
+    }
+    if port == "" {
+        port = "80"
+        if tls {
+            port = "443"
+        }
+    }
+    [n, econv] = strconv.atoi(port)
+    if econv != nil || n < 1 || n > 65535 {
+        return bad, errors.new("\"" + address + "\" has an invalid port \"" + port + "\"")
+    }
+    return GRPCTarget{authority: host + ":" + port, tls: tls}, nil
+}

@@ -1,0 +1,85 @@
+package grpc
+
+// ParseGRPCTarget table — transcribed from upstream posting
+// internal/model/grpc_test.go TestParseGRPCTarget @32c4566 (acceptance
+// A1). unix/IPv6 rows move to the deviation table: oxttp errors on them
+// explicitly (spec D2) where upstream dials.
+import "std/testing"
+
+import "std/errors"
+
+fn expect_target(in: str, auth: str, tls: bool) {
+    [got, e] = ParseGRPCTarget(in)
+    testing.expect(e == nil, "no error: " + in)
+    testing.expect_streq(got.authority, auth, "authority: " + in)
+    testing.expect(got.tls == tls, "tls flag: " + in)
+}
+
+fn expect_target_err(in: str, needle: str) {
+    [_got, e] = ParseGRPCTarget(in)
+    testing.expect(e != nil, "error expected: " + in)
+    testing.expect(find(errors.msg(e), needle) >= 0, "error names " + needle + ": " + in)
+}
+
+fn test_parse_target_ok() {
+    expect_target("localhost:50051", "localhost:50051", false)
+    expect_target("LOCALHOST:50051", "LOCALHOST:50051", false)
+    expect_target("127.0.0.1:9000", "127.0.0.1:9000", false)
+    expect_target("127.4.5.6:9000", "127.4.5.6:9000", false)
+    expect_target("0.0.0.0:50051", "0.0.0.0:50051", false)
+    expect_target("localhost", "localhost:80", false)
+    expect_target("api.example.com:8443", "api.example.com:8443", true)
+    expect_target("api.example.com", "api.example.com:443", true)
+    expect_target("10.0.0.5:50051", "10.0.0.5:50051", true)
+    expect_target("grpc://api.example.com:50051", "api.example.com:50051", false)
+    expect_target("http://api.example.com", "api.example.com:80", false)
+    expect_target("grpcs://localhost:50051", "localhost:50051", true)
+    expect_target("HTTPS://localhost", "localhost:443", true)
+    expect_target("grpc://localhost:50051/", "localhost:50051", false)
+    expect_target("  localhost:50051  ", "localhost:50051", false)
+}
+
+fn test_parse_target_errors() {
+    expect_target_err("", "address")
+    expect_target_err("ftp://example.com", "ftp")
+    expect_target_err("localhost:50051/acme.Users/Get", "Method")
+    expect_target_err("grpc://localhost:50051/acme.Users", "Method")
+    expect_target_err("localhost:http", "port")
+    expect_target_err("localhost:70000", "port")
+    expect_target_err("grpc://:50051", "host")
+}
+
+fn test_parse_target_deviations_d2() {
+    // upstream rows that parse as unix/IPv6 — oxttp errors explicitly
+    // naming the deviation instead (spec D2, never silent).
+    expect_target_err("unix:///run/books.sock", "AF_UNIX")
+    expect_target_err("unix:/run/books.sock", "AF_UNIX")
+    expect_target_err("UNIX:books.sock", "AF_UNIX")
+    expect_target_err("unix://", "AF_UNIX")
+    expect_target_err("unix:", "AF_UNIX")
+    expect_target_err("[::1]:9000", "IPv6")
+    expect_target_err("[::]:50051", "IPv6")
+}
+
+fn test_grpc_code_name() {
+    testing.expect_streq(GRPCCodeName(0), "OK", "code 0")
+    testing.expect_streq(GRPCCodeName(5), "NOT_FOUND", "code 5")
+    testing.expect_streq(GRPCCodeName(16), "UNAUTHENTICATED", "code 16")
+    testing.expect_streq(GRPCCodeName(42), "CODE(42)", "non-standard")
+    testing.expect_streq(GRPCCodeName(0 - 1), "CODE(-1)", "negative")
+}
+
+fn test_helpers() {
+    testing.expect(eqfold("LocalHost", "localhost"), "eqfold hit")
+    testing.expect(!eqfold("local", "localhost"), "eqfold len")
+    testing.expect(is_v4_loopback("127.0.0.1"), "127/8")
+    testing.expect(is_v4_loopback("127.4.5.6"), "127 deep")
+    testing.expect(!is_v4_loopback("128.0.0.1"), "not 128")
+    testing.expect(!is_v4_loopback("127.evil.com"), "127.evil not loopback")
+    testing.expect(is_v4_loopback("0.0.0.0"), "unspecified")
+    testing.expect_streq(trimsl("///"), "", "trimsl all")
+    testing.expect_streq(trimsl("/a/"), "a", "trimsl mid")
+    testing.expect_eq(indexany3("ab/c"), 2, "indexany slash")
+    testing.expect_eq(indexany3("abc"), 0 - 1, "indexany none")
+    testing.expect_eq(count_char("a:b:c", 58), 2, "count colons")
+}
