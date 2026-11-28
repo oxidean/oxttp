@@ -45,12 +45,28 @@ fn g2_start(script: str) -> own G2Fx {
 
 fn g2_serve(l: net.Listener, script: own []str, cap: own []str) {
     set_rcvtimo(l.rawfd(), 30)
-    [c, e] = l.accept()
-    if e != nil {
-        l.close()
-        return
+    // "=NEXT=" splits a multi-conn script — each part serves one
+    // accept (reflection's v1->v1alpha fallback dials a fresh conn).
+    rest := script[0]
+    for true {
+        part := rest
+        idx := find(rest, "\n=NEXT=\n")
+        if idx >= 0 {
+            part = substr(rest, 0, idx)
+            rest = substr(rest, idx + 7, len(rest))
+        } else {
+            rest = ""
+        }
+        [c, e] = l.accept()
+        if e != nil {
+            break
+        }
+        g2_conn(c, part, cap)
+        if len(rest) == 0 {
+            break
+        }
     }
-    g2_conn(c, script[0], cap)
+    cap[0] = cap[0] + "DONE\n"
     l.close()
 }
 
@@ -119,72 +135,67 @@ fn g2_hex(s: str) -> []byte {
     return out
 }
 
-fn g2_run_script(rw: io.ReadWriter, script: str, sid: int) {
-    start := 0
-    for start <= len(script) {
-        rest := substr(script, start, len(script))
-        nl := find(rest, "\n")
-        e := len(script)
-        if nl >= 0 {
-            e = start + nl
-        }
-        line := substr(script, start, e)
-        start = e + 1
-        if len(line) < 1 {
-            continue
-        }
-        op := byteat(line, 0)
-        arg := ""
-        if len(line) > 2 {
-            arg = substr(line, 2, len(line))
-        }
-        if op == 72 {
-            g2_headers(rw, arg, 4, sid)
-        } else if op == 77 {
-            g2_msg(rw, arg, sid)
-        } else if op == 68 {
-            http2.write_frame(rw, http2.FrameHeader{length: len(arg), kind: 0, flags: 0, stream_id: sid}, arg as []byte)
-        } else if op == 66 {
-            b := g2_hex(arg)
-            http2.write_frame(rw, http2.FrameHeader{length: len(b), kind: 0, flags: 0, stream_id: sid}, b)
-        } else if op == 84 {
-            g2_headers(rw, arg, 5, sid)
-        } else if op == 82 {
-            http2.write_frame(rw, http2.FrameHeader{length: 4, kind: 3, flags: 0, stream_id: sid}, mkslice(byte, 4))
-        }
+// g2_hexstr renders bytes lowercase-hex for DATA records.
+fn g2_hexstr(b: []byte) -> str {
+    d := "0123456789abcdef"
+    out := ""
+    i := 0
+    for i < len(b) {
+        out = out + substr(d, b[i] / 16, b[i] / 16 + 1) + substr(d, b[i] % 16, b[i] % 16 + 1)
+        i = i + 1
     }
+    return out
 }
 
-fn g2_conn(c: net.Conn, script: str, cap: own []str) {
+// g2_next_frame reads the next non-control frame; kind -1 on
+// EOF/error (settings/ping/window consumed silently).
+fn g2_next_frame(rw: io.ReadWriter) -> http2.Frame {
+    bad := http2.Frame{header: http2.FrameHeader{length: 0, kind: 0 - 1, flags: 0, stream_id: 0}, payload: nil}
+    i := 0
+    for i < 64 {
+        [f, e] = http2.read_frame(rw, 16384)
+        if e != nil {
+            return bad
+        }
+        k := f.header.kind
+        if k == 4 || k == 8 || k == 6 {
+            i = i + 1
+            continue
+        }
+        return f
+    }
+    return bad
+}
+
+// g2_conn runs one fixture conn: request headers first (END_HEADERS),
+// then the script — where the W op waits for a client DATA frame so
+// streaming RPCs interleave — then a drain until end_stream/rst/EOF.
+fn g2_conn(c: net.Conn, script: str, cap: ref []str) {
     defer c.close()
     set_rcvtimo(c.rawfd(), 20)
     rw := c.asreadwriter()
-    scratch := mkslice(byte, 24)
     [_pre, _re] = http2.read_exact(rw, 24)
     [_sf, _se] = http2.read_frame(rw, 16384)
     http2.write_frame(rw, http2.FrameHeader{length: 0, kind: 4, flags: 0, stream_id: 0}, mkslice(byte, 0))
     [dec, _de] = http2.new_decoder(4096, 65536)
     dump := ""
-    body := ""
     sid := 0
-    end_stream := false
     end_headers := false
-    read_err := false
+    end_stream := false
     frames := 0
-    for !(end_stream && end_headers) && frames < 64 {
+    for !end_headers && frames < 64 {
         frames = frames + 1
-        [f, fe] = http2.read_frame(rw, 16384)
-        if fe != nil {
-            read_err = true
-            break
+        f := g2_next_frame(rw)
+        if f.header.kind < 0 {
+            dump = dump + "eof\n"
+            cap[0] = cap[0] + dump
+            return
         }
         k := f.header.kind
-        if k == 4 || k == 8 || k == 6 {
-            continue // SETTINGS ack / WINDOW_UPDATE / PING
-        }
         if k == 3 {
             dump = dump + "rst\n"
-            break
+            cap[0] = cap[0] + dump
+            return
         }
         if k == 1 || k == 9 {
             [hs2, he] = http2.decode_headers(dec, f.payload)
@@ -208,22 +219,99 @@ fn g2_conn(c: net.Conn, script: str, cap: own []str) {
         }
         if k == 0 {
             sid = f.header.stream_id
-            body = body + f.payload as str
+            dump = dump + "D " + g2_hexstr(f.payload) + "\n"
             if (f.header.flags & 1) != 0 {
                 end_stream = true
             }
             continue
         }
     }
-    if !read_err {
-        cap[0] = dump + body
-    } else {
-        cap[0] = dump + "read_err\n" + body
-    }
     if sid == 0 || find(dump, "rst\n") >= 0 {
+        cap[0] = cap[0] + dump
         return
     }
-    g2_run_script(rw, script, sid)
+    // script phase — W waits for the next client DATA frame so the
+    // response can interleave with an open request stream.
+    start := 0
+    for start <= len(script) {
+        rest := substr(script, start, len(script))
+        nl := find(rest, "\n")
+        e := len(script)
+        if nl >= 0 {
+            e = start + nl
+        }
+        line := substr(script, start, e)
+        start = e + 1
+        if len(line) < 1 {
+            continue
+        }
+        op := byteat(line, 0)
+        arg := ""
+        if len(line) > 2 {
+            arg = substr(line, 2, len(line))
+        }
+        if op == 87 {
+            got := false
+            w := 0
+            for !got && w < 64 {
+                w = w + 1
+                f := g2_next_frame(rw)
+                if f.header.kind < 0 {
+                    dump = dump + "eof\n"
+                    cap[0] = cap[0] + dump
+                    return
+                }
+                if f.header.kind == 3 {
+                    dump = dump + "rst\n"
+                    cap[0] = cap[0] + dump
+                    return
+                }
+                if f.header.kind == 0 {
+                    dump = dump + "D " + g2_hexstr(f.payload) + "\n"
+                    if (f.header.flags & 1) != 0 {
+                        end_stream = true
+                    }
+                    got = true
+                }
+            }
+            continue
+        }
+        if op == 72 {
+            g2_headers(rw, arg, 4, sid)
+        } else if op == 77 {
+            g2_msg(rw, arg, sid)
+        } else if op == 68 {
+            http2.write_frame(rw, http2.FrameHeader{length: len(arg), kind: 0, flags: 0, stream_id: sid}, arg as []byte)
+        } else if op == 66 {
+            b := g2_hex(arg)
+            http2.write_frame(rw, http2.FrameHeader{length: len(b), kind: 0, flags: 0, stream_id: sid}, b)
+        } else if op == 84 {
+            g2_headers(rw, arg, 5, sid)
+        } else if op == 82 {
+            http2.write_frame(rw, http2.FrameHeader{length: 4, kind: 3, flags: 0, stream_id: sid}, mkslice(byte, 4))
+        }
+    }
+    // drain phase — record any remaining client frames to EOF.
+    w := 0
+    for !end_stream && w < 64 {
+        w = w + 1
+        f := g2_next_frame(rw)
+        if f.header.kind < 0 {
+            end_stream = true
+        } else {
+            if f.header.kind == 3 {
+                dump = dump + "rst\n"
+                end_stream = true
+            }
+            if f.header.kind == 0 {
+                dump = dump + "D " + g2_hexstr(f.payload) + "\n"
+                if (f.header.flags & 1) != 0 {
+                    end_stream = true
+                }
+            }
+        }
+    }
+    cap[0] = cap[0] + dump
 }
 
 // wait_cap spins until the fixture records the request dump.
@@ -231,6 +319,20 @@ fn wait_cap(f: ref G2Fx) -> str {
     i := 0
     for i < 400 {
         if len(f.cap[0]) > 0 {
+            return f.cap[0]
+        }
+        i = i + 1
+        msleep(5)
+    }
+    return f.cap[0]
+}
+
+// wait_done spins until every scripted conn has been served — for
+// =NEXT= scripts where the first conn's dump lands early.
+fn wait_done(f: ref G2Fx) -> str {
+    i := 0
+    for i < 400 {
+        if find(f.cap[0], "DONE") >= 0 {
             return f.cap[0]
         }
         i = i + 1

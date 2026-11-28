@@ -1,0 +1,170 @@
+package proto
+
+// ProtoSet loading — a port of upstream model.ProtoSet.Abs /
+// IsDescriptorSet / ImportName plus the file-loading half of
+// compileProtos (WI-0021 P3, spec G2/C4, deviation D1). .proto source
+// compilation is unsupported: those files error at load time naming
+// the file and the protoc --descriptor_set_out workaround (D1).
+import "std/errors"
+
+import "std/os"
+
+import "std/path"
+
+// C4: descriptor-set files are capped at 64 MiB.
+let MAX_DESCRIPTOR_SET_BYTES = 67108864
+
+// ProtoSet mirrors upstream's pair after Abs resolution.
+struct ProtoSet { files: []str, import_paths: []str }
+
+fn perr(msg: str) -> err {
+    return errors.new("proto: " + msg)
+}
+
+fn plwr(s: str) -> str {
+    b := s as []byte
+    out := mkslice(byte, len(s))
+    i := 0
+    for i < len(s) {
+        c := b[i]
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        out[i] = c
+        i = i + 1
+    }
+    return out as str
+}
+
+fn is_blank(s: str) -> bool {
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c != 32 && c != 9 && c != 10 && c != 13 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// IsDescriptorSet reports whether path names a serialized
+// FileDescriptorSet (upstream verbatim: .protoset/.binpb/.pb).
+fn IsDescriptorSet(p: str) -> bool {
+    e := plwr(path.ext(p))
+    return e == ".protoset" || e == ".binpb" || e == ".pb"
+}
+
+// AbsPath roots p at root when relative and cleans it (upstream
+// absPath).
+fn AbsPath(root: str, p: str) -> str {
+    if path.isabs(p) {
+        return path.clean(p)
+    }
+    return path.join2(root, p)
+}
+
+// AbsPaths drops blank entries and AbsPath-resolves the rest
+// (upstream absPaths).
+fn AbsPaths(root: str, paths: []str) -> []str {
+    let out: []str = nil
+    i := 0
+    for i < len(paths) {
+        if !is_blank(paths[i]) {
+            out = push(out, AbsPath(root, paths[i]))
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ProtoSetAbs is upstream ProtoSet.Abs: blank-drop, root-absolute,
+// and import_paths defaulting to the collection root when empty.
+fn ProtoSetAbs(root: str, files: []str, imports: []str) -> ProtoSet {
+    abs := ProtoSet{files: AbsPaths(root, files), import_paths: AbsPaths(root, imports)}
+    if len(abs.import_paths) == 0 {
+        abs.import_paths = push(abs.import_paths, AbsPath(root, "."))
+    }
+    return abs
+}
+
+// ImportName is path relative to the first import dir it sits under —
+// the name a .proto file is imported by (upstream ImportName). "" when
+// under none. Cleaned absolute paths only (AbsPath output).
+fn ImportName(p: str, imports: []str) -> str {
+    cp := path.clean(p)
+    i := 0
+    for i < len(imports) {
+        d := path.clean(imports[i])
+        if d == "/" {
+            return substr(cp, 1, len(cp))
+        }
+        if len(cp) > len(d) && substr(cp, 0, len(d) + 1) == d + "/" {
+            return substr(cp, len(d) + 1, len(cp))
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// merge_registry appends src's symbols into dst, deduped by name —
+// upstream registerFile skips files already registered (overlapping
+// sets both carrying a well-known type land once here).
+fn merge_registry(dst: mut Registry, src: own Registry) {
+    i := 0
+    for i < len(src.messages) {
+        if dst.find_message_index(src.messages[i].name) < 0 {
+            dst.messages = push(dst.messages, src.messages[i])
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(src.enums) {
+        if dst.find_enum_index(src.enums[i].name) < 0 {
+            dst.enums = push(dst.enums, src.enums[i])
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(src.services) {
+        if dst.find_service_index(src.services[i].name) < 0 {
+            dst.services = push(dst.services, src.services[i])
+        }
+        i = i + 1
+    }
+}
+
+// LoadProtoSet resolves files against root and parses descriptor sets
+// into one registry (upstream compileProtos' local-file half). A file
+// under no import path errors verbatim; .proto source files fail with
+// the D1 error naming the file and the protoc workaround.
+fn LoadProtoSet(root: str, files: []str, imports: []str) -> [own Registry, err] {
+    abs := ProtoSetAbs(root, files, imports)
+    reg := new(Registry{messages: nil, enums: nil, services: nil})
+    i := 0
+    for i < len(abs.files) {
+        f := abs.files[i]
+        if IsDescriptorSet(f) {
+            text := os.readfile_(f)
+            if len(text) == 0 {
+                return nil, perr("reading " + f + ": file is empty or unreadable")
+            }
+            if len(text) > MAX_DESCRIPTOR_SET_BYTES {
+                return nil, perr(f + " exceeds the 64MiB descriptor-set limit")
+            }
+            [sub, pe] = ParseFileDescriptorSet(text as []byte)
+            if pe != nil {
+                return nil, perr(f + " isn't a descriptor set: " + errors.msg(pe))
+            }
+            merge_registry(reg, sub)
+        } else {
+            name := ImportName(f, abs.import_paths)
+            if len(name) == 0 {
+                return nil, perr(f + " isn't under any of the import paths")
+            }
+            return nil, perr(".proto source compilation isn't supported: " + f + " — build a descriptor set with protoc --descriptor_set_out or buf build (ADR-0057)")
+        }
+        i = i + 1
+    }
+    return reg, nil
+}

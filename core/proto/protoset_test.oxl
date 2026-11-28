@@ -1,0 +1,94 @@
+package proto
+
+// ProtoSet loading tests (WI-0021 P3): Abs blank-drop + root
+// resolution, IsDescriptorSet extensions, ImportName under/none,
+// LoadProtoSet descriptor-set parse + D1 source error + import-path
+// validation.
+import "std/testing"
+
+import "std/errors"
+
+import "std/os"
+
+fn pdir() -> str {
+    return "/tmp/oxttp-protoset-test"
+}
+
+fn test_protoset_abs() {
+    // blank entries drop, relative paths root, absolute paths clean.
+    abs := ProtoSetAbs("/coll", nil, nil)
+    testing.expect_eq(len(abs.files), 0, "nil files")
+    testing.expect_eq(len(abs.import_paths), 1, "default import path")
+    testing.expect_streq(abs.import_paths[0], "/coll", "root default")
+    files := push(mkslice(str, 0), "  ")
+    files = push(files, "protos/a.pb")
+    files = push(files, "/abs/b.protoset")
+    files = push(files, "")
+    imports := push(mkslice(str, 0), "proto")
+    abs2 := ProtoSetAbs("/coll", files, imports)
+    testing.expect_eq(len(abs2.files), 2, "blanks dropped")
+    testing.expect_streq(abs2.files[0], "/coll/protos/a.pb", "relative rooted")
+    testing.expect_streq(abs2.files[1], "/abs/b.protoset", "absolute kept")
+    testing.expect_streq(abs2.import_paths[0], "/coll/proto", "import rooted")
+}
+
+fn test_is_descriptor_set() {
+    testing.expect(IsDescriptorSet("/x/a.protoset"), "protoset ext")
+    testing.expect(IsDescriptorSet("/x/a.binpb"), "binpb ext")
+    testing.expect(IsDescriptorSet("/x/a.pb"), "pb ext")
+    testing.expect(IsDescriptorSet("/x/A.PB"), "case-insensitive")
+    testing.expect(!IsDescriptorSet("/x/a.proto"), "proto not a set")
+    testing.expect(!IsDescriptorSet("/x/a.txt"), "txt not a set")
+    testing.expect(!IsDescriptorSet("/x/noext"), "no ext")
+}
+
+fn test_import_name() {
+    imports := push(mkslice(str, 0), "/coll/protos")
+    testing.expect_streq(ImportName("/coll/protos/a.proto", imports), "a.proto", "direct child")
+    testing.expect_streq(ImportName("/coll/protos/sub/b.proto", imports), "sub/b.proto", "nested")
+    testing.expect_streq(ImportName("/other/c.proto", imports), "", "under none")
+    // second import path wins when the first doesn't contain it
+    imports = push(imports, "/other")
+    testing.expect_streq(ImportName("/other/c.proto", imports), "c.proto", "second import")
+    // root import covers everything absolute
+    roots := push(mkslice(str, 0), "/")
+    testing.expect_streq(ImportName("/any/d.proto", roots), "any/d.proto", "root import")
+}
+
+fn test_load_protoset() {
+    d := pdir()
+    os.mkdir_all(d)
+    // a real descriptor set round-trips through LoadProtoSet
+    setpath := d + "/kitchen.binpb"
+    wn := os.writefile_(setpath, hxb(kitchen_hex()) as str)
+    testing.expect(wn > 0, "fixture written")
+    files := push(mkslice(str, 0), "kitchen.binpb")
+    [reg, e] = LoadProtoSet(d, files, nil)
+    testing.expect(e == nil, "set loads: " + errstrp(e))
+    testing.expect(reg != nil, "registry returned")
+    testing.expect(reg.find_service_index("oxttp.test.v1.Kitchen") >= 0, "kitchen service registered")
+    // .proto source under the default import path → D1 error
+    files2 := push(mkslice(str, 0), "s.proto")
+    wn2 := os.writefile_(d + "/s.proto", "syntax = \"proto3\";")
+    testing.expect(wn2 > 0, "proto written")
+    [_r2, e2] = LoadProtoSet(d, files2, nil)
+    testing.expect(e2 != nil, "source errors")
+    testing.expect(find(errors.msg(e2), "s.proto") >= 0, "names the file: " + errors.msg(e2))
+    testing.expect(find(errors.msg(e2), "protoc") >= 0 || find(errors.msg(e2), "buf build") >= 0, "names workaround: " + errors.msg(e2))
+    // .proto source NOT under the import paths → upstream error
+    files3 := push(mkslice(str, 0), "/elsewhere/s.proto")
+    [_r3, e3] = LoadProtoSet(d, files3, nil)
+    testing.expect(e3 != nil, "outside import errors")
+    testing.expect(find(errors.msg(e3), "import paths") >= 0, "import-path error: " + errors.msg(e3))
+    // missing descriptor set → read error
+    files4 := push(mkslice(str, 0), "missing.pb")
+    [_r4, e4] = LoadProtoSet(d, files4, nil)
+    testing.expect(e4 != nil, "missing file errors")
+}
+
+fn errstrp(e: err) -> str {
+    if e == nil {
+        return ""
+    }
+    return errors.msg(e)
+}

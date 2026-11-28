@@ -326,3 +326,36 @@ fn find_field(fs: []Field, num: int) -> Field {
     }
     return Field{num: 0, wire: 0, vint: 0, data: nil}
 }
+
+// --- Public wrappers (WI-0021 P3): sibling packages hand-wire RPC
+// messages (core/grpc's reflection schemas) through these. ---
+
+// DecodeMessage exposes decode_message.
+fn DecodeMessage(buf: []byte) -> [[]Field, err] {
+    return decode_message(buf)
+}
+
+// EncodeMessage exposes encode_message.
+fn EncodeMessage(fs: []Field) -> []byte {
+    return encode_message(fs)
+}
+
+// LenField builds a length-delimited field.
+fn LenField(num: int, data: []byte) -> Field {
+    return Field{num: num, wire: WIRE_LEN, vint: 0, data: data}
+}
+
+// VarintField builds a varint field.
+fn VarintField(num: int, v: int) -> Field {
+    return Field{num: num, wire: WIRE_VARINT, vint: v, data: nil}
+}
+
+// FindFields exposes find_fields.
+fn FindFields(fs: []Field, num: int) -> []Field {
+    return find_fields(fs, num)
+}
+
+// FindField exposes find_field.
+fn FindField(fs: []Field, num: int) -> Field {
+    return find_field(fs, num)
+}

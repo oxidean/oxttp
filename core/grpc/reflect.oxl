@@ -1,0 +1,357 @@
+package grpc
+
+// Server reflection client (WI-0021 P3, spec G2/G9, cap C4). Mirrors
+// upstream reflectFiles: v1 then v1alpha fallback on UNIMPLEMENTED,
+// list-services when no symbols are given, file-containing-symbol per
+// symbol, transitive file-by-filename collection until imports close,
+// NOT_FOUND tolerated only for server-listed services. Reflection
+// requests/responses are hand-wired through core/proto's public wire
+// surface — the messages are one small oneof each way.
+import "std/errors"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+// The reflection service's two versions, newest first (upstream
+// reflectionMethods — the wire messages are identical).
+let REFLECT_V1 = "/grpc.reflection.v1.ServerReflection/ServerReflectionInfo"
+
+let REFLECT_V1ALPHA = "/grpc.reflection.v1alpha.ServerReflection/ServerReflectionInfo"
+
+// C4: total descriptor bytes per reflection fetch.
+let MAX_REFLECT_BYTES = 33554432
+
+// ServerReflectionRequest oneof members used here.
+let REQ_FILE_BY_FILENAME = 3
+
+let REQ_FILE_CONTAINING_SYMBOL = 4
+
+let REQ_LIST_SERVICES = 7
+
+// ServerReflectionResponse oneof members.
+let RESP_FILE_DESCRIPTOR = 4
+
+let RESP_LIST_SERVICES = 6
+
+let RESP_ERROR = 7
+
+// ReflectResult is a reflection fetch: the parsed descriptor registry,
+// the server's non-reflection service names (when it listed them),
+// the descriptor file names collected, and the terminal gRPC status
+// code when the fetch failed (-1 when none arrived — transport-level).
+struct ReflectResult {
+    registry: own proto.Registry,
+    services: []str,
+    files: []str,
+    code: int,
+}
+
+// ReflectReply is one decoded response: top-level fields plus any
+// in-band error_response (err_code >= 0 means one arrived).
+struct ReflectReply { fields: []proto.Field, err_code: int, err_msg: str }
+
+// reflect_ask sends one single-field request and decodes the reply.
+// Transport/status failures come back as err; an in-band
+// error_response lands in err_code/err_msg instead.
+fn reflect_ask(call: mut GRPCCall, num: int, value: str) -> [ReflectReply, err] {
+    bad := ReflectReply{fields: nil, err_code: 0 - 1, err_msg: ""}
+    let fs: []proto.Field = nil
+    fs = push(fs, proto.LenField(num, value as []byte))
+    se := call.SendMessage(proto.EncodeMessage(fs))
+    if se != nil {
+        return bad, se
+    }
+    [msg, re] = call.ReceiveMessage()
+    if re != nil {
+        return bad, re
+    }
+    [top, de] = proto.DecodeMessage(msg)
+    if de != nil {
+        return bad, de
+    }
+    r := ReflectReply{fields: top, err_code: 0 - 1, err_msg: ""}
+    ef := proto.FindField(top, RESP_ERROR)
+    if ef.num == RESP_ERROR {
+        [efs, ee] = proto.DecodeMessage(ef.data)
+        if ee != nil {
+            return bad, ee
+        }
+        cf := proto.FindField(efs, 1)
+        if cf.num == 1 {
+            r.err_code = cf.vint
+        } else {
+            r.err_code = 0
+        }
+        mf := proto.FindField(efs, 2)
+        if mf.num == 2 {
+            r.err_msg = mf.data as str
+        }
+    }
+    return r, nil
+}
+
+// ask_status is the effective status of a failed ask: the in-band
+// error code when present, else the call's terminal grpc status.
+fn ask_status(call: ref GRPCCall, rep: ReflectReply) -> int {
+    if rep.err_code >= 0 {
+        return rep.err_code
+    }
+    if call.got_status {
+        return call.status.code
+    }
+    return 0 - 1
+}
+
+// ask_error renders a failed ask's error: in-band error_response text
+// carries its code like a trailer status.
+fn ask_error(rep: ReflectReply, ae: err) -> err {
+    if rep.err_code >= 0 {
+        return gerr("status " + itoa(rep.err_code) + ": " + rep.err_msg)
+    }
+    return ae
+}
+
+// fd_strings pulls the repeated string field num out of a raw
+// FileDescriptorProto (1 = name, 3 = dependency).
+fn fd_strings(raw: []byte, num: int) -> []str {
+    let out: []str = nil
+    [fs, e] = proto.DecodeMessage(raw)
+    if e != nil {
+        return out
+    }
+    i := 0
+    for i < len(fs) {
+        if fs[i].num == num {
+            out = push(out, fs[i].data as str)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn str_contains(xs: []str, s: str) -> bool {
+    i := 0
+    for i < len(xs) {
+        if xs[i] == s {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// file_set tracks collected FileDescriptorProtos by name with the
+// running byte total for the C4 cap.
+struct FileSet { names: []str, raws: [][]byte, total: int }
+
+// file_add merges one file_descriptor_response's files into the set,
+// enforcing the 32 MiB aggregate cap (upstream dedupes by file name).
+fn file_add(set: mut FileSet, rep: ReflectReply) -> err {
+    fdr := proto.FindField(rep.fields, RESP_FILE_DESCRIPTOR)
+    if fdr.num != RESP_FILE_DESCRIPTOR {
+        return nil
+    }
+    [fds, e] = proto.DecodeMessage(fdr.data)
+    if e != nil {
+        return e
+    }
+    raws := proto.FindFields(fds, 1)
+    i := 0
+    for i < len(raws) {
+        raw := raws[i].data
+        if set.total + len(raw) > MAX_REFLECT_BYTES {
+            return gerr("reflection descriptors exceed the 32MiB fetch cap")
+        }
+        names := fd_strings(raw, 1)
+        name := ""
+        if len(names) > 0 {
+            name = names[0]
+        }
+        if !str_contains(set.names, name) {
+            set.names = push(set.names, name)
+            set.raws = push(set.raws, raw)
+            set.total = set.total + len(raw)
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+// list_services decodes a list_services_response into names,
+// filtering the reflection service itself (upstream verbatim).
+fn list_services(rep: ReflectReply) -> []str {
+    let out: []str = nil
+    lsr := proto.FindField(rep.fields, RESP_LIST_SERVICES)
+    if lsr.num != RESP_LIST_SERVICES {
+        return out
+    }
+    [lfs, e] = proto.DecodeMessage(lsr.data)
+    if e != nil {
+        return out
+    }
+    svcs := proto.FindFields(lfs, 1)
+    i := 0
+    for i < len(svcs) {
+        [sfs, se] = proto.DecodeMessage(svcs[i].data)
+        if se != nil {
+            i = i + 1
+            continue
+        }
+        nf := proto.FindField(sfs, 1)
+        if nf.num == 1 {
+            name := nf.data as str
+            if !has_prefix(name, "grpc.reflection.") {
+                out = push(out, name)
+            }
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// reflect_with runs one reflection version's exchange. res.code
+// carries the terminal status on failure so the caller can spot
+// UNIMPLEMENTED for the version fallback.
+fn reflect_with(client: ref GRPCClient, method: str, symbols: []str) -> [own ReflectResult, err] {
+    res := new(ReflectResult{registry: nil, services: nil, files: nil, code: 0 - 1})
+    [call, be] = client.Begin(method, nil, false)
+    if be != nil {
+        return res, errors.wrap("grpc: reflection dial", be)
+    }
+    listed := len(symbols) == 0
+    let names: []str = nil
+    i := 0
+    for i < len(symbols) {
+        names = push(names, symbols[i])
+        i = i + 1
+    }
+    if listed {
+        [rep, ae] = reflect_ask(call, REQ_LIST_SERVICES, "")
+        if ae != nil || rep.err_code >= 0 {
+            res.code = ask_status(call, rep)
+            call.Close()
+            return res, ask_error(rep, ae)
+        }
+        listed_names := list_services(rep)
+        i = 0
+        for i < len(listed_names) {
+            names = push(names, listed_names[i])
+            i = i + 1
+        }
+        res.services = names
+    }
+    set := new(FileSet{names: nil, raws: nil, total: 0})
+    let unknown: []str = nil
+    i = 0
+    for i < len(names) {
+        sym := names[i]
+        [rep, ae] = reflect_ask(call, REQ_FILE_CONTAINING_SYMBOL, sym)
+        if ae != nil {
+            res.code = ask_status(call, rep)
+            call.Close()
+            return res, ae
+        }
+        if rep.err_code >= 0 {
+            res.code = rep.err_code
+            if rep.err_code == 5 && listed {
+                unknown = push(unknown, sym)
+                i = i + 1
+                continue
+            }
+            call.Close()
+            if rep.err_code == 5 {
+                return res, gerr("the server doesn't know " + sym)
+            }
+            return res, ask_error(rep, nil)
+        }
+        ae2 := file_add(set, rep)
+        if ae2 != nil {
+            call.Close()
+            return res, ae2
+        }
+        i = i + 1
+    }
+    if len(unknown) > 0 && len(unknown) == len(names) {
+        call.Close()
+        return res, gerr("the server can't describe any of its services")
+    }
+    // Servers usually send every import along with a file, but
+    // needn't — chase file_by_filename until the set closes.
+    for true {
+        let missing: []str = nil
+        i = 0
+        for i < len(set.raws) {
+            deps := fd_strings(set.raws[i], 3)
+            j := 0
+            for j < len(deps) {
+                if !str_contains(set.names, deps[j]) && !str_contains(missing, deps[j]) {
+                    missing = push(missing, deps[j])
+                }
+                j = j + 1
+            }
+            i = i + 1
+        }
+        if len(missing) == 0 {
+            break
+        }
+        i = 0
+        for i < len(missing) {
+            name := missing[i]
+            [rep, ae] = reflect_ask(call, REQ_FILE_BY_FILENAME, name)
+            if ae != nil || rep.err_code >= 0 {
+                res.code = ask_status(call, rep)
+                call.Close()
+                return res, errors.wrap("grpc: fetching " + name + " from the server", ask_error(rep, ae))
+            }
+            ae2 := file_add(set, rep)
+            if ae2 != nil {
+                call.Close()
+                return res, ae2
+            }
+            if !str_contains(set.names, name) {
+                call.Close()
+                return res, gerr("the server didn't send " + name)
+            }
+            i = i + 1
+        }
+    }
+    call.CloseSend()
+    // Assemble the FileDescriptorSet: repeated field 1, one
+    // FileDescriptorProto each.
+    let setfs: []proto.Field = nil
+    i = 0
+    for i < len(set.raws) {
+        setfs = push(setfs, proto.LenField(1, set.raws[i]))
+        i = i + 1
+    }
+    [reg, pe] = proto.ParseFileDescriptorSet(proto.EncodeMessage(setfs))
+    if pe != nil {
+        call.Close()
+        return res, errors.wrap("grpc: reading the server's schema", pe)
+    }
+    res.registry = reg
+    res.files = set.names
+    call.Close()
+    return res, nil
+}
+
+// Reflect fetches a schema by server reflection (G2): symbols empty →
+// every service the server lists; otherwise file-containing-symbol
+// per name. v1 is tried first, v1alpha on UNIMPLEMENTED; when neither
+// answers the error is ErrNoReflection's upstream text.
+fn Reflect(client: ref GRPCClient, symbols: []str) -> [own ReflectResult, err] {
+    [r, e] = reflect_with(client, REFLECT_V1, symbols)
+    if e == nil {
+        return r, nil
+    }
+    if r.code == 12 {
+        [r2, e2] = reflect_with(client, REFLECT_V1ALPHA, symbols)
+        if e2 == nil {
+            return r2, nil
+        }
+        if r2.code == 12 {
+            return nil, gerr("the server has no reflection service: add its proto files on the Proto tab")
+        }
+        return nil, e2
+    }
+    return nil, e
+}
