@@ -1,6 +1,6 @@
 # WI-0021 plan — M4e gRPC and WebSocket protocol support
 
-Implements `artifacts/spec.md` under ADR-0056/0055/0056. Harness answer
+Implements `artifacts/spec.md` under ADR-0056/0057/0058. Harness answer
 (spec §12 open question): **scripted in-repo fixture servers**, extending
 the established `core/http` `Fx` pattern — it already has a minimal
 server-side h2 peer (`fixture_test.oxl` h2_start, WI-0013 P3) built on
