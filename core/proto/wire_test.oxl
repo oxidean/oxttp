@@ -45,7 +45,7 @@ fn test_varint_encode_vectors() {
     testing.expect_streq(hexenc(varint_bytes(127)), "7f", "varint 127")
     testing.expect_streq(hexenc(varint_bytes(128)), "8001", "varint 128")
     testing.expect_streq(hexenc(varint_bytes(300)), "ac02", "varint 300")
-    testing.expect_streq(hexenc(varint_bytes(4294967296)), "808080801001", "varint 2^32")
+    testing.expect_streq(hexenc(varint_bytes(4294967296)), "8080808010", "varint 2^32")
     // negative int64 → canonical 10-byte two's-complement encoding
     testing.expect_streq(hexenc(varint_bytes(0 - 1)), "ffffffffffffffffff01", "varint -1")
     testing.expect_streq(hexenc(varint_bytes(0 - 2)), "feffffffffffffffff01", "varint -2")

@@ -5,8 +5,6 @@ package websocket
 // Unlike std/net/websocket the request head is built by the caller:
 // enabled header rows verbatim, cookies, auth, user-agent, proxy —
 // validate_handshake itself is a verbatim std port (RFC 6455 §4.2.2).
-import "std/errors"
-
 import "std/strconv"
 
 import "std/crypto/sha1"

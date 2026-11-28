@@ -94,7 +94,7 @@ fn kitchen_hex() -> str {
         "6b28013001620670726f746f33"
 }
 
-fn kitchen_registry() -> [Registry, err] {
+fn kitchen_registry() -> [own Registry, err] {
     return ParseFileDescriptorSet(hxb(kitchen_hex()))
 }
 
@@ -113,8 +113,9 @@ fn test_fixture_symbols() {
     testing.expect(mi >= 0, "kitchen sink resolves")
     m := r.messages[mi]
     testing.expect_eq(len(m.fields), 32, "32 fields")
-    testing.expect_eq(len(m.oneofs), 1, "one oneof")
+    testing.expect_eq(len(m.oneofs), 2, "real plus proto3-optional synthetic oneofs")
     testing.expect_streq(m.oneofs[0], "pick", "oneof name")
+    testing.expect_streq(m.oneofs[1], "_maybe", "optional synthetic oneof name")
 
     // leading-dot references resolve the same
     testing.expect(r.find_message_index(".oxttp.test.v1.KitchenSink") == mi, "dotted resolves")

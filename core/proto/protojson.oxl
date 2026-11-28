@@ -17,36 +17,32 @@ import "std/encoding/json"
 
 import "std/encoding/base64"
 
+import "std/reflect"
+
 // ---------- IEEE-754 ----------
 
-// Bit-exact f64 conversion rides the runtime's field lanes — mkbuf
-// scratch memory, write the float, read the bits (reflect.oxl idiom).
-// Freed by hand: mkbuf memory sits outside the scope arena.
-extern fn rt_field_f64(addr: int) -> float
-
-extern fn rt_field_f64bits(addr: int) -> int
-
-extern fn rt_field_set_f64(addr: int, v: float)
-
-extern fn rt_field_set_f64bits(addr: int, v: int)
-
-extern fn rt_free(p: own void)
-
-// f64_to_bits is the exact IEEE-754 bit pattern of f.
+// Bit-exact f64 conversion rides std/reflect's raw float lane rather
+// than fabricating runtime addresses by hand.
 fn f64_to_bits(f: float) -> int {
-    buf := mkbuf(16)
-    rt_field_set_f64(buf, f)
-    bits := rt_field_f64bits(buf)
-    rt_free(buf)
+    c := new(f)
+    rv := value_of(c)
+    [bits, e] = rv.fbits()
+    if e != nil {
+        return 0
+    }
     return bits
 }
 
 // bits_to_f64 is the exact inverse.
 fn bits_to_f64(bits: int) -> float {
-    buf := mkbuf(16)
-    rt_field_set_f64bits(buf, bits)
-    f := rt_field_f64(buf)
-    rt_free(buf)
+    c := new(0.0)
+    rv := value_of_mut(c)
+    rv.set_fbits(bits)
+    rr := value_of(c)
+    [f, e] = rr.f64()
+    if e != nil {
+        return 0.0
+    }
     return f
 }
 
@@ -139,7 +135,7 @@ fn bits_to_f32(bits: int) -> float {
     }
     frac := itof(m) / 8388608.0
     if biased == 0 {
-        return sign * frac * 1.0e-38
+        return sign * frac * 0.00000000000000000000000000000000000001
     }
     x := 1.0 + frac
     ee := biased - 127
@@ -652,19 +648,31 @@ fn enc_message(r: ref Registry, m: FMessage, j: ref json.Json) -> [[]byte, err] 
         return nil, errors.new("protojson: expected object for " + m.name)
     }
     let out: []byte = nil
+    // Validate member names first, then emit in descriptor order. Wire
+    // ordering is semantically irrelevant, but canonical output keeps
+    // golden vectors stable regardless of source object member order.
     mem := j.child
     for mem != nil {
-        fi := m.find_field_by_name(mem.key)
-        if fi < 0 {
+        if m.find_field_by_name(mem.key) < 0 {
             return nil, errors.new("protojson: unknown field \"" + mem.key + "\" in " + m.name)
         }
-        ff := m.fields[fi]
-        [enc, e] = enc_field(r, m, ff, mem)
-        if e != nil {
-            return nil, e
-        }
-        out = catbytes(out, enc)
         mem = mem.next
+    }
+    fi := 0
+    for fi < len(m.fields) {
+        ff := m.fields[fi]
+        mem = j.child
+        for mem != nil {
+            if mem.key == ff.name || mem.key == ff.json_name {
+                [enc, e] = enc_field(r, m, ff, mem)
+                if e != nil {
+                    return nil, e
+                }
+                out = catbytes(out, enc)
+            }
+            mem = mem.next
+        }
+        fi = fi + 1
     }
     return out, nil
 }
@@ -794,6 +802,9 @@ fn enc_wkt(r: ref Registry, wk: str, j: ref json.Json) -> [[]byte, err] {
             return nil, errors.new("protojson: Duration expects a string like \"1.5s\"")
         }
         return enc_duration(j.s)
+    }
+    if wk == "Struct" {
+        return enc_wkt_struct(r, j)
     }
     // wrappers: the bare scalar lands in field 1
     if len(wk) > 5 && substr(wk, len(wk) - 5, len(wk)) == "Value" {

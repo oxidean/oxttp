@@ -141,10 +141,14 @@ fn (d mut Decoder) fixed64() -> [int, err] {
     if len(d.buf) - d.pos < 8 {
         return 0, errors.new("proto: truncated fixed64")
     }
-    lo := 0
-    [lo, _e] = d.fixed32()
-    hi := 0
-    [hi, _e] = d.fixed32()
+    [lo, le] = d.fixed32()
+    if le != nil {
+        return 0, le
+    }
+    [hi, he] = d.fixed32()
+    if he != nil {
+        return 0, he
+    }
     return lo + hi * 4294967296, nil
 }
 

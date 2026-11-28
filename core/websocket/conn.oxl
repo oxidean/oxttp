@@ -5,8 +5,6 @@ package websocket
 // fragmentation reassembly, close handshake, deadline discipline. The
 // differences from std are all in handshake.oxl (caller-controlled
 // headers/proxy); the frame-level behavior mirrors std exactly.
-import "std/errors"
-
 import "std/unicode/utf8"
 
 // Message kind values: TEXT=1, BINARY=2, CLOSE=0.
