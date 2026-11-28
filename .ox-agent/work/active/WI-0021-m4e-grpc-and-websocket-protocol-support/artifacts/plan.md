@@ -1,6 +1,6 @@
 # WI-0021 plan — M4e gRPC and WebSocket protocol support
 
-Implements `artifacts/spec.md` under ADR-0054/0055/0056. Harness answer
+Implements `artifacts/spec.md` under ADR-0056/0055/0056. Harness answer
 (spec §12 open question): **scripted in-repo fixture servers**, extending
 the established `core/http` `Fx` pattern — it already has a minimal
 server-side h2 peer (`fixture_test.oxl` h2_start, WI-0013 P3) built on
@@ -113,7 +113,7 @@ Deps: P4 + P5.
 
 - core/model: MessageEvent, stream snapshot struct, WebSocketStatus,
   GRPCStatus wiring into Response (share-shape flag for WI-0020 SSE).
-- spawn-based worker loop per ADR-0056: queue bounds, close signal,
+- spawn-based worker loop per ADR-0058: queue bounds, close signal,
   immutable snapshots, ticker-batched publishing (~100ms), log caps
   10k/64 MiB with upstream cap messages, timeout discipline (connect +
   per-write only).

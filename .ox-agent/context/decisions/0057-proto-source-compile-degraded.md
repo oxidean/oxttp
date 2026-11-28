@@ -1,4 +1,4 @@
-# ADR-0055 — `.proto` source compilation degrades; descriptor sets and reflection carry the schema
+# ADR-0057 — `.proto` source compilation degrades; descriptor sets and reflection carry the schema
 
 - Status: accepted
 - Date: 2026-11-28

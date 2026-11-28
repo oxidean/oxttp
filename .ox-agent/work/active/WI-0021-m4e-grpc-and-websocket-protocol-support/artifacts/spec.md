@@ -3,8 +3,8 @@
 Corpus: `docs/corpus/corpus-posting.md` §7.3, §7.4, plus §5.2 (schema —
 already decoded), §4.14/§4.15 (response panel), §7.7 (grpcurl export),
 §1.4 (`run`). Upstream pin verified: posting @32c4566. Decisions:
-ADR-0054 (mirror over owned transport), ADR-0055 (.proto-source
-degradation), ADR-0056 (stream workers). Reads with
+ADR-0056 (mirror over owned transport), ADR-0057 (.proto-source
+degradation), ADR-0058 (stream workers). Reads with
 `context/references/oxl-grpc-websocket-surfaces.md`.
 
 ## 1. Scope
@@ -14,7 +14,7 @@ protojson, interactive streams, headless run, grpcurl export) and
 WebSocket (handshake with full headers/auth/cookies/proxy, interactive
 send/disconnect, headless run), for both TUI and `run` CLI mode.
 Out of scope: xh CLI (no corpus rows), `.proto` source compilation
-(ADR-0055), unix sockets / IPv6 / H2 flow-control (oxl-blocked),
+(ADR-0057), unix sockets / IPv6 / H2 flow-control (oxl-blocked),
 gRPC-Web/Connect, compression, per-request client certs for gRPC
 (corpus itself excludes all of these except where noted), Postman/
 grpcurl import.
@@ -40,7 +40,7 @@ core/grpc/      target.oxl      ParseGRPCTarget port (verbatim semantics)
                 stream.oxl      Stream send-side state machine (TakesMessages,
                                 queue, close-discards)
                 h2conn.oxl      grpc framing on std/net/http2 over core/http
-                                owned dial (mirror of std/net/grpc, ADR-0054)
+                                owned dial (mirror of std/net/grpc, ADR-0056)
 core/websocket/ handshake.oxl   HTTP/1.1 Upgrade over owned dial: custom
                                 headers, cookies, auth, proxy CONNECT, sub-
                                 protocols, validation per RFC 6455
@@ -69,7 +69,7 @@ G2. Schema resolution: Proto tab empty → server reflection (v1, fall back
     v1alpha on UNIMPLEMENTED; `ErrNoReflection` text when neither);
     `proto.files` non-empty → descriptor sets parsed locally; `.proto`
     source files → hard error at send time naming the file + the
-    `protoc --descriptor_set_out` workaround (ADR-0055). Import paths
+    `protoc --descriptor_set_out` workaround (ADR-0057). Import paths
     default to collection dir; every file must sit under one import path
     (upstream validation). Reflection re-fetched every send; proto-file
     schema cached within a send only.
@@ -85,7 +85,7 @@ G5. Wire: unary/server-stream open calls send first message then listen;
     streams into an open call; `stream`/`alt+j` opens/ends the send side;
     `escape` cancels (RST_STREAM); no timeout once connected — request
     timeout covers connect + unary only; `grpc-timeout` header not sent
-    for interactive streams (ADR-0054.5).
+    for interactive streams (ADR-0056.5).
 G6. Per-send new connection; nothing outlives a call.
 G7. Metadata: enabled request headers → outgoing metadata, lowercased;
     `-bin` keys base64; `user-agent` passed through; auth headers per
@@ -149,7 +149,7 @@ W8. Failed handshake (non-101) produces a normal HTTP-flavored response
 W9. Transcript: events serialize to JSON with base64 bodies,
     `BodyContentType: application/json` — headless/export path.
 
-## 5. Streaming/event model (ADR-0056)
+## 5. Streaming/event model (ADR-0058)
 
 S1. One spawned worker per connection; sole fd owner. UI holds handle:
     bounded send queue (ws 32), close signal, snapshot channel.
@@ -228,7 +228,7 @@ R2. `posting run` headless: gRPC executes to completion (send request
 ## 10. Deviations (explicit, recorded in parity matrix)
 
 D1. `.proto` source compilation unsupported — hard send-time error with
-    protoc workaround (ADR-0055). Descriptor sets + reflection faithful.
+    protoc workaround (ADR-0057). Descriptor sets + reflection faithful.
 D2. `unix:`/`unix:///` gRPC targets unsupported — no AF_UNIX in oxl
     std/net; error names the limitation. `[::1]`/`[::]`/IPv6 targets
     unsupported (IPv4-only stack). oxl upstream issue to be filed.

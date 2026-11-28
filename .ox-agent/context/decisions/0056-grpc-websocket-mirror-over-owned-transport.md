@@ -1,4 +1,4 @@
-# ADR-0054 — gRPC and WebSocket mirror std over the owned transport
+# ADR-0056 — gRPC and WebSocket mirror std over the owned transport
 
 - Status: accepted
 - Date: 2026-11-28

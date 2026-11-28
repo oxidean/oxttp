@@ -1,4 +1,4 @@
-# ADR-0056 — streaming kinds run worker-per-connection on spawn+channels
+# ADR-0058 — streaming kinds run worker-per-connection on spawn+channels
 
 - Status: accepted
 - Date: 2026-11-28
