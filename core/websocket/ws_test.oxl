@@ -1,0 +1,735 @@
+package websocket
+
+// WebSocket fixture + conn tests (WI-0021 P5, acceptance A5). A
+// hand-rolled ws peer in the Fx pattern: accepts, performs the HTTP
+// Upgrade itself (nonce read off the wire, accept-key computed), then
+// runs a line-based frame script:
+//   "E"          read one client frame — data echoed verbatim, ping
+//                answered, close echoed then halt; frame recorded
+//   "W"          read one client frame, record only
+//   "M op fin hex"  send frame (unmasked) with opcode/fin/payload
+//   "C code reason" send close, then drain until client close/EOF
+//   "P proto"    add Sec-WebSocket-Protocol to the 101 response
+//   "!status"    answer a non-101 status line instead of upgrading
+//   "X"          close the socket, halt
+// Script exhaustion drains the socket: frames recorded, pings
+// answered, close echoed then halt. Frame records land in cap as
+// "F op fin mask len hex" plus the request head verbatim.
+import "std/testing"
+
+import "std/errors"
+
+import "std/net"
+
+import "std/strconv"
+
+import "std/crypto/sha1"
+
+import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/model"
+
+extern fn set_rcvtimo(fd: int, sec: int)
+
+fn errstr(e: err) -> str {
+    if e == nil {
+        return ""
+    }
+    return errors.msg(e)
+}
+
+fn ws_hexval(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 65 && c <= 70 {
+        return c - 55
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    return 0 - 1
+}
+
+struct WsFx {
+    l: net.Listener,
+    port: int,
+    cap: own []str,
+}
+
+fn ws_hex(b: []byte) -> str {
+    d := "0123456789abcdef"
+    out := ""
+    i := 0
+    for i < len(b) {
+        out = out + substr(d, b[i] / 16, b[i] / 16 + 1) + substr(d, b[i] % 16, b[i] % 16 + 1)
+        i = i + 1
+    }
+    return out
+}
+
+fn ws_unhex(s: str) -> []byte {
+    out := mkslice(byte, 0)
+    i := 0
+    for i + 1 < len(s) {
+        hi := ws_hexval(byteat(s, i))
+        lo := ws_hexval(byteat(s, i + 1))
+        if hi >= 0 && lo >= 0 {
+            out = push(out, hi * 16 + lo)
+        }
+        i = i + 2
+    }
+    return out
+}
+
+fn ws_start(script: str) -> own WsFx {
+    [l, e] = net.listen(0)
+    testing.expect(e == nil, "wsfx listen")
+    f := new(WsFx)
+    f.l = l
+    f.port = l.port()
+    f.cap = new(mkslice(str, 1))
+    s := mkslice(str, 1)
+    s[0] = script
+    spawnBlocking ws_serve(l, new(s), f.cap)
+    return f
+}
+
+fn ws_serve(l: net.Listener, script: own []str, cap: own []str) {
+    set_rcvtimo(l.rawfd(), 30)
+    [c, e] = l.accept()
+    if e != nil {
+        l.close()
+        return
+    }
+    ws_conn(c, script[0], cap)
+    l.close()
+}
+
+fn ws_write_all(c: net.Conn, b: []byte) {
+    off := 0
+    for off < len(b) {
+        [n, e] = c.write(b[off:])
+        if e != nil || n <= 0 {
+            return
+        }
+        off = off + n
+    }
+}
+
+fn ws_read_exact(c: net.Conn, n: int) -> []byte {
+    out := mkslice(byte, 0)
+    for len(out) < n {
+        scratch := mkslice(byte, n - len(out))
+        [got, e] = c.read(scratch)
+        if e != nil || got <= 0 {
+            return out
+        }
+        i := 0
+        for i < got {
+            out = push(out, scratch[i])
+            i = i + 1
+        }
+    }
+    return out
+}
+
+// ws_read_head reads the client upgrade request through CRLFCRLF.
+fn ws_read_head(c: net.Conn) -> str {
+    out := mkslice(byte, 0)
+    scratch := mkslice(byte, 1024)
+    for find(out as str, "\r\n\r\n") < 0 && len(out) < 16384 {
+        [n, e] = c.read(scratch)
+        if e != nil || n <= 0 {
+            break
+        }
+        i := 0
+        for i < n {
+            out = push(out, scratch[i])
+            i = i + 1
+        }
+    }
+    return out as str
+}
+
+// ws_head_field extracts one request header value.
+fn ws_head_field(head: str, name: str) -> str {
+    pos := 0
+    for pos < len(head) {
+        eol := find_from(head, "\r\n", pos)
+        if eol < 0 {
+            eol = len(head)
+        }
+        line := substr(head, pos, eol)
+        colon := find(line, ":")
+        if colon > 0 && lwr(substr(line, 0, colon)) == name {
+            return trim(substr(line, colon + 1, len(line)))
+        }
+        pos = eol + 2
+    }
+    return ""
+}
+
+// ws_send_frame writes one unmasked server frame.
+fn ws_send_frame(c: net.Conn, op: int, fin: bool, payload: []byte) {
+    h := mkslice(byte, 0)
+    first := op
+    if fin {
+        first = first | 128
+    }
+    h = push(h, first)
+    n := len(payload)
+    if n < 126 {
+        h = push(h, n)
+    } else {
+        if n <= 65535 {
+            h = push(h, 126)
+            h = push(h, n / 256)
+            h = push(h, n % 256)
+        } else {
+            h = push(h, 127)
+            i := 7
+            for i >= 0 {
+                h = push(h, n / pow256(i) % 256)
+                i = i - 1
+            }
+        }
+    }
+    ws_write_all(c, append_bytes(h, payload))
+}
+
+// SrvFrame is one decoded client frame at the fixture — op -1 on
+// socket EOF/error.
+struct SrvFrame { fin: int, op: int, masked: int, data: []byte }
+
+// ws_read_frame reads one client frame (unmasking the payload).
+fn ws_read_frame(c: net.Conn) -> SrvFrame {
+    bad := SrvFrame{fin: 0, op: 0 - 1, masked: 0, data: nil}
+    h := ws_read_exact(c, 2)
+    if len(h) < 2 {
+        return bad
+    }
+    fin := 0
+    if (h[0] & 128) != 0 {
+        fin = 1
+    }
+    op := h[0] & 15
+    masked := 0
+    if (h[1] & 128) != 0 {
+        masked = 1
+    }
+    n := h[1] & 127
+    if n == 126 {
+        ext := ws_read_exact(c, 2)
+        if len(ext) < 2 {
+            return bad
+        }
+        n = ext[0] * 256 + ext[1]
+    } else {
+        if n == 127 {
+            ext := ws_read_exact(c, 8)
+            if len(ext) < 8 {
+                return bad
+            }
+            n = 0
+            i := 0
+            for i < 8 {
+                n = n * 256 + ext[i]
+                i = i + 1
+            }
+        }
+    }
+    mask := ws_read_exact(c, 4)
+    if masked != 0 && len(mask) < 4 {
+        return bad
+    }
+    payload := ws_read_exact(c, n)
+    if len(payload) < n {
+        return bad
+    }
+    if masked != 0 {
+        payload = xor_mask(payload, mask)
+    }
+    return SrvFrame{fin: fin, op: op, masked: masked, data: payload}
+}
+
+// ws_frame_log records one client frame in the dump.
+fn ws_frame_log(fr: SrvFrame) -> str {
+    return "F " + itoa(fr.op) + " " + itoa(fr.fin) + " " + itoa(fr.masked) + " " + itoa(len(fr.data)) + " " + ws_hex(fr.data) + "\n"
+}
+
+// ws_drain is the post-script default: read client frames, answer
+// pings, echo close then halt.
+fn ws_drain(c: net.Conn, dump: str) -> str {
+    for true {
+        fr := ws_read_frame(c)
+        if fr.op < 0 {
+            return dump
+        }
+        dump = dump + ws_frame_log(fr)
+        if fr.op == 9 {
+            ws_send_frame(c, 10, true, fr.data)
+        }
+        if fr.op == 8 {
+            ws_send_frame(c, 8, true, fr.data)
+            return dump
+        }
+    }
+    return dump
+}
+
+// ws_conn runs the server side: request head, upgrade (or the "!"
+// response), then the frame script.
+fn ws_conn(c: net.Conn, script: str, cap: own []str) {
+    defer c.close()
+    set_rcvtimo(c.rawfd(), 20)
+    head := ws_read_head(c)
+    dump := head
+    rest := script
+    if len(rest) > 0 && byteat(rest, 0) == 33 {
+        nl := find(rest, "\n")
+        status := rest
+        if nl >= 0 {
+            status = substr(rest, 1, nl)
+            rest = substr(rest, nl + 1, len(rest))
+        } else {
+            status = substr(rest, 1, len(rest))
+            rest = ""
+        }
+        ws_write_all(c, (status + "\r\nContent-Length: 0\r\n\r\n") as []byte)
+        cap[0] = dump
+        return
+    }
+    proto := ""
+    if starts(rest, "P ") {
+        nl := find(rest, "\n")
+        if nl >= 0 {
+            proto = trim(substr(rest, 2, nl))
+            rest = substr(rest, nl + 1, len(rest))
+        } else {
+            proto = trim(substr(rest, 2, len(rest)))
+            rest = ""
+        }
+    }
+    key := ws_head_field(head, "sec-websocket-key")
+    accept := base64.encode(sha1.sum((key + WS_GUID) as []byte))
+    resp := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: " + accept + "\r\n"
+    if len(proto) > 0 {
+        resp = resp + "Sec-WebSocket-Protocol: " + proto + "\r\n"
+    }
+    ws_write_all(c, (resp + "\r\n") as []byte)
+    for len(rest) > 0 {
+        nl := find(rest, "\n")
+        line := rest
+        if nl >= 0 {
+            line = substr(rest, 0, nl)
+            rest = substr(rest, nl + 1, len(rest))
+        } else {
+            rest = ""
+        }
+        if len(line) < 1 {
+            continue
+        }
+        op := byteat(line, 0)
+        if op == 69 {
+            fr := ws_read_frame(c)
+            if fr.op < 0 {
+                cap[0] = dump
+                return
+            }
+            dump = dump + ws_frame_log(fr)
+            if fr.op == 9 {
+                ws_send_frame(c, 10, true, fr.data)
+            } else {
+                if fr.op == 8 {
+                    ws_send_frame(c, 8, true, fr.data)
+                    dump = ws_drain(c, dump)
+                    cap[0] = dump
+                    return
+                }
+                ws_send_frame(c, fr.op, fr.fin != 0, fr.data)
+            }
+            continue
+        }
+        if op == 87 {
+            fr := ws_read_frame(c)
+            if fr.op < 0 {
+                cap[0] = dump
+                return
+            }
+            dump = dump + ws_frame_log(fr)
+            continue
+        }
+        if op == 77 {
+            // M op fin hex
+            p1 := find(line, " ")
+            p2 := find_from(line, " ", p1 + 1)
+            p3 := find_from(line, " ", p2 + 1)
+            [fop, _e1] = strconv.atoi(substr(line, p1 + 1, p2))
+            [ffin, _e2] = strconv.atoi(substr(line, p2 + 1, p3))
+            ws_send_frame(c, fop, ffin != 0, ws_unhex(substr(line, p3 + 1, len(line))))
+            continue
+        }
+        if op == 83 {
+            // S hex — write literal raw bytes (masked-frame probes).
+            p1 := find(line, " ")
+            ws_write_all(c, ws_unhex(substr(line, p1 + 1, len(line))))
+            continue
+        }
+        if op == 67 {
+            // C code [reason]
+            p1 := find(line, " ")
+            p2 := find_from(line, " ", p1 + 1)
+            code_s := substr(line, p1 + 1, len(line))
+            reason := ""
+            if p2 >= 0 {
+                code_s = substr(line, p1 + 1, p2)
+                reason = substr(line, p2 + 1, len(line))
+            }
+            [code, _e3] = strconv.atoi(code_s)
+            payload := mkslice(byte, 0)
+            payload = push(payload, code / 256)
+            payload = push(payload, code % 256)
+            payload = append_bytes(payload, reason as []byte)
+            ws_send_frame(c, 8, true, payload)
+            dump = ws_drain(c, dump)
+            cap[0] = dump
+            return
+        }
+        if op == 88 {
+            cap[0] = dump
+            return
+        }
+    }
+    dump = ws_drain(c, dump)
+    cap[0] = dump
+}
+
+// ws_wait spins until the fixture records its dump.
+fn ws_wait(f: ref WsFx) -> str {
+    i := 0
+    for i < 400 {
+        if len(f.cap[0]) > 0 {
+            return f.cap[0]
+        }
+        i = i + 1
+        msleep(5)
+    }
+    return f.cap[0]
+}
+
+fn ws_req() -> model.Req {
+    return model.Req{method: "GET", url: "", headers: nil, body: model.Body.Empty, timeout_ms: 0, follow: false, max_redirects: 0, httpver: "", synth: nil, verify: "", jar_off: false, h2: "", ssl_min: 0, ssl_max: 0, cert_pem: "", key_pem: "", proxies: nil, proxy_env: nil, no_proxy: "", proxy_go: false, cgi: false, max_body_bytes: 0}
+}
+
+fn ws_dial(port: int, extra: str, subs: []str) -> [DialResult, err] {
+    [u, ue] = ParseWsUrl("ws://127.0.0.1:" + itoa(port) + "/chat?x=1")
+    if ue != nil {
+        return DialResult{conn: badconn(), header: "", protocol: ""}, ue
+    }
+    return Dial(u, ws_req(), extra, subs, 30000, 0, 0)
+}
+
+fn test_ws_parse_url() {
+    [u, e] = ParseWsUrl("ws://example.com")
+    testing.expect(e == nil, "plain ws")
+    testing.expect_streq(u.host, "example.com", "host")
+    testing.expect_eq(u.port, 80, "default ws port")
+    testing.expect_streq(u.path, "/", "default path")
+    testing.expect(!u.secure, "not secure")
+    [u2, e2] = ParseWsUrl("wss://example.com/chat?x=1")
+    testing.expect(e2 == nil, "wss with path")
+    testing.expect_eq(u2.port, 443, "default wss port")
+    testing.expect(u2.secure, "secure")
+    testing.expect_streq(u2.path, "/chat?x=1", "path+query")
+    [u3, e3] = ParseWsUrl("ws://example.com:8080/p")
+    testing.expect(e3 == nil, "explicit port")
+    testing.expect_eq(u3.port, 8080, "port parsed")
+    [u4, e4] = ParseWsUrl("ws://example.com?q=1")
+    testing.expect(e4 == nil, "query only")
+    testing.expect_streq(u4.path, "/?q=1", "query-only path")
+    [_b1, e5] = ParseWsUrl("http://example.com")
+    testing.expect(e5 != nil, "http scheme rejected")
+    [_b2, e6] = ParseWsUrl("ws://")
+    testing.expect(e6 != nil, "empty authority rejected")
+    [_b3, e7] = ParseWsUrl("ws://example.com/#frag")
+    testing.expect(e7 != nil, "fragment rejected")
+    [_b4, e8] = ParseWsUrl("ws://user@example.com/")
+    testing.expect(e8 != nil, "userinfo rejected")
+    [_b5, e9] = ParseWsUrl("ws://example.com:0/")
+    testing.expect(e9 != nil, "zero port rejected")
+    [_b6, e10] = ParseWsUrl("ws://example.com:99999/")
+    testing.expect(e10 != nil, "oversize port rejected")
+    [_b7, e11] = ParseWsUrl("ws://example.com:ab/")
+    testing.expect(e11 != nil, "non-numeric port rejected")
+    [_b8, e12] = ParseWsUrl("ws://exa mple.com/")
+    testing.expect(e12 != nil, "host charset rejected")
+}
+
+fn test_ws_subprotocols() {
+    e := ValidateSubprotocols(nil)
+    testing.expect(e == nil, "nil subs ok")
+    subs := push(mkslice(str, 0), "chat")
+    subs = push(subs, "super.v2")
+    e = ValidateSubprotocols(subs)
+    testing.expect(e == nil, "token list ok")
+    dup := push(mkslice(str, 0), "chat")
+    dup = push(dup, "chat")
+    e = ValidateSubprotocols(dup)
+    testing.expect(e != nil, "duplicate rejected")
+    bad := push(mkslice(str, 0), "bad token")
+    e = ValidateSubprotocols(bad)
+    testing.expect(e != nil, "space token rejected")
+}
+
+fn test_ws_build_head() {
+    [u, e] = ParseWsUrl("ws://example.com:8080/chat?x=1")
+    testing.expect(e == nil, "url parse")
+    subs := push(mkslice(str, 0), "chat")
+    subs = push(subs, "v2")
+    head := BuildRequestHead(u, "NONCE==", "Cookie: a=b\r\nUser-Agent: ua/1\r\n", subs)
+    testing.expect(starts(head, "GET /chat?x=1 HTTP/1.1\r\n"), "request line: " + head)
+    testing.expect(find(head, "Host: example.com:8080\r\n") >= 0, "host row")
+    testing.expect(find(head, "Upgrade: websocket\r\n") >= 0, "upgrade row")
+    testing.expect(find(head, "Connection: Upgrade\r\n") >= 0, "connection row")
+    testing.expect(find(head, "Sec-WebSocket-Key: NONCE==\r\n") >= 0, "key row")
+    testing.expect(find(head, "Sec-WebSocket-Version: 13\r\n") >= 0, "version row")
+    testing.expect(find(head, "Sec-WebSocket-Protocol: chat, v2\r\n") >= 0, "subs row")
+    testing.expect(find(head, "Cookie: a=b\r\nUser-Agent: ua/1\r\n") >= 0, "extra verbatim")
+    testing.expect(len(head) >= 4 && substr(head, len(head) - 4, len(head)) == "\r\n\r\n", "terminating blank line")
+    // default port suppressed from Host
+    [u2, _e] = ParseWsUrl("wss://example.com/")
+    head2 := BuildRequestHead(u2, "K", "", nil)
+    testing.expect(find(head2, "Host: example.com\r\n") >= 0, "default port hidden")
+}
+
+fn test_ws_validate_handshake() {
+    // RFC 6455 §1.3 vector: nonce → accept.
+    ok := "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n"
+    [proto, e] = ValidateHandshake(ok, "dGhlIHNhbXBsZSBub25jZQ==", nil)
+    testing.expect(e == nil, "RFC vector accepts: " + errstr(e))
+    testing.expect_streq(proto, "", "no subprotocol")
+    [_p, e2] = ValidateHandshake("HTTP/1.1 200 OK\r\n\r\n", "k", nil)
+    testing.expect(e2 != nil, "non-101 rejected")
+    [_p2, e3] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: wrong\r\n\r\n", "k", nil)
+    testing.expect(e3 != nil, "bad accept rejected")
+    [_p3, e4] = ValidateHandshake("HTTP/1.1 101\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", nil)
+    testing.expect(e4 != nil, "missing upgrade rejected")
+    [_p4, e5] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Extensions: x\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", nil)
+    testing.expect(e5 != nil, "unsolicited extension rejected")
+    offered := push(mkslice(str, 0), "chat")
+    [p6, e6] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: chat\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", offered)
+    testing.expect(e6 == nil, "offered subprotocol ok")
+    testing.expect_streq(p6, "chat", "protocol returned")
+    [_p7, e7] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Protocol: other\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", offered)
+    testing.expect(e7 != nil, "unoffered subprotocol rejected")
+    // Connection token inside a list still counts (RFC 7230 list).
+    [p8, e8] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: WebSocket\r\nConnection: keep-alive, Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", nil)
+    testing.expect(e8 == nil, "token list connection ok")
+    [_p9, e9] = ValidateHandshake("HTTP/1.1 101\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\nSec-WebSocket-Accept: s3pPLMBiTxaQ9kYGzzhZRbK+xOo=\r\n\r\n", "dGhlIHNhbXBsZSBub25jZQ==", nil)
+    testing.expect(e9 != nil, "duplicate accept rejected")
+}
+
+fn test_ws_frame_codec() {
+    mask := "abcd" as []byte
+    frame := encode_frame(mask, 1, true, "hi" as []byte)
+    testing.expect_eq(frame[0], 129, "fin+text opcode")
+    testing.expect_eq(frame[1], 130, "masked len 2")
+    testing.expect_eq(frame[2], 97, "mask byte 0")
+    testing.expect_eq(frame[3], 98, "mask byte 1")
+    testing.expect_eq(frame[6], 104 ^ 97, "payload masked 0")
+    testing.expect_eq(frame[7], 105 ^ 98, "payload masked 1")
+    // 126-length path
+    big := mkslice(byte, 200)
+    frame2 := encode_frame(mask, 2, false, big)
+    testing.expect_eq(frame2[0], 2, "binary no-fin")
+    testing.expect_eq(frame2[1], 254, "16-bit length marker")
+    testing.expect_eq(frame2[2], 0, "len hi")
+    testing.expect_eq(frame2[3], 200, "len lo")
+    // xor_mask roundtrip
+    back := xor_mask(xor_mask("hello" as []byte, mask), mask)
+    testing.expect_streq(back as str, "hello", "mask roundtrip")
+}
+
+fn test_ws_echo() {
+    f := ws_start("E\nE\nE")
+    [r, de] = ws_dial(f.port, "Cookie: sid=1\r\n", nil)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("hello ws")
+    testing.expect(we == nil, "write_text")
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "read text: " + errstr(re))
+    testing.expect_eq(m.kind, 1, "text kind")
+    testing.expect_streq(m.data as str, "hello ws", "echo text")
+    we = conn.write_binary(ws_unhex("0001fe"))
+    testing.expect(we == nil, "write_binary")
+    [m2, re2] = conn.read_message()
+    testing.expect(re2 == nil, "read binary")
+    testing.expect_eq(m2.kind, 2, "binary kind")
+    testing.expect_eq(m2.data[2], 254, "binary byte")
+    ce := conn.close(1000, "bye")
+    testing.expect(ce == nil, "close handshake: " + errstr(ce))
+    dump := ws_wait(f)
+    testing.expect(find(dump, "GET /chat?x=1 HTTP/1.1") >= 0, "request line")
+    testing.expect(find(dump, "Host: 127.0.0.1:" + itoa(f.port)) >= 0, "host row")
+    testing.expect(find(dump, "Upgrade: websocket") >= 0, "upgrade row")
+    testing.expect(find(dump, "Sec-WebSocket-Key: ") >= 0, "key sent")
+    testing.expect(find(dump, "Cookie: sid=1") >= 0, "extra header verbatim")
+    // client frames arrive masked (mask flag 1 in the record)
+    testing.expect(find(dump, "F 1 1 1 8 68656c6c6f207773") >= 0, "masked text frame recorded")
+    testing.expect(find(dump, "F 2 1 1 3 0001fe") >= 0, "masked binary frame recorded")
+    testing.expect(find(dump, "F 8 1 1") >= 0, "close frame recorded")
+    f.l.close()
+}
+
+fn test_ws_ping_pong() {
+    f := ws_start("M 9 1 6869\nW\nM 1 1 6f6b")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "read after ping")
+    testing.expect_streq(m.data as str, "ok", "text after auto-pong")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := ws_wait(f)
+    // auto-pong: opcode 10 masked, payload "hi" (6869)
+    testing.expect(find(dump, "F 10 1 1 2 6869") >= 0, "pong recorded: " + dump)
+    f.l.close()
+}
+
+fn test_ws_fragmentation() {
+    // server fragments "hello" as text(fin0) + continuation(fin1);
+    // three E ops echo the client's three fragments back
+    f := ws_start("M 1 0 68656c\nM 0 1 6c6f\nE\nE\nE")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "reassembled read: " + errstr(re))
+    testing.expect_streq(m.data as str, "hello", "fragment reassembly")
+    // client fragments when the message exceeds max_frame: the conn's
+    // own cap is 1 MiB here, so exercise the codec path directly —
+    // server E echoes each fragment frame as it arrives.
+    conn.max_frame = 4
+    we := conn.write_text("abcdefghi")
+    testing.expect(we == nil, "fragmented write")
+    [m2, re2] = conn.read_message()
+    testing.expect(re2 == nil, "echo of fragments")
+    testing.expect_streq(m2.data as str, "abcdefghi", "client fragments reassembled")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := ws_wait(f)
+    // 9 bytes at max_frame 4 → 3 frames recorded (4+4+1)
+    testing.expect(find(dump, "F 1 0 1 4") >= 0, "first fragment")
+    testing.expect(find(dump, "F 0 0 1 4") >= 0, "middle fragment")
+    testing.expect(find(dump, "F 0 1 1 1") >= 0, "final fragment")
+    f.l.close()
+}
+
+fn test_ws_protocol_errors() {
+    // invalid UTF-8 in a text frame → client protocol-fails; the
+    // std-verbatim close code is 1002 (upstream maps its own event
+    // code — a P6 runtime concern, not wire behavior).
+    f := ws_start("M 1 1 ff80\nW")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    [_m, re] = conn.read_message()
+    testing.expect(re != nil, "invalid UTF-8 errors")
+    testing.expect(find(errors.msg(re), "UTF-8") >= 0, "utf8 named: " + errors.msg(re))
+    dump := ws_wait(f)
+    testing.expect(find(dump, "F 8 1 1 2 03ea") >= 0, "1002 close sent: " + dump)
+    f.l.close()
+    // masked server frame → protocol fail (S = literal bytes:
+    // fin|text, masked|len1, 4-byte key, 1 masked payload byte)
+    f2 := ws_start("S 81810a0b0c0d00\nW")
+    [r2, de2] = ws_dial(f2.port, "", nil)
+    testing.expect(de2 == nil, "dial2")
+    conn2 := r2.conn
+    [_m2, re2] = conn2.read_message()
+    testing.expect(re2 != nil, "masked server frame errors")
+    testing.expect(find(errors.msg(re2), "masked") >= 0, "masked named: " + errors.msg(re2))
+    f2.l.close()
+}
+
+fn test_ws_close_codes() {
+    f := ws_start("C 1000 bye")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "close read: " + errstr(re))
+    testing.expect_eq(m.kind, 0, "close kind")
+    code := m.data[0] * 256 + m.data[1]
+    testing.expect_eq(code, 1000, "close code 1000")
+    testing.expect_streq(substr(m.data as str, 2, len(m.data)), "bye", "close reason")
+    f.l.close()
+    // reserved close code → protocol error
+    f2 := ws_start("C 1005")
+    [r2, de2] = ws_dial(f2.port, "", nil)
+    testing.expect(de2 == nil, "dial2")
+    conn2 := r2.conn
+    [_m2, re2] = conn2.read_message()
+    testing.expect(re2 != nil, "reserved close code errors")
+    f2.l.close()
+}
+
+fn test_ws_non_101() {
+    f := ws_start("!HTTP/1.1 200 OK")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de != nil, "non-101 dial errors")
+    testing.expect(find(errors.msg(de), "101") >= 0, "status named: " + errors.msg(de))
+    // W8: the failed head is preserved for the HTTP-flavored response.
+    testing.expect(find(r.header, "HTTP/1.1 200 OK") >= 0, "head preserved")
+    f.l.close()
+}
+
+fn test_ws_subprotocol_negotiation() {
+    subs := push(mkslice(str, 0), "chat")
+    subs = push(subs, "v2")
+    f := ws_start("P chat\nE")
+    [r, de] = ws_dial(f.port, "", subs)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    testing.expect_streq(r.protocol, "chat", "negotiated protocol")
+    conn := r.conn
+    we := conn.write_text("x")
+    testing.expect(we == nil, "send")
+    [m, re] = conn.read_message()
+    testing.expect(re == nil && m.kind == 1, "echo")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := ws_wait(f)
+    testing.expect(find(dump, "Sec-WebSocket-Protocol: chat, v2") >= 0, "offer sent")
+    f.l.close()
+    // unoffered selection → dial error
+    f2 := ws_start("P other")
+    [_r2, de2] = ws_dial(f2.port, "", subs)
+    testing.expect(de2 != nil, "unoffered selection rejected")
+    f2.l.close()
+}
+
+fn test_ws_caps() {
+    // outbound send cap: message over max_message errors pre-write;
+    // empty script → the drain echoes the client's close
+    f := ws_start("")
+    [r, de] = ws_dial(f.port, "", nil)
+    testing.expect(de == nil, "dial")
+    conn := r.conn
+    conn.max_message = 8
+    we := conn.write_text("0123456789")
+    testing.expect(we != nil, "oversize send rejected")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close still works")
+    f.l.close()
+    // inbound frame cap: server frame over max_frame → protocol fail
+    f2 := ws_start("M 1 1 " + ws_hex(mkslice(byte, 300)) + "\nW")
+    [r2, de2] = ws_dial(f2.port, "", nil)
+    testing.expect(de2 == nil, "dial2")
+    conn2 := r2.conn
+    conn2.max_frame = 100
+    [_m2, re2] = conn2.read_message()
+    testing.expect(re2 != nil, "oversize inbound frame rejected")
+    f2.l.close()
+}

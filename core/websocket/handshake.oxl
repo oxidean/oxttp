@@ -7,11 +7,19 @@ package websocket
 // validate_handshake itself is a verbatim std port (RFC 6455 §4.2.2).
 import "std/strconv"
 
+import "std/net"
+
+import "std/net/tls"
+
 import "std/crypto/sha1"
 
 import "std/crypto/rand"
 
 import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/http"
+
+import "github.com/oxidean/oxttp/core/model"
 
 let MAX_HANDSHAKE = 16384
 
@@ -412,4 +420,84 @@ fn ValidateHandshake(h: str, nonce: str, offered: []str) -> [str, err] {
         }
     }
     return hs.protocol, nil
+}
+
+// DialResult is the outcome of Dial: the validated conn, the raw
+// response head (W8 — a failed upgrade still renders an HTTP-flavored
+// response), and the negotiated subprotocol.
+struct DialResult { conn: Conn, header: str, protocol: str }
+
+fn badresult(e: err) -> [DialResult, err] {
+    return DialResult{conn: badconn(), header: "", protocol: ""}, e
+}
+
+fn as_wire(c: net.Conn) -> Wire {
+    return c
+}
+
+fn as_wire_tls(c: tls.Conn) -> Wire {
+    return c
+}
+
+// Dial connects u over the owned transport (W1/W2/W8): ws:// dials
+// DialOwnedTCP, wss:// WrapOwnedTLS with u.host as SNI/cert identity
+// and req's TLS knobs. extra is the caller's verbatim header block
+// (enabled rows, cookies, auth, user-agent); subs the offer list,
+// validated before dialing. timeout_ms bounds connect + each write —
+// reads are unbounded once connected (W6; the runtime widens the
+// deadline per-op). max_frame/max_message carry the mirror caps
+// (1 MiB / 4 MiB); zeroes take the std defaults.
+fn Dial(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    ve := ValidateSubprotocols(subs)
+    if ve != nil {
+        return badresult(ve)
+    }
+    if timeout_ms <= 0 {
+        timeout_ms = 10000
+    }
+    if max_frame <= 0 {
+        max_frame = 1048576
+    }
+    if max_message <= 0 {
+        max_message = 4194304
+    }
+    [raw, de] = http.DialOwnedTCP(u.host, u.port, timeout_ms)
+    if de != nil {
+        return badresult(de)
+    }
+    if u.secure {
+        reqbox := new(req)
+        [tv, te] = http.WrapOwnedTLS(raw, u.host, reqbox, timeout_ms)
+        if te != nil {
+            return badresult(te)
+        }
+        return dial_finish(as_wire_tls(tv), u, extra, subs, timeout_ms, max_frame, max_message)
+    }
+    return dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
+}
+
+fn dial_finish(c: Wire, u: WsUrl, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    [nonce, ne] = Nonce()
+    if ne != nil {
+        c.close()
+        return badresult(ne)
+    }
+    head := BuildRequestHead(u, nonce, extra, subs)
+    we := write_all_deadline(c, head, now_ms() + timeout_ms)
+    if we != nil {
+        c.close()
+        return badresult(we)
+    }
+    [hs, re] = read_handshake(c, timeout_ms)
+    if re != nil {
+        c.close()
+        return badresult(re)
+    }
+    [protocol, ve] = ValidateHandshake(hs.header, nonce, subs)
+    if ve != nil {
+        c.close()
+        return DialResult{conn: badconn(), header: hs.header, protocol: ""}, ve
+    }
+    conn := newconn(c, hs.tail, protocol, timeout_ms, max_frame, max_message)
+    return DialResult{conn: conn, header: hs.header, protocol: protocol}, nil
 }
