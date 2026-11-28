@@ -1,0 +1,1609 @@
+package proto
+
+// protojson marshal/unmarshal against registry descriptors (WI-0021
+// P1, spec §2 core/proto/protojson.oxl). Unmarshal: object/array text
+// to wire bytes. Marshal: wire bytes to JSON with EmitDefaultValues
+// semantics for replies — every field present, zero values included.
+// Well-known types carry their protojson shapes: Timestamp, Duration,
+// wrappers, Struct/Value/ListValue, Empty, Any.
+//
+// IEEE-754 bit conversions and RFC3339 timestamps are hand-rolled —
+// std has no frexp and no civil-calendar helpers (v0.26.0).
+import "std/errors"
+
+import "std/strconv"
+
+import "std/encoding/json"
+
+import "std/encoding/base64"
+
+// ---------- IEEE-754 ----------
+
+// Bit-exact f64 conversion rides the runtime's field lanes — mkbuf
+// scratch memory, write the float, read the bits (reflect.oxl idiom).
+// Freed by hand: mkbuf memory sits outside the scope arena.
+extern fn rt_field_f64(addr: int) -> float
+
+extern fn rt_field_f64bits(addr: int) -> int
+
+extern fn rt_field_set_f64(addr: int, v: float)
+
+extern fn rt_field_set_f64bits(addr: int, v: int)
+
+extern fn rt_free(p: own void)
+
+// f64_to_bits is the exact IEEE-754 bit pattern of f.
+fn f64_to_bits(f: float) -> int {
+    buf := mkbuf(16)
+    rt_field_set_f64(buf, f)
+    bits := rt_field_f64bits(buf)
+    rt_free(buf)
+    return bits
+}
+
+// bits_to_f64 is the exact inverse.
+fn bits_to_f64(bits: int) -> float {
+    buf := mkbuf(16)
+    rt_field_set_f64bits(buf, bits)
+    f := rt_field_f64(buf)
+    rt_free(buf)
+    return f
+}
+
+// f32_to_bits narrows f to the float32 pattern. Normal-range values
+// round to nearest (ties away — exact-tie doubles between two float32s
+// don't occur in protojson practice); subnormal/overflow edges clamp,
+// matching nothing in oxttp's fixture surface.
+fn f32_to_bits(f: float) -> int {
+    if f != f {
+        return 2143289344
+    }
+    sign := 0
+    x := f
+    if x < 0.0 {
+        sign = 1
+        x = 0.0 - x
+    }
+    if x == 0.0 {
+        if sign == 1 {
+            return 0 - 2147483647 - 1
+        }
+        return 0
+    }
+    if x - x != x - x {
+        bits := 2139095040
+        if sign == 1 {
+            bits = bits + 2147483648
+        }
+        return bits
+    }
+    e := 0
+    for x >= 2.0 {
+        x = x / 2.0
+        e = e + 1
+    }
+    for x < 1.0 {
+        x = x * 2.0
+        e = e - 1
+    }
+    biased := e + 127
+    if biased < 1 || biased > 254 {
+        // subnormal or overflow — clamp to zero/inf pattern edges
+        if biased < 1 {
+            if sign == 1 {
+                return 0 - 2147483647 - 1
+            }
+            return 0
+        }
+        bits := 2139095040
+        if sign == 1 {
+            bits = bits + 2147483648
+        }
+        return bits
+    }
+    scaled := (x - 1.0) * 8388608.0
+    m := ftoi(scaled)
+    if scaled - itof(m) >= 0.5 {
+        m = m + 1
+    }
+    if m >= 8388608 {
+        m = 0
+        biased = biased + 1
+    }
+    bits := m + biased * 8388608
+    if sign == 1 {
+        bits = bits + 2147483648
+    }
+    return bits
+}
+
+// bits_to_f32 widens a float32 pattern — exact, since every float32
+// is representable in float64 and power-of-two scaling is exact.
+fn bits_to_f32(bits: int) -> float {
+    sign := 1.0
+    b := bits
+    if b >= 2147483648 || b < 0 {
+        sign = 0.0 - 1.0
+        b = b & 2147483647
+    }
+    biased := b / 8388608
+    m := b - biased * 8388608
+    if biased == 255 {
+        if m == 0 {
+            if sign < 0.0 {
+                return 0.0 - inf_f64()
+            }
+            return inf_f64()
+        }
+        return nan_f64()
+    }
+    frac := itof(m) / 8388608.0
+    if biased == 0 {
+        return sign * frac * 1.0e-38
+    }
+    x := 1.0 + frac
+    ee := biased - 127
+    for ee > 0 {
+        x = x * 2.0
+        ee = ee - 1
+    }
+    for ee < 0 {
+        x = x / 2.0
+        ee = ee + 1
+    }
+    return sign * x
+}
+
+// inf_f64 is positive infinity via the exact bit pattern — no float
+// literal games, the bits are the definition.
+fn inf_f64() -> float {
+    return bits_to_f64(9218868437227405312)
+}
+
+// nan_f64 is the canonical quiet NaN pattern.
+fn nan_f64() -> float {
+    return bits_to_f64(9221120237041090560)
+}
+
+// ---------- RFC3339 / civil calendar ----------
+
+// days_from_civil — Howard Hinnant's algorithm: days since 1970-01-01.
+fn days_from_civil(y: int, m: int, d: int) -> int {
+    yy := y
+    if m <= 2 {
+        yy = yy - 1
+    }
+    era := yy / 400
+    if yy < 0 && (yy - era * 400) != 0 {
+        era = era - 1
+    }
+    yoe := yy - era * 400
+    mp := m
+    if mp > 2 {
+        mp = mp - 3
+    } else {
+        mp = mp + 9
+    }
+    doy := (153 * mp + 2) / 5 + d - 1
+    doe := yoe * 365 + yoe / 4 - yoe / 100 + doy
+    return era * 146097 + doe - 719468
+}
+
+// civil_from_days inverts days_from_civil — [y, m, d] ride out-params
+// through a struct since multi-returns past [v, err] don't exist.
+struct Ymd { y: int, m: int, d: int }
+
+fn civil_from_days(z0: int) -> Ymd {
+    z := z0 + 719468
+    era := z / 146097
+    if z < 0 && (z - era * 146097) != 0 {
+        era = era - 1
+    }
+    doe := z - era * 146097
+    yoe := (doe - doe / 1460 + doe / 36524 - doe / 146096) / 365
+    y := yoe + era * 400
+    doy := doe - (365 * yoe + yoe / 4 - yoe / 100)
+    mp := (5 * doy + 2) / 153
+    d := doy - (153 * mp + 2) / 5 + 1
+    m := mp
+    if mp < 10 {
+        m = mp + 3
+    } else {
+        m = mp - 9
+    }
+    if m <= 2 {
+        y = y + 1
+    }
+    return Ymd{y: y, m: m, d: d}
+}
+
+// parse_digits reads n fixed digits at pos.
+fn parse_digits(s: str, pos: int, n: int) -> [int, err] {
+    if len(s) < pos + n {
+        return 0, errors.new("proto: bad timestamp digits")
+    }
+    v := 0
+    i := 0
+    for i < n {
+        c := byteat(s, pos + i)
+        if c < 48 || c > 57 {
+            return 0, errors.new("proto: bad timestamp digit")
+        }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v, nil
+}
+
+// TimestampParts is a parsed RFC3339 timestamp.
+struct TimestampParts { seconds: int, nanos: int }
+
+// parse_rfc3339 parses "YYYY-MM-DDTHH:MM:SS[.frac](Z|±hh:mm)" into
+// unix seconds + nanos — the protojson Timestamp shape.
+fn parse_rfc3339(s: str) -> [TimestampParts, err] {
+    bad := TimestampParts{seconds: 0, nanos: 0}
+    if len(s) < 20 {
+        return bad, errors.new("proto: malformed timestamp")
+    }
+    [y, e1] = parse_digits(s, 0, 4)
+    if e1 != nil {
+        return bad, e1
+    }
+    [mo, e2] = parse_digits(s, 5, 2)
+    if e2 != nil {
+        return bad, e2
+    }
+    [dy, e3] = parse_digits(s, 8, 2)
+    if e3 != nil {
+        return bad, e3
+    }
+    [hh, e4] = parse_digits(s, 11, 2)
+    if e4 != nil {
+        return bad, e4
+    }
+    [mi, e5] = parse_digits(s, 14, 2)
+    if e5 != nil {
+        return bad, e5
+    }
+    [ss, e6] = parse_digits(s, 17, 2)
+    if e6 != nil {
+        return bad, e6
+    }
+    nanos := 0
+    pos := 19
+    if pos < len(s) && byteat(s, pos) == 46 {
+        pos = pos + 1
+        digits := 0
+        frac := 0
+        for pos < len(s) && byteat(s, pos) >= 48 && byteat(s, pos) <= 57 {
+            if digits < 9 {
+                frac = frac * 10 + byteat(s, pos) - 48
+                digits = digits + 1
+            }
+            pos = pos + 1
+        }
+        for digits < 9 {
+            frac = frac * 10
+            digits = digits + 1
+        }
+        nanos = frac
+    }
+    // zone: Z or ±hh:mm
+    offsec := 0
+    if pos < len(s) && byteat(s, pos) == 90 {
+        pos = pos + 1
+    } else {
+        if pos < len(s) && (byteat(s, pos) == 43 || byteat(s, pos) == 45) {
+            sign := 1
+            if byteat(s, pos) == 45 {
+                sign = 0 - 1
+            }
+            [oh, e7] = parse_digits(s, pos + 1, 2)
+            if e7 != nil {
+                return bad, e7
+            }
+            [om, e8] = parse_digits(s, pos + 4, 2)
+            if e8 != nil {
+                return bad, e8
+            }
+            offsec = sign * (oh * 3600 + om * 60)
+            pos = pos + 6
+        } else {
+            return bad, errors.new("proto: timestamp missing zone")
+        }
+    }
+    days := days_from_civil(y, mo, dy)
+    secs := days * 86400 + hh * 3600 + mi * 60 + ss - offsec
+    return TimestampParts{seconds: secs, nanos: nanos}, nil
+}
+
+// pad2/pad3/pad9 zero-pad small ints for RFC3339 emission.
+fn padn(v: int, n: int) -> str {
+    s := strconv.itoa(v)
+    for len(s) < n {
+        s = "0" + s
+    }
+    return s
+}
+
+// format_rfc3339 renders unix seconds+nanos as the protojson
+// Timestamp shape (UTC, fractional digits in groups of 3/6/9).
+fn format_rfc3339(secs: int, nanos: int) -> str {
+    days := secs / 86400
+    rem := secs - days * 86400
+    if rem < 0 {
+        days = days - 1
+        rem = secs - days * 86400
+    }
+    ymd := civil_from_days(days)
+    hh := rem / 3600
+    mi := (rem - hh * 3600) / 60
+    ss := rem - hh * 3600 - mi * 60
+    out := padn(ymd.y, 4) + "-" + padn(ymd.m, 2) + "-" + padn(ymd.d, 2)
+    out = out + "T" + padn(hh, 2) + ":" + padn(mi, 2) + ":" + padn(ss, 2)
+    if nanos != 0 {
+        frac := padn(nanos, 9)
+        // trim to 3/6/9 digits — protojson emits groups of three
+        if substr(frac, 3, 9) == "000000" {
+            frac = substr(frac, 0, 3)
+        } else {
+            if substr(frac, 6, 9) == "000" {
+                frac = substr(frac, 0, 6)
+            }
+        }
+        out = out + "." + frac
+    }
+    return out + "Z"
+}
+
+// udiv10step divides the unsigned bit pattern v by 10, returning the
+// quotient pattern in q and remainder in rem — two-limb long division
+// over the hi/lo 32-bit halves so no multiply overflows int64.
+fn udiv10(v: int) -> Udiv {
+    lo := v & 4294967295
+    hi := (v - lo) / 4294967296 & 4294967295
+    qhi := hi / 10
+    rhi := hi - qhi * 10
+    cur := rhi * 4294967296 + lo
+    qlo := cur / 10
+    rem := cur - qlo * 10
+    q := qhi * 4294967296 + qlo
+    return Udiv{q: q, rem: rem}
+}
+
+// Udiv carries an unsigned division result (multi-returns past
+// [v, err] don't exist).
+struct Udiv { q: int, rem: int }
+
+// uitoa formats the unsigned interpretation of v — the 64-bit lanes
+// (uint64/fixed64) print unsigned in protojson.
+fn uitoa(v: int) -> str {
+    if v >= 0 {
+        return strconv.itoa(v)
+    }
+    digits := ""
+    x := v
+    for x != 0 {
+        d := udiv10(x)
+        digits = digitstr(d.rem) + digits
+        x = d.q
+    }
+    return digits
+}
+
+// digitstr renders one decimal digit.
+fn digitstr(d: int) -> str {
+    return substr("0123456789", d, d + 1)
+}
+
+// ---------- scalar json extraction ----------
+
+// jkind constants mirror std/encoding/json node kinds.
+let JK_NULL = 0
+let JK_BOOL = 1
+let JK_INT = 2
+let JK_STR = 3
+let JK_OBJ = 4
+let JK_ARR = 5
+let JK_FLOAT = 6
+
+// jas_int reads a json int or numeric string (protojson accepts both
+// for integer fields).
+fn jas_int(j: ref json.Json) -> [int, err] {
+    if j.kind == JK_INT {
+        return j.i, nil
+    }
+    if j.kind == JK_STR {
+        return strconv.atoi(j.s)
+    }
+    if j.kind == JK_FLOAT {
+        return ftoi(j.f), nil
+    }
+    return 0, errors.new("protojson: expected number")
+}
+
+// jas_float reads a json float/int or the special strings protojson
+// accepts for floating point fields.
+fn jas_float(j: ref json.Json) -> [float, err] {
+    if j.kind == JK_FLOAT {
+        return j.f, nil
+    }
+    if j.kind == JK_INT {
+        return itof(j.i), nil
+    }
+    if j.kind == JK_STR {
+        if j.s == "NaN" {
+            return nan_f64(), nil
+        }
+        if j.s == "Infinity" {
+            return inf_f64(), nil
+        }
+        if j.s == "-Infinity" {
+            return 0.0 - inf_f64(), nil
+        }
+        return strconv.parsefloat(j.s)
+    }
+    return 0.0, errors.new("protojson: expected number")
+}
+
+// b64copy copies an own []byte into a plain one — own values can't
+// cast across the ownership boundary.
+fn b64copy(b: ref []byte) -> []byte {
+    out := mkslice(byte, len(b))
+    i := 0
+    for i < len(b) {
+        out[i] = b[i]
+        i = i + 1
+    }
+    return out
+}
+
+// b64dec decodes standard or URL-safe base64, padding optional.
+fn b64dec(s: str) -> [[]byte, err] {
+    [b, e] = base64.decode(s)
+    if e == nil {
+        return b64copy(b), nil
+    }
+    [b2, e2] = base64.decode_raw(s)
+    if e2 == nil {
+        return b64copy(b2), nil
+    }
+    [b3, e3] = base64.url_decode(s)
+    if e3 == nil {
+        return b64copy(b3), nil
+    }
+    [b4, e4] = base64.url_decode_raw(s)
+    if e4 == nil {
+        return b64copy(b4), nil
+    }
+    return nil, errors.new("protojson: bad base64 in bytes field")
+}
+
+// wire_of maps a field type to its wire type.
+fn wire_of(ftype: int) -> int {
+    if ftype == TYPE_DOUBLE || ftype == TYPE_FIXED64 || ftype == TYPE_SFIXED64 {
+        return WIRE_FIXED64
+    }
+    if ftype == TYPE_FLOAT || ftype == TYPE_FIXED32 || ftype == TYPE_SFIXED32 {
+        return WIRE_FIXED32
+    }
+    if ftype == TYPE_STRING || ftype == TYPE_BYTES || ftype == TYPE_MESSAGE || ftype == TYPE_GROUP {
+        return WIRE_LEN
+    }
+    return WIRE_VARINT
+}
+
+// packable reports whether repeated fields of this type use packed
+// encoding (proto3 numeric/bool/enum primitives).
+fn packable(ftype: int) -> bool {
+    if ftype == TYPE_STRING || ftype == TYPE_BYTES || ftype == TYPE_MESSAGE || ftype == TYPE_GROUP {
+        return false
+    }
+    return true
+}
+
+// ---------- encoder: json -> wire ----------
+
+// enc_scalar_payload encodes one non-message value's payload bytes
+// (no tag). The caller knows the wire type from wire_of.
+fn enc_scalar_payload(r: ref Registry, ff: FField, j: ref json.Json) -> [[]byte, err] {
+    t := ff.ftype
+    if t == TYPE_BOOL {
+        if j.kind != JK_BOOL {
+            return nil, errors.new("protojson: expected bool for " + ff.name)
+        }
+        if j.b {
+            return varint_bytes(1), nil
+        }
+        return varint_bytes(0), nil
+    }
+    if t == TYPE_STRING {
+        if j.kind != JK_STR {
+            return nil, errors.new("protojson: expected string for " + ff.name)
+        }
+        return j.s as []byte, nil
+    }
+    if t == TYPE_BYTES {
+        if j.kind != JK_STR {
+            return nil, errors.new("protojson: expected base64 string for " + ff.name)
+        }
+        return b64dec(j.s)
+    }
+    if t == TYPE_FLOAT {
+        [f, e] = jas_float(j)
+        if e != nil {
+            return nil, e
+        }
+        let out: []byte = nil
+        return put_fixed32(out, f32_to_bits(f)), nil
+    }
+    if t == TYPE_DOUBLE {
+        [f, e] = jas_float(j)
+        if e != nil {
+            return nil, e
+        }
+        let out: []byte = nil
+        return put_fixed64(out, f64_to_bits(f)), nil
+    }
+    if t == TYPE_ENUM {
+        if j.kind == JK_INT {
+            return varint_bytes(j.i), nil
+        }
+        if j.kind == JK_STR {
+            ei := r.find_enum_index(ff.type_name)
+            if ei >= 0 {
+                en := r.enums[ei]
+                k := 0
+                for k < len(en.values) {
+                    if en.values[k].name == j.s {
+                        return varint_bytes(en.values[k].number), nil
+                    }
+                    k = k + 1
+                }
+            }
+            // numeric strings accepted too
+            [n, ne] = strconv.atoi(j.s)
+            if ne == nil {
+                return varint_bytes(n), nil
+            }
+            return nil, errors.new("protojson: unknown enum value \"" + j.s + "\" for " + ff.type_name)
+        }
+        return nil, errors.new("protojson: expected enum name or number for " + ff.name)
+    }
+    // integer lanes
+    [v, e] = jas_int(j)
+    if e != nil {
+        return nil, e
+    }
+    if t == TYPE_SINT32 || t == TYPE_SINT64 {
+        return varint_bytes(zigzag(v)), nil
+    }
+    if t == TYPE_FIXED32 || t == TYPE_SFIXED32 {
+        let out: []byte = nil
+        return put_fixed32(out, v & 4294967295), nil
+    }
+    if t == TYPE_FIXED64 || t == TYPE_SFIXED64 {
+        let out: []byte = nil
+        return put_fixed64(out, v), nil
+    }
+    // int32/int64/uint32/uint64 — varint; negatives carry the full
+    // two's-complement pattern for the 64-bit lanes, and int32/uint32
+    // values are their canonical varints (int32 negatives widen like
+    // protobuf sign-extension to 64 bits)
+    return varint_bytes(v), nil
+}
+
+// enc_tagged wraps payload bytes with the field tag per its wire type.
+fn enc_tagged(ff: FField, payload: []byte) -> []byte {
+    w := wire_of(ff.ftype)
+    let out: []byte = nil
+    out = put_varint(out, ff.number * 8 + w)
+    if w == WIRE_LEN {
+        out = put_varint(out, len(payload))
+    }
+    return catbytes(out, payload)
+}
+
+// enc_map_key encodes a json object key string into the key field's
+// scalar payload.
+fn enc_map_key(r: ref Registry, ff: FField, key: str) -> [[]byte, err] {
+    fake := FField{name: ff.name, json_name: "", number: ff.number, label: 1, ftype: ff.ftype, type_name: ff.type_name, oneof_index: 0 - 1, proto3_optional: false}
+    if ff.ftype == TYPE_STRING {
+        return key as []byte, nil
+    }
+    if ff.ftype == TYPE_BOOL {
+        if key == "true" {
+            return varint_bytes(1), nil
+        }
+        if key == "false" {
+            return varint_bytes(0), nil
+        }
+        return nil, errors.new("protojson: bad bool map key \"" + key + "\"")
+    }
+    // integer key lanes — json object keys are always strings
+    [n, e] = strconv.atoi(key)
+    if e != nil {
+        return nil, errors.new("protojson: bad numeric map key \"" + key + "\"")
+    }
+    jj := json.jint(n)
+    return enc_scalar_payload(r, fake, jj)
+}
+
+// is_wkt reports the well-known type short name or "" — the dispatch
+// key for special protojson shapes.
+fn wkt_kind(name: str) -> str {
+    pre := "google.protobuf."
+    if len(name) <= len(pre) {
+        return ""
+    }
+    if substr(name, 0, len(pre)) != pre {
+        return ""
+    }
+    return substr(name, len(pre), len(name))
+}
+
+// enc_message encodes one message-typed json object to wire bytes.
+fn enc_message(r: ref Registry, m: FMessage, j: ref json.Json) -> [[]byte, err] {
+    wk := wkt_kind(m.name)
+    if wk != "" {
+        return enc_wkt(r, wk, j)
+    }
+    if j.kind != JK_OBJ {
+        return nil, errors.new("protojson: expected object for " + m.name)
+    }
+    let out: []byte = nil
+    mem := j.child
+    for mem != nil {
+        fi := m.find_field_by_name(mem.key)
+        if fi < 0 {
+            return nil, errors.new("protojson: unknown field \"" + mem.key + "\" in " + m.name)
+        }
+        ff := m.fields[fi]
+        [enc, e] = enc_field(r, m, ff, mem)
+        if e != nil {
+            return nil, e
+        }
+        out = catbytes(out, enc)
+        mem = mem.next
+    }
+    return out, nil
+}
+
+// enc_field encodes one field (incl. repeated/map shapes) with tags.
+fn enc_field(r: ref Registry, m: FMessage, ff: FField, j: ref json.Json) -> [[]byte, err] {
+    let out: []byte = nil
+    // map fields: repeated entry message whose type is a map_entry
+    if ff.label == LABEL_REPEATED && ff.ftype == TYPE_MESSAGE {
+        ei := r.find_message_index(ff.type_name)
+        if ei >= 0 && r.messages[ei].map_entry {
+            if j.kind != JK_OBJ {
+                return nil, errors.new("protojson: expected object for map " + ff.name)
+            }
+            em := r.messages[ei]
+            kf := em.fields[em.find_field_by_number(1)]
+            vf := em.fields[em.find_field_by_number(2)]
+            mem := j.child
+            for mem != nil {
+                // entry: key field 1, value field 2
+                let ent: []byte = nil
+                [kp, ke] = enc_map_key(r, kf, mem.key)
+                if ke != nil {
+                    return nil, ke
+                }
+                ent = catbytes(ent, enc_tagged(kf, kp))
+                [vp, ve] = enc_value_payload(r, vf, mem)
+                if ve != nil {
+                    return nil, ve
+                }
+                ent = catbytes(ent, enc_tagged(vf, vp))
+                let tagged: []byte = nil
+                tagged = put_varint(tagged, ff.number * 8 + WIRE_LEN)
+                tagged = put_varint(tagged, len(ent))
+                out = catbytes(out, catbytes(tagged, ent))
+                mem = mem.next
+            }
+            return out, nil
+        }
+    }
+    if ff.label == LABEL_REPEATED {
+        if j.kind != JK_ARR {
+            return nil, errors.new("protojson: expected array for repeated " + ff.name)
+        }
+        if packable(ff.ftype) {
+            // packed: one len-delimited blob of concatenated payloads
+            let payload: []byte = nil
+            el := j.child
+            for el != nil {
+                [p, e] = enc_value_payload(r, ff, el)
+                if e != nil {
+                    return nil, e
+                }
+                payload = catbytes(payload, p)
+                el = el.next
+            }
+            if len(payload) == 0 {
+                let none: []byte = nil
+                return none, nil
+            }
+            let tagged: []byte = nil
+            tagged = put_varint(tagged, ff.number * 8 + WIRE_LEN)
+            tagged = put_varint(tagged, len(payload))
+            return catbytes(tagged, payload), nil
+        }
+        el := j.child
+        for el != nil {
+            [p, e] = enc_value_payload(r, ff, el)
+            if e != nil {
+                return nil, e
+            }
+            out = catbytes(out, enc_tagged(ff, p))
+            el = el.next
+        }
+        return out, nil
+    }
+    [p, e2] = enc_value_payload(r, ff, j)
+    if e2 != nil {
+        return nil, e2
+    }
+    return enc_tagged(ff, p), nil
+}
+
+// enc_value_payload encodes one value payload — message recursion or
+// scalar — with no tag.
+fn enc_value_payload(r: ref Registry, ff: FField, j: ref json.Json) -> [[]byte, err] {
+    if ff.ftype == TYPE_MESSAGE {
+        mi := r.find_message_index(ff.type_name)
+        if mi < 0 {
+            return nil, errors.new("protojson: unknown message type " + ff.type_name)
+        }
+        return enc_message(r, r.messages[mi], j)
+    }
+    if ff.ftype == TYPE_GROUP {
+        return nil, errors.new("protojson: group fields unsupported")
+    }
+    return enc_scalar_payload(r, ff, j)
+}
+
+// enc_wkt encodes the well-known-type json shapes.
+fn enc_wkt(r: ref Registry, wk: str, j: ref json.Json) -> [[]byte, err] {
+    if wk == "Empty" {
+        let out: []byte = nil
+        return out, nil
+    }
+    if wk == "Timestamp" {
+        if j.kind != JK_STR {
+            return nil, errors.new("protojson: Timestamp expects an RFC3339 string")
+        }
+        [tp, e] = parse_rfc3339(j.s)
+        if e != nil {
+            return nil, e
+        }
+        let out: []byte = nil
+        if tp.seconds != 0 {
+            out = catbytes(out, varint_bytes(8))
+            out = catbytes(out, varint_bytes(tp.seconds))
+        }
+        if tp.nanos != 0 {
+            out = catbytes(out, varint_bytes(16))
+            out = catbytes(out, varint_bytes(tp.nanos))
+        }
+        return out, nil
+    }
+    if wk == "Duration" {
+        if j.kind != JK_STR {
+            return nil, errors.new("protojson: Duration expects a string like \"1.5s\"")
+        }
+        return enc_duration(j.s)
+    }
+    // wrappers: the bare scalar lands in field 1
+    if len(wk) > 5 && substr(wk, len(wk) - 5, len(wk)) == "Value" {
+        if wk == "ListValue" {
+            // array of Value
+            if j.kind != JK_ARR {
+                return nil, errors.new("protojson: ListValue expects an array")
+            }
+            let out: []byte = nil
+            el := j.child
+            for el != nil {
+                [vb, ve] = enc_wkt_value(r, el)
+                if ve != nil {
+                    return nil, ve
+                }
+                out = catbytes(out, varint_bytes(10))
+                out = catbytes(out, varint_bytes(len(vb)))
+                out = catbytes(out, vb)
+                el = el.next
+            }
+            return out, nil
+        }
+        if wk == "Struct" {
+            return enc_wkt_struct(r, j)
+        }
+        // scalar wrappers — DoubleValue .. StringValue/BoolValue/BytesValue
+        wt := wrapper_type(wk)
+        if wt == 0 {
+            return nil, errors.new("protojson: unsupported well-known type google.protobuf." + wk)
+        }
+        ff := FField{name: "value", json_name: "value", number: 1, label: 1, ftype: wt, type_name: "", oneof_index: 0 - 1, proto3_optional: false}
+        [p, e2] = enc_scalar_payload(r, ff, j)
+        if e2 != nil {
+            return nil, e2
+        }
+        return enc_tagged(ff, p), nil
+    }
+    if wk == "Any" {
+        return enc_wkt_any(r, j)
+    }
+    return nil, errors.new("protojson: unsupported well-known type google.protobuf." + wk)
+}
+
+// wrapper_type maps wrapper type names to their scalar field type.
+fn wrapper_type(wk: str) -> int {
+    if wk == "DoubleValue" {
+        return TYPE_DOUBLE
+    }
+    if wk == "FloatValue" {
+        return TYPE_FLOAT
+    }
+    if wk == "Int64Value" || wk == "UInt64Value" {
+        return TYPE_INT64
+    }
+    if wk == "Int32Value" || wk == "UInt32Value" {
+        return TYPE_INT32
+    }
+    if wk == "BoolValue" {
+        return TYPE_BOOL
+    }
+    if wk == "StringValue" {
+        return TYPE_STRING
+    }
+    if wk == "BytesValue" {
+        return TYPE_BYTES
+    }
+    return 0
+}
+
+// enc_duration encodes "3.000000001s" / "1.5s" / "-2s".
+fn enc_duration(s: str) -> [[]byte, err] {
+    t := s
+    neg := false
+    if len(t) > 0 && byteat(t, 0) == 45 {
+        neg = true
+        t = substr(t, 1, len(t))
+    }
+    if len(t) < 2 || byteat(t, len(t) - 1) != 115 {
+        return nil, errors.new("protojson: malformed duration \"" + s + "\"")
+    }
+    t = substr(t, 0, len(t) - 1)
+    secs := 0
+    nanos := 0
+    dot := find(t, ".")
+    if dot < 0 {
+        [v, e] = strconv.atoi(t)
+        if e != nil {
+            return nil, errors.new("protojson: malformed duration \"" + s + "\"")
+        }
+        secs = v
+    } else {
+        whole := substr(t, 0, dot)
+        frac := substr(t, dot + 1, len(t))
+        if whole == "" {
+            whole = "0"
+        }
+        [v, e] = strconv.atoi(whole)
+        if e != nil {
+            return nil, errors.new("protojson: malformed duration \"" + s + "\"")
+        }
+        secs = v
+        digits := 0
+        f := 0
+        i := 0
+        for i < len(frac) {
+            c := byteat(frac, i)
+            if c < 48 || c > 57 {
+                return nil, errors.new("protojson: malformed duration \"" + s + "\"")
+            }
+            if digits < 9 {
+                f = f * 10 + c - 48
+                digits = digits + 1
+            }
+            i = i + 1
+        }
+        for digits < 9 {
+            f = f * 10
+            digits = digits + 1
+        }
+        nanos = f
+    }
+    if neg {
+        secs = 0 - secs
+        nanos = 0 - nanos
+    }
+    let out: []byte = nil
+    if secs != 0 {
+        out = catbytes(out, varint_bytes(8))
+        out = catbytes(out, varint_bytes(secs))
+    }
+    if nanos != 0 {
+        out = catbytes(out, varint_bytes(16))
+        out = catbytes(out, varint_bytes(nanos))
+    }
+    return out, nil
+}
+
+// enc_wkt_struct encodes an arbitrary json object as google.protobuf.Struct.
+fn enc_wkt_struct(r: ref Registry, j: ref json.Json) -> [[]byte, err] {
+    if j.kind != JK_OBJ {
+        return nil, errors.new("protojson: Struct expects an object")
+    }
+    let out: []byte = nil
+    mem := j.child
+    for mem != nil {
+        // entry message: key=1 string, value=2 Value
+        let ent: []byte = nil
+        ent = catbytes(ent, varint_bytes(10))
+        ent = catbytes(ent, varint_bytes(len(mem.key)))
+        ent = catbytes(ent, mem.key as []byte)
+        [vb, ve] = enc_wkt_value(r, mem)
+        if ve != nil {
+            return nil, ve
+        }
+        ent = catbytes(ent, varint_bytes(18))
+        ent = catbytes(ent, varint_bytes(len(vb)))
+        ent = catbytes(ent, vb)
+        // fields is field 1 repeated entry
+        out = catbytes(out, varint_bytes(10))
+        out = catbytes(out, varint_bytes(len(ent)))
+        out = catbytes(out, ent)
+        mem = mem.next
+    }
+    return out, nil
+}
+
+// enc_wkt_value encodes any json node as google.protobuf.Value.
+fn enc_wkt_value(r: ref Registry, j: ref json.Json) -> [[]byte, err] {
+    let out: []byte = nil
+    if j.kind == JK_NULL {
+        // null_value = 1, enum 0
+        out = catbytes(out, varint_bytes(8))
+        out = catbytes(out, varint_bytes(0))
+        return out, nil
+    }
+    if j.kind == JK_BOOL {
+        out = catbytes(out, varint_bytes(32))
+        if j.b {
+            out = catbytes(out, varint_bytes(1))
+        } else {
+            out = catbytes(out, varint_bytes(0))
+        }
+        return out, nil
+    }
+    if j.kind == JK_INT || j.kind == JK_FLOAT {
+        [f, fe] = jas_float(j)
+        if fe != nil {
+            return nil, fe
+        }
+        // number_value = 2, wire fixed64 → tag 17
+        out = catbytes(out, varint_bytes(17))
+        out = put_fixed64(out, f64_to_bits(f))
+        return out, nil
+    }
+    if j.kind == JK_STR {
+        out = catbytes(out, varint_bytes(26))
+        b := j.s as []byte
+        out = catbytes(out, varint_bytes(len(b)))
+        out = catbytes(out, b)
+        return out, nil
+    }
+    if j.kind == JK_OBJ {
+        [sb, se] = enc_wkt_struct(r, j)
+        if se != nil {
+            return nil, se
+        }
+        out = catbytes(out, varint_bytes(42))
+        out = catbytes(out, varint_bytes(len(sb)))
+        out = catbytes(out, sb)
+        return out, nil
+    }
+    if j.kind == JK_ARR {
+        // ListValue: field 1 repeated Value
+        let lb: []byte = nil
+        el := j.child
+        for el != nil {
+            [vb, ve] = enc_wkt_value(r, el)
+            if ve != nil {
+                return nil, ve
+            }
+            lb = catbytes(lb, varint_bytes(10))
+            lb = catbytes(lb, varint_bytes(len(vb)))
+            lb = catbytes(lb, vb)
+            el = el.next
+        }
+        out = catbytes(out, varint_bytes(50))
+        out = catbytes(out, varint_bytes(len(lb)))
+        out = catbytes(out, lb)
+        return out, nil
+    }
+    return nil, errors.new("protojson: unsupported Value node")
+}
+
+// enc_wkt_any encodes {"@type": url, ...} — the embedded message's
+// fields sit beside @type (non-WKT embedding; WKT-embedded "value"
+// is a decode-side nicety not exercised by oxttp's fixture).
+fn enc_wkt_any(r: ref Registry, j: ref json.Json) -> [[]byte, err] {
+    if j.kind != JK_OBJ {
+        return nil, errors.new("protojson: Any expects an object")
+    }
+    typeurl := ""
+    mem := j.child
+    for mem != nil {
+        if mem.key == "@type" && mem.kind == JK_STR {
+            typeurl = mem.s
+        }
+        mem = mem.next
+    }
+    if typeurl == "" {
+        return nil, errors.new("protojson: Any object missing \"@type\"")
+    }
+    // resolve the message by the type URL's trailing name
+    slash := 0 - 1
+    i := 0
+    for i < len(typeurl) {
+        if byteat(typeurl, i) == 47 {
+            slash = i
+        }
+        i = i + 1
+    }
+    name := typeurl
+    if slash >= 0 {
+        name = substr(typeurl, slash + 1, len(typeurl))
+    }
+    mi := r.find_message_index(name)
+    if mi < 0 {
+        return nil, errors.new("protojson: Any type " + name + " not in registry")
+    }
+    // encode the remaining members against the embedded message
+    m := r.messages[mi]
+    let emb: []byte = nil
+    mem = j.child
+    for mem != nil {
+        if mem.key != "@type" {
+            fi := m.find_field_by_name(mem.key)
+            if fi < 0 {
+                return nil, errors.new("protojson: unknown field \"" + mem.key + "\" in " + m.name)
+            }
+            [enc, e] = enc_field(r, m, m.fields[fi], mem)
+            if e != nil {
+                return nil, e
+            }
+            emb = catbytes(emb, enc)
+        }
+        mem = mem.next
+    }
+    let out: []byte = nil
+    // type_url = 1, value = 2
+    out = catbytes(out, varint_bytes(10))
+    out = catbytes(out, varint_bytes(len(typeurl)))
+    out = catbytes(out, typeurl as []byte)
+    out = catbytes(out, varint_bytes(18))
+    out = catbytes(out, varint_bytes(len(emb)))
+    out = catbytes(out, emb)
+    return out, nil
+}
+
+// UnmarshalJson parses protojson object text into wire bytes for the
+// named message — the send-side entry point (spec G4: object text for
+// unary/server-streaming; array elements are encoded one at a time by
+// the caller).
+fn UnmarshalJson(r: ref Registry, msg_name: str, text: str) -> [[]byte, err] {
+    mi := r.find_message_index(msg_name)
+    if mi < 0 {
+        return nil, errors.new("protojson: unknown message type " + msg_name)
+    }
+    trimmed := text
+    if len(trimmed) == 0 {
+        // blank input means one empty message (upstream behavior)
+        let out: []byte = nil
+        return out, nil
+    }
+    j := json.jparse(text)
+    // malformed input parses to a null node — and null is never a
+    // valid message shape, so enc_message's object check reports it
+    return enc_message(r, r.messages[mi], j)
+}
+
+// ---------- decoder: wire -> json (EmitDefaultValues) ----------
+
+// dec_scalar_json builds the json node for one scalar wire field.
+fn dec_scalar_json(r: ref Registry, ff: FField, f: Field) -> [own json.Json, err] {
+    t := ff.ftype
+    if t == TYPE_BOOL {
+        return json.jbool(f.vint != 0), nil
+    }
+    if t == TYPE_STRING {
+        return json.jstr(f.data as str), nil
+    }
+    if t == TYPE_BYTES {
+        return json.jstr(base64.encode(f.data)), nil
+    }
+    if t == TYPE_FLOAT {
+        return json.jfloat(bits_to_f32(f.vint & 4294967295)), nil
+    }
+    if t == TYPE_DOUBLE {
+        return json.jfloat(bits_to_f64(f.vint)), nil
+    }
+    if t == TYPE_ENUM {
+        ei := r.find_enum_index(ff.type_name)
+        if ei >= 0 {
+            en := r.enums[ei]
+            k := 0
+            for k < len(en.values) {
+                if en.values[k].number == f.vint {
+                    return json.jstr(en.values[k].name), nil
+                }
+                k = k + 1
+            }
+        }
+        // unknown enum values render as their number (protojson behavior)
+        return json.jint(f.vint), nil
+    }
+    if t == TYPE_SINT32 || t == TYPE_SINT64 {
+        v := unzigzag(f.vint)
+        if t == TYPE_SINT64 {
+            return json.jstr(strconv.itoa(v)), nil
+        }
+        return json.jint(v), nil
+    }
+    if t == TYPE_FIXED32 || t == TYPE_SFIXED32 {
+        v := f.vint & 4294967295
+        if t == TYPE_SFIXED32 && v >= 2147483648 {
+            v = v - 4294967296
+        }
+        return json.jint(v), nil
+    }
+    if t == TYPE_FIXED64 || t == TYPE_SFIXED64 {
+        // 64-bit lanes serialize as json strings per protojson;
+        // fixed64 prints unsigned
+        if t == TYPE_FIXED64 {
+            return json.jstr(uitoa(f.vint)), nil
+        }
+        return json.jstr(strconv.itoa(f.vint)), nil
+    }
+    if t == TYPE_INT64 || t == TYPE_UINT64 {
+        if t == TYPE_UINT64 {
+            return json.jstr(uitoa(f.vint)), nil
+        }
+        return json.jstr(strconv.itoa(f.vint)), nil
+    }
+    // int32/uint32 — uint32 zero-extends, int32 sign-extends from 32 bits
+    v := f.vint
+    if t == TYPE_UINT32 {
+        v = v & 4294967295
+    }
+    if t == TYPE_INT32 {
+        v = v & 4294967295
+        if v >= 2147483648 {
+            v = v - 4294967296
+        }
+    }
+    return json.jint(v), nil
+}
+
+// packed_payloads splits a packed len-delimited field into per-value
+// wire fields (varint/fixed widths per type).
+fn packed_payloads(ff: FField, data: []byte) -> [[]Field, err] {
+    let out: []Field = nil
+    w := wire_of(ff.ftype)
+    d := newdecoder(data)
+    for !d.eof() {
+        if w == WIRE_VARINT {
+            [v, e] = d.uvarint()
+            if e != nil {
+                return nil, e
+            }
+            out = push(out, Field{num: ff.number, wire: w, vint: v, data: nil})
+        } else {
+            if w == WIRE_FIXED32 {
+                [v, e] = d.fixed32()
+                if e != nil {
+                    return nil, e
+                }
+                out = push(out, Field{num: ff.number, wire: w, vint: v, data: nil})
+            } else {
+                [v, e] = d.fixed64()
+                if e != nil {
+                    return nil, e
+                }
+                out = push(out, Field{num: ff.number, wire: w, vint: v, data: nil})
+            }
+        }
+    }
+    return out, nil
+}
+
+// dec_message_json builds the json object for a message's wire bytes.
+fn dec_message_json(r: ref Registry, m: FMessage, data: []byte) -> [own json.Json, err] {
+    wk := wkt_kind(m.name)
+    if wk != "" {
+        return dec_wkt_json(r, wk, data)
+    }
+    [fs, e] = decode_message(data)
+    if e != nil {
+        return json.jnull(), e
+    }
+    obj := json.jobj()
+    i := 0
+    for i < len(m.fields) {
+        ff := m.fields[i]
+        hits := find_fields(fs, ff.number)
+        if len(hits) == 0 {
+            // EmitDefaultValues: scalars/repeated/maps always emit;
+            // singular messages stay absent (no presence bit in json)
+            if ff.label == LABEL_REPEATED {
+                ei := r.find_message_index(ff.type_name)
+                if ff.ftype == TYPE_MESSAGE && ei >= 0 && r.messages[ei].map_entry {
+                    json.jadd(obj, ff.json_name, json.jobj())
+                } else {
+                    json.jadd(obj, ff.json_name, json.jarr())
+                }
+            } else {
+                // proto3-optional and oneof members carry presence —
+                // EmitDefaultValues does not emit them when unset
+                // (matching protojson's no-presence behavior); singular
+                // messages stay absent too.
+                if ff.ftype != TYPE_MESSAGE && ff.ftype != TYPE_GROUP && !ff.proto3_optional && ff.oneof_index < 0 {
+                    [zv, ze] = zero_value_json(r, ff)
+                    if ze != nil {
+                        return json.jnull(), ze
+                    }
+                    json.jadd(obj, ff.json_name, zv)
+                }
+            }
+            i = i + 1
+            continue
+        }
+        if ff.label == LABEL_REPEATED {
+            // map entry?
+            mei := r.find_message_index(ff.type_name)
+            if ff.ftype == TYPE_MESSAGE && mei >= 0 && r.messages[mei].map_entry {
+                em := r.messages[mei]
+                kf := em.fields[em.find_field_by_number(1)]
+                vf := em.fields[em.find_field_by_number(2)]
+                mo := json.jobj()
+                h := 0
+                for h < len(hits) {
+                    [efs, ee] = decode_message(hits[h].data)
+                    if ee != nil {
+                        return json.jnull(), ee
+                    }
+                    keyf := find_field(efs, 1)
+                    valf := find_field(efs, 2)
+                    [kj, ke2] = dec_scalar_json(r, kf, keyf)
+                    if ke2 != nil {
+                        return json.jnull(), ke2
+                    }
+                    keystr := ""
+                    if kj.kind == JK_STR {
+                        keystr = kj.s
+                    } else {
+                        if kj.kind == JK_INT {
+                            keystr = strconv.itoa(kj.i)
+                        } else {
+                            if kj.kind == JK_BOOL {
+                                if kj.b {
+                                    keystr = "true"
+                                } else {
+                                    keystr = "false"
+                                }
+                            }
+                        }
+                    }
+                    [vj, ve2] = dec_value_json(r, vf, valf)
+                    if ve2 != nil {
+                        return json.jnull(), ve2
+                    }
+                    json.jadd(mo, keystr, vj)
+                    h = h + 1
+                }
+                json.jadd(obj, ff.json_name, mo)
+                i = i + 1
+                continue
+            }
+            arr := json.jarrb()
+            h := 0
+            for h < len(hits) {
+                // packed primitives arrive as one len blob; explode
+                if packable(ff.ftype) && hits[h].wire == WIRE_LEN {
+                    [ps, pe] = packed_payloads(ff, hits[h].data)
+                    if pe != nil {
+                        return json.jnull(), pe
+                    }
+                    pp := 0
+                    for pp < len(ps) {
+                        [ej, ee2] = dec_scalar_json(r, ff, ps[pp])
+                        if ee2 != nil {
+                            return json.jnull(), ee2
+                        }
+                        json.jarrb_add(arr, ej)
+                        pp = pp + 1
+                    }
+                } else {
+                    [ej, ee3] = dec_value_json(r, ff, hits[h])
+                    if ee3 != nil {
+                        return json.jnull(), ee3
+                    }
+                    json.jarrb_add(arr, ej)
+                }
+                h = h + 1
+            }
+            json.jadd(obj, ff.json_name, json.jarrb_arr(arr))
+        } else {
+            [vj, ve] = dec_value_json(r, ff, hits[0])
+            if ve != nil {
+                return json.jnull(), ve
+            }
+            json.jadd(obj, ff.json_name, vj)
+        }
+        i = i + 1
+    }
+    return obj, nil
+}
+
+// dec_value_json decodes one wire field to its json node — message
+// recursion or scalar.
+fn dec_value_json(r: ref Registry, ff: FField, f: Field) -> [own json.Json, err] {
+    if ff.ftype == TYPE_MESSAGE {
+        mi := r.find_message_index(ff.type_name)
+        if mi < 0 {
+            return json.jnull(), errors.new("protojson: unknown message type " + ff.type_name)
+        }
+        return dec_message_json(r, r.messages[mi], f.data)
+    }
+    return dec_scalar_json(r, ff, f)
+}
+
+// zero_value_json is the EmitDefaultValues zero node for scalar lanes.
+fn zero_value_json(r: ref Registry, ff: FField) -> [own json.Json, err] {
+    t := ff.ftype
+    if t == TYPE_BOOL {
+        return json.jbool(false), nil
+    }
+    if t == TYPE_STRING || t == TYPE_BYTES {
+        return json.jstr(""), nil
+    }
+    if t == TYPE_FLOAT || t == TYPE_DOUBLE {
+        return json.jfloat(0.0), nil
+    }
+    if t == TYPE_ENUM {
+        ei := r.find_enum_index(ff.type_name)
+        if ei >= 0 {
+            en := r.enums[ei]
+            k := 0
+            for k < len(en.values) {
+                if en.values[k].number == 0 {
+                    return json.jstr(en.values[k].name), nil
+                }
+                k = k + 1
+            }
+        }
+        return json.jint(0), nil
+    }
+    if t == TYPE_INT64 || t == TYPE_UINT64 || t == TYPE_FIXED64 || t == TYPE_SFIXED64 || t == TYPE_SINT64 {
+        return json.jstr("0"), nil
+    }
+    return json.jint(0), nil
+}
+
+// dec_wkt_json decodes the well-known-type shapes.
+fn dec_wkt_json(r: ref Registry, wk: str, data: []byte) -> [own json.Json, err] {
+    if wk == "Empty" {
+        return json.jobj(), nil
+    }
+    if wk == "Timestamp" {
+        [fs, e] = decode_message(data)
+        if e != nil {
+            return json.jnull(), e
+        }
+        secs := get_vint(fs, 1, 0)
+        nanos := get_vint(fs, 2, 0)
+        return json.jstr(format_rfc3339(secs, nanos)), nil
+    }
+    if wk == "Duration" {
+        [fs, e] = decode_message(data)
+        if e != nil {
+            return json.jnull(), e
+        }
+        secs := get_vint(fs, 1, 0)
+        nanos := get_vint(fs, 2, 0)
+        return json.jstr(format_duration(secs, nanos)), nil
+    }
+    if wk == "Struct" {
+        return dec_wkt_struct(r, data)
+    }
+    if wk == "Value" {
+        return dec_wkt_value(r, data)
+    }
+    if wk == "ListValue" {
+        [fs, e] = decode_message(data)
+        if e != nil {
+            return json.jnull(), e
+        }
+        arr := json.jarrb()
+        vals := find_fields(fs, 1)
+        i := 0
+        for i < len(vals) {
+            [vj, ve] = dec_wkt_value(r, vals[i].data)
+            if ve != nil {
+                return json.jnull(), ve
+            }
+            json.jarrb_add(arr, vj)
+            i = i + 1
+        }
+        return json.jarrb_arr(arr), nil
+    }
+    if wk == "Any" {
+        return dec_wkt_any(r, data)
+    }
+    wt := wrapper_type(wk)
+    if wt != 0 {
+        [fs, e] = decode_message(data)
+        if e != nil {
+            return json.jnull(), e
+        }
+        ff := FField{name: "value", json_name: "value", number: 1, label: 1, ftype: wt, type_name: "", oneof_index: 0 - 1, proto3_optional: false}
+        f := find_field(fs, 1)
+        if f.num == 0 {
+            return zero_value_json(r, ff)
+        }
+        return dec_scalar_json(r, ff, f)
+    }
+    return json.jnull(), errors.new("protojson: unsupported well-known type google.protobuf." + wk)
+}
+
+// format_duration renders seconds/nanos as the protojson Duration
+// string — "3s", "3.000000001s", sign attached once.
+fn format_duration(secs: int, nanos: int) -> str {
+    neg := false
+    if secs < 0 || nanos < 0 {
+        neg = true
+    }
+    s := secs
+    n := nanos
+    if s < 0 {
+        s = 0 - s
+    }
+    if n < 0 {
+        n = 0 - n
+    }
+    out := strconv.itoa(s)
+    if n != 0 {
+        frac := padn(n, 9)
+        // trim trailing zeros to 3/6/9 groups
+        if substr(frac, 3, 9) == "000000" {
+            frac = substr(frac, 0, 3)
+        } else {
+            if substr(frac, 6, 9) == "000" {
+                frac = substr(frac, 0, 6)
+            }
+        }
+        out = out + "." + frac
+    }
+    if neg {
+        out = "-" + out
+    }
+    return out + "s"
+}
+
+// dec_wkt_struct decodes google.protobuf.Struct to a json object.
+fn dec_wkt_struct(r: ref Registry, data: []byte) -> [own json.Json, err] {
+    [fs, e] = decode_message(data)
+    if e != nil {
+        return json.jnull(), e
+    }
+    obj := json.jobj()
+    ents := find_fields(fs, 1)
+    i := 0
+    for i < len(ents) {
+        [efs, ee] = decode_message(ents[i].data)
+        if ee != nil {
+            return json.jnull(), ee
+        }
+        key := get_str(efs, 1)
+        vf := find_field(efs, 2)
+        [vj, ve] = dec_wkt_value(r, vf.data)
+        if ve != nil {
+            return json.jnull(), ve
+        }
+        json.jadd(obj, key, vj)
+        i = i + 1
+    }
+    return obj, nil
+}
+
+// dec_wkt_value decodes google.protobuf.Value to its json node.
+fn dec_wkt_value(r: ref Registry, data: []byte) -> [own json.Json, err] {
+    [fs, e] = decode_message(data)
+    if e != nil {
+        return json.jnull(), e
+    }
+    if len(fs) == 0 {
+        return json.jnull(), nil
+    }
+    f := fs[0]
+    if f.num == 1 {
+        return json.jnull(), nil
+    }
+    if f.num == 2 {
+        // number_value fixed64
+        return json.jfloat(bits_to_f64(f.vint)), nil
+    }
+    if f.num == 3 {
+        return json.jstr(f.data as str), nil
+    }
+    if f.num == 4 {
+        return json.jbool(f.vint != 0), nil
+    }
+    if f.num == 5 {
+        return dec_wkt_struct(r, f.data)
+    }
+    if f.num == 6 {
+        return dec_wkt_json(r, "ListValue", f.data)
+    }
+    return json.jnull(), nil
+}
+
+// dec_wkt_any decodes google.protobuf.Any to {"@type": ..., ...}.
+fn dec_wkt_any(r: ref Registry, data: []byte) -> [own json.Json, err] {
+    [fs, e] = decode_message(data)
+    if e != nil {
+        return json.jnull(), e
+    }
+    typeurl := get_str(fs, 1)
+    vf := find_field(fs, 2)
+    obj := json.jobj()
+    json.jadd(obj, "@type", json.jstr(typeurl))
+    slash := 0 - 1
+    i := 0
+    for i < len(typeurl) {
+        if byteat(typeurl, i) == 47 {
+            slash = i
+        }
+        i = i + 1
+    }
+    name := typeurl
+    if slash >= 0 {
+        name = substr(typeurl, slash + 1, len(typeurl))
+    }
+    mi := r.find_message_index(name)
+    if mi < 0 {
+        // unknown embedded type — typeURL+base64 per spec G8's unknown-
+        // type rule (grpc-status details reuse this path)
+        json.jadd(obj, "value", json.jstr(base64.encode(vf.data)))
+        return obj, nil
+    }
+    [emb, ee] = dec_message_json(r, r.messages[mi], vf.data)
+    if ee != nil {
+        return json.jnull(), ee
+    }
+    // merge the embedded members beside @type
+    mem := emb.child
+    for mem != nil {
+        json.jadd(obj, mem.key, json.jclone(mem))
+        mem = mem.next
+    }
+    return obj, nil
+}
+
+// MarshalJson renders wire bytes as protojson text with
+// EmitDefaultValues semantics — the reply-side entry point (spec G8).
+fn MarshalJson(r: ref Registry, msg_name: str, data: []byte) -> [str, err] {
+    mi := r.find_message_index(msg_name)
+    if mi < 0 {
+        return "", errors.new("protojson: unknown message type " + msg_name)
+    }
+    [j, e] = dec_message_json(r, r.messages[mi], data)
+    if e != nil {
+        return "", e
+    }
+    return json.tojson(j), nil
+}

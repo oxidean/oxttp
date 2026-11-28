@@ -1,0 +1,68 @@
+syntax = "proto3";
+
+package oxttp.test.v1;
+
+import "google/protobuf/timestamp.proto";
+import "google/protobuf/duration.proto";
+import "google/protobuf/wrappers.proto";
+import "google/protobuf/struct.proto";
+import "google/protobuf/any.proto";
+import "google/protobuf/empty.proto";
+
+// KitchenSink exercises every protojson shape the codec must round
+// trip: scalars, repeated, maps, oneof, nested, enums, well-knowns.
+message KitchenSink {
+  int32 i32 = 1;
+  int64 i64 = 2;
+  uint32 u32 = 3;
+  uint64 u64 = 4;
+  sint32 s32 = 5;
+  sint64 s64 = 6;
+  fixed32 f32 = 7;
+  fixed64 f64 = 8;
+  sfixed32 sf32 = 9;
+  sfixed64 sf64 = 10;
+  float flt = 11;
+  double dbl = 12;
+  bool flag = 13;
+  string text = 14;
+  bytes blob = 15;
+  Colour colour = 16;
+  repeated int32 nums = 17;
+  repeated string words = 18;
+  map<string, int32> counts = 19;
+  map<int32, string> labels = 20;
+  Nested nested = 21;
+  repeated Nested nesteds = 22;
+  oneof pick {
+    string pick_text = 23;
+    int32 pick_num = 24;
+    Nested pick_nested = 25;
+  }
+  optional int32 maybe = 26;
+  google.protobuf.Timestamp ts = 27;
+  google.protobuf.Duration dur = 28;
+  google.protobuf.Int32Value wrapped = 29;
+  google.protobuf.Struct obj = 30;
+  google.protobuf.Any anything = 31;
+  google.protobuf.Empty nothing = 32;
+
+  message Nested {
+    string inner = 1;
+    int32 depth = 2;
+  }
+
+  enum Colour {
+    COLOUR_UNSPECIFIED = 0;
+    RED = 1;
+    GREEN = 2;
+    BLUE = 3;
+  }
+}
+
+service Kitchen {
+  rpc Unary(KitchenSink) returns (KitchenSink);
+  rpc ServerStream(KitchenSink) returns (stream KitchenSink);
+  rpc ClientStream(stream KitchenSink) returns (KitchenSink);
+  rpc Bidi(stream KitchenSink) returns (stream KitchenSink);
+}

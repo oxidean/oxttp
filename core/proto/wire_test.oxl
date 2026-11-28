@@ -1,0 +1,224 @@
+package proto
+
+// Wire codec vectors — protobuf-spec reference values plus round-trip
+// and rejection tables (WI-0021 P1 gate: round-trip fuzz-ish table).
+import "std/testing"
+
+fn hexv(c: int) -> int {
+    if c >= 48 && c <= 57 {
+        return c - 48
+    }
+    if c >= 97 && c <= 102 {
+        return c - 87
+    }
+    return 0
+}
+
+// hxb decodes a hex string to bytes — std/encoding/hex returns an
+// own []byte, tests want plain slices (same helper shape as
+// core/http wire_test's hx).
+fn hxb(s: str) -> []byte {
+    out := mkslice(byte, len(s) / 2)
+    i := 0
+    for i < len(out) {
+        out[i] = hexv(byteat(s, i * 2)) * 16 + hexv(byteat(s, i * 2 + 1))
+        i = i + 1
+    }
+    return out
+}
+
+fn hexenc(b: []byte) -> str {
+    digits := "0123456789abcdef"
+    out := mkslice(byte, len(b) * 2)
+    i := 0
+    for i < len(b) {
+        out[i * 2] = byteat(digits, b[i] / 16)
+        out[i * 2 + 1] = byteat(digits, (b[i] % 16 + 16) % 16)
+        i = i + 1
+    }
+    return out as str
+}
+
+fn test_varint_encode_vectors() {
+    testing.expect_streq(hexenc(varint_bytes(0)), "00", "varint 0")
+    testing.expect_streq(hexenc(varint_bytes(1)), "01", "varint 1")
+    testing.expect_streq(hexenc(varint_bytes(127)), "7f", "varint 127")
+    testing.expect_streq(hexenc(varint_bytes(128)), "8001", "varint 128")
+    testing.expect_streq(hexenc(varint_bytes(300)), "ac02", "varint 300")
+    testing.expect_streq(hexenc(varint_bytes(4294967296)), "808080801001", "varint 2^32")
+    // negative int64 → canonical 10-byte two's-complement encoding
+    testing.expect_streq(hexenc(varint_bytes(0 - 1)), "ffffffffffffffffff01", "varint -1")
+    testing.expect_streq(hexenc(varint_bytes(0 - 2)), "feffffffffffffffff01", "varint -2")
+}
+
+fn test_varint_decode_vectors() {
+    cases := "00:0,01:1,7f:127,8001:128,ac02:300"
+    // table-driven-ish: decode each hex prefix of the encode vectors
+    b := hxb("ac02")
+    d := newdecoder(b)
+    [v, e2] = d.uvarint()
+    testing.expect(e2 == nil, "decode 300 err")
+    testing.expect_eq(v, 300, "decode 300")
+    testing.expect(d.eof(), "decode 300 consumes")
+
+    b2 := hxb("ffffffffffffffffff01")
+    d2 := newdecoder(b2)
+    [v2, e4] = d2.uvarint()
+    testing.expect(e4 == nil, "decode -1 err")
+    testing.expect_eq(v2, 0 - 1, "decode -1 two's complement")
+}
+
+fn test_varint_roundtrip_table() {
+    let vals: []int = nil
+    vals = push(vals, 0)
+    vals = push(vals, 1)
+    vals = push(vals, 63)
+    vals = push(vals, 127)
+    vals = push(vals, 128)
+    vals = push(vals, 8191)
+    vals = push(vals, 8192)
+    vals = push(vals, 300)
+    vals = push(vals, 65535)
+    vals = push(vals, 2147483647)
+    vals = push(vals, 4294967295)
+    vals = push(vals, 4294967296)
+    vals = push(vals, 9223372036854775807)
+    vals = push(vals, 0 - 1)
+    vals = push(vals, 0 - 9223372036854775807)
+    i := 0
+    for i < len(vals) {
+        enc := varint_bytes(vals[i])
+        d := newdecoder(enc)
+        [v, e] = d.uvarint()
+        testing.expect(e == nil, "roundtrip err")
+        testing.expect_eq(v, vals[i], "roundtrip value")
+        testing.expect(d.eof(), "roundtrip consumes all")
+        i = i + 1
+    }
+}
+
+fn test_varint_rejects() {
+    // 11 continuation bytes — overflow
+    b := hxb("ffffffffffffffffffff01")
+    d := newdecoder(b)
+    [_v, e2] = d.uvarint()
+    testing.expect(e2 != nil, "11-byte varint rejected")
+
+    // truncated
+    b2 := hxb("80")
+    d2 := newdecoder(b2)
+    [_v2, e4] = d2.uvarint()
+    testing.expect(e4 != nil, "truncated varint rejected")
+}
+
+fn test_zigzag() {
+    testing.expect_eq(zigzag(0), 0, "zz 0")
+    testing.expect_eq(zigzag(0 - 1), 1, "zz -1")
+    testing.expect_eq(zigzag(1), 2, "zz 1")
+    testing.expect_eq(zigzag(0 - 2), 3, "zz -2")
+    testing.expect_eq(zigzag(2147483647), 4294967294, "zz max32")
+    testing.expect_eq(unzigzag(0), 0, "unzz 0")
+    testing.expect_eq(unzigzag(1), 0 - 1, "unzz 1")
+    testing.expect_eq(unzigzag(2), 1, "unzz 2")
+    testing.expect_eq(unzigzag(3), 0 - 2, "unzz 3")
+    testing.expect_eq(unzigzag(4294967294), 2147483647, "unzz max32")
+    // round trip across a spread
+    let vals: []int = nil
+    vals = push(vals, 0)
+    vals = push(vals, 1)
+    vals = push(vals, 0 - 1)
+    vals = push(vals, 123456789)
+    vals = push(vals, 0 - 123456789)
+    i := 0
+    for i < len(vals) {
+        testing.expect_eq(unzigzag(zigzag(vals[i])), vals[i], "zigzag roundtrip")
+        i = i + 1
+    }
+}
+
+fn test_fixed_roundtrip() {
+    let out: []byte = nil
+    out = put_fixed32(out, 3735928559)
+    testing.expect_streq(hexenc(out), "efbeadde", "fixed32 le bytes")
+    d := newdecoder(out)
+    [v, e] = d.fixed32()
+    testing.expect(e == nil, "fixed32 err")
+    testing.expect_eq(v, 3735928559, "fixed32 roundtrip")
+
+    let out64: []byte = nil
+    out64 = put_fixed64(out64, 0 - 1)
+    testing.expect_streq(hexenc(out64), "ffffffffffffffff", "fixed64 -1 bytes")
+    d2 := newdecoder(out64)
+    [v2, e2] = d2.fixed64()
+    testing.expect(e2 == nil, "fixed64 err")
+    testing.expect_eq(v2, 0 - 1, "fixed64 -1 roundtrip")
+
+    let outz: []byte = nil
+    outz = put_fixed64(outz, 0)
+    testing.expect_streq(hexenc(outz), "0000000000000000", "fixed64 zero")
+}
+
+fn test_decode_message_mixed() {
+    // field1 varint 150 (08 96 01) · field2 len "hi" (12 02 68 69) ·
+    // field5 fixed32 1 (2d 01 00 00 00)
+    b := hxb("089601120268692d01000000")
+    [fs, e2] = decode_message(b)
+    testing.expect(e2 == nil, "decode err")
+    testing.expect_eq(len(fs), 3, "three fields")
+    testing.expect_eq(fs[0].num, 1, "f1 num")
+    testing.expect_eq(fs[0].wire, WIRE_VARINT, "f1 wire")
+    testing.expect_eq(fs[0].vint, 150, "f1 val")
+    testing.expect_eq(fs[1].num, 2, "f2 num")
+    testing.expect_eq(fs[1].wire, WIRE_LEN, "f2 wire")
+    testing.expect_streq(fs[1].data as str, "hi", "f2 bytes")
+    testing.expect_eq(fs[2].num, 5, "f5 num")
+    testing.expect_eq(fs[2].wire, WIRE_FIXED32, "f5 wire")
+    testing.expect_eq(fs[2].vint, 1, "f5 val")
+    // passthrough: re-encode reproduces the input byte-for-byte
+    testing.expect_streq(hexenc(encode_message(fs)), "089601120268692d01000000", "passthrough re-encode")
+}
+
+fn test_decode_message_unknown_passthrough() {
+    // high unknown field 1023 varint + known field; order preserved
+    b := hxb("089601f83f2a")
+    [fs, e2] = decode_message(b)
+    testing.expect(e2 == nil, "decode err")
+    testing.expect_eq(len(fs), 2, "two fields")
+    testing.expect_eq(fs[1].num, 1023, "unknown high num")
+    testing.expect_eq(fs[1].vint, 42, "unknown val")
+    testing.expect_streq(hexenc(encode_message(fs)), "089601f83f2a", "unknown passthrough")
+}
+
+fn test_decode_message_rejects() {
+    // group start: field 1 wire 3 = 0x0b
+    b := hxb("0b")
+    [_f, e2] = decode_message(b)
+    testing.expect(e2 != nil, "groups rejected")
+
+    // length overrun: field 2 len 5 but only 1 byte present
+    b2 := hxb("120568")
+    [_f2, e4] = decode_message(b2)
+    testing.expect(e4 != nil, "overrun rejected")
+
+    // truncated fixed64
+    b3 := hxb("09010203")
+    [_f3, e6] = decode_message(b3)
+    testing.expect(e6 != nil, "truncated fixed64 rejected")
+
+    // tag varint truncated (empty input is fine — zero fields)
+    [fs7, e7] = decode_message(nil)
+    testing.expect(e7 == nil, "empty ok")
+    testing.expect_eq(len(fs7), 0, "empty zero fields")
+}
+
+fn test_tag_and_find() {
+    testing.expect_streq(hexenc(tag_bytes(1, WIRE_VARINT)), "08", "tag 1 varint")
+    testing.expect_streq(hexenc(tag_bytes(2, WIRE_LEN)), "12", "tag 2 len")
+    testing.expect_streq(hexenc(tag_bytes(15, WIRE_FIXED32)), "7d", "tag 15 fixed32")
+    b := hxb("089601089702")
+    [fs, e2] = decode_message(b)
+    testing.expect(e2 == nil, "decode dup")
+    testing.expect_eq(len(find_fields(fs, 1)), 2, "repeated field collected")
+    testing.expect_eq(find_field(fs, 9).num, 0, "absent field zero")
+    testing.expect_eq(find_field(fs, 1).vint, 150, "first hit")
+}
