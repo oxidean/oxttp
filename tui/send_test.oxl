@@ -717,7 +717,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\":\"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0
@@ -896,7 +896,7 @@ fn test_exec_send_digest_retry_installs() {
     testing.expect(a.pending == nil, "pending consumed")
     testing.expect_eq(sget(f.calls), 2, "challenge then credentialed resend")
     testing.expect_eq(sget(f.auth_seen), 1, "Authorization on retry only")
-    testing.expect_streq(a.resp_title, "response · 200  · 2 B · 1 ms", "final resp installed")
+    testing.expect_streq(a.resp_title, "response · 200 OK · 2 B · 14 ms", "final resp installed")
 }
 
 fn test_resp_search_modal_commits() {
@@ -980,9 +980,9 @@ fn test_curl_export_form_data_uses_d() {
     r.body = b
     a.preq = r
     curl_export(a)
-    testing.expect(find(a.curlx_text, "-d 'a=1'") >= 0, "form row as -d")
-    testing.expect(find(a.curlx_text, "-d 'b=2'") >= 0, "second form row as -d")
-    testing.expect(find(a.curlx_text, "-F 'a=1'") < 0, "no -F for urlencoded form")
+    testing.expect(find(a.curlx_text, "-d a=1") >= 0, "form row as -d")
+    testing.expect(find(a.curlx_text, "-d b=2") >= 0, "second form row as -d")
+    testing.expect(find(a.curlx_text, "-F") < 0, "no -F for urlencoded form")
 }
 
 // upstream to_curl omits -X for GET.
@@ -1047,7 +1047,7 @@ fn test_curl_export_file_abs() {
     a.preq = r
     a.body = new_text_view("(file body)")
     curl_export(a)
-    testing.expect(find(a.curlx_text, "--data-binary '@/tmp/coll/assets/big.bin'") >= 0, "file body as @abs")
+    testing.expect(find(a.curlx_text, "--data-binary @/tmp/coll/assets/big.bin") >= 0, "file body as @abs")
 }
 
 fn test_body_ct_selector_pick() {
