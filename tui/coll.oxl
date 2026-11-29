@@ -1381,6 +1381,7 @@ fn begin_send_preq(a: mut App) -> int {
     }
     a.pending = sp.req
     a.pending_oauth = sp.oauth
+    a.pending_digest = sp.digest
     if sp.oauth != nil {
         // main.oxl paints one Sending frame before exec_send blocks. Seed the
         // Auth status here so a browser-required wait is visible in that frame;
@@ -1474,8 +1475,9 @@ fn exec_send_t(a: mut App, t: http.Transport) {
             return
         }
     }
-    [resp, e] = t.send(a.pending)
+    [resp, e] = collection.send_authed(t, a.pending, a.pending_digest)
     a.pending = nil
+    a.pending_digest = nil
     if e != nil {
         send_failed(a, errors.msg(e))
         return

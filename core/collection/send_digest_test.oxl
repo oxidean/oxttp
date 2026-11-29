@@ -1,0 +1,209 @@
+package collection
+
+// Digest send-path tests (WI-0023 S2/S3): plan carries the digest
+// block; send_authed performs the single 401→challenge→resend under
+// ADR-0070 credential scoping.
+
+import "std/errors"
+import "std/testing"
+
+import "github.com/oxidean/oxttp/core/model"
+
+fn digest_req_src() -> str {
+    return "method: get\nurl: http://api.example.test/x\nauth:\n  type: digest\n  digest:\n    username: $TOK\n    password: p\n"
+}
+
+// FakeDigestTransport answers an unauthenticated send with a Digest
+// challenge and a credentialed one with 200 — asserting the retry's
+// wire headers inline (shared cells are int-only, so strings are
+// checked at the point of send).
+struct FakeDigest {
+    calls: shared,
+    auth_seen: shared,
+    cookie_seen: shared,
+    challenge: str,
+    want_auth: str,
+    want_cookie: str,
+}
+
+fn fake_digest_resp(status: int, headers: []model.Header, body: str) -> model.Resp {
+    return model.Resp{status: status, reason: "", headers: headers, body: body as []byte, elapsed_ms: 1.0, remote: "h:1", version: "1.1", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+}
+
+fn (f FakeDigest) send(req: ref model.Req) -> [model.Resp, err] {
+    sadd(f.calls, 1)
+    auth := ""
+    cookie := ""
+    i := 0
+    for i < len(req.headers) {
+        if ascii_eq(req.headers[i].name, "authorization") {
+            auth = req.headers[i].value
+        }
+        if ascii_eq(req.headers[i].name, "cookie") {
+            cookie = req.headers[i].value
+        }
+        i = i + 1
+    }
+    if len(auth) > 0 {
+        sadd(f.auth_seen, 1)
+        if len(f.want_auth) > 0 {
+            testing.expect(find(auth, f.want_auth) >= 0, "retry auth contains: " + f.want_auth)
+        }
+    }
+    if len(cookie) > 0 {
+        sadd(f.cookie_seen, 1)
+        if len(f.want_cookie) > 0 {
+            testing.expect_streq(cookie, f.want_cookie, "retry cookie verbatim")
+        }
+    }
+    if len(auth) == 0 && len(f.challenge) > 0 {
+        let hs: []model.Header = nil
+        hs = push(hs, model.Header{name: "WWW-Authenticate", value: f.challenge})
+        return fake_digest_resp(401, hs, "no"), nil
+    }
+    return fake_digest_resp(200, nil, "ok"), nil
+}
+
+struct FakeDigestAlways {
+    calls: shared,
+    challenge: str,
+}
+
+fn (f FakeDigestAlways) send(req: ref model.Req) -> [model.Resp, err] {
+    sadd(f.calls, 1)
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "WWW-Authenticate", value: f.challenge})
+    return fake_digest_resp(401, hs, "no"), nil
+}
+
+struct FakeFail { calls: shared }
+
+fn (f FakeFail) send(req: ref model.Req) -> [model.Resp, err] {
+    sadd(f.calls, 1)
+    return fake_digest_resp(0, nil, ""), errors.new("dial: refused")
+}
+
+fn ascii_eq(a: str, b: str) -> bool {
+    if len(a) != len(b) {
+        return false
+    }
+    i := 0
+    for i < len(a) {
+        ca := byteat(a, i)
+        cb := byteat(b, i)
+        if ca >= 65 && ca <= 90 {
+            ca = ca + 32
+        }
+        if cb >= 65 && cb <= 90 {
+            cb = cb + 32
+        }
+        if ca != cb {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn new_digest_fake(challenge: str) -> FakeDigest {
+    return FakeDigest{calls: mkshared(0), auth_seen: mkshared(0), cookie_seen: mkshared(0), challenge: challenge, want_auth: "", want_cookie: ""}
+}
+
+fn test_plan_digest_block() {
+    [r, e] = decode_src(digest_req_src())
+    testing.expect(e == nil, "digest request decodes")
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    testing.expect(len(sp.err) == 0, "digest plans clean: " + sp.err)
+    testing.expect(sp.digest != nil, "send plan carries digest block")
+    if sp.digest != nil {
+        testing.expect_streq(sp.digest.username, "t1", "substituted user")
+        testing.expect_streq(sp.digest.password, "p", "substituted pass")
+    }
+    testing.expect(sp.req != nil, "req built")
+    if sp.req != nil {
+        i := 0
+        for i < len(sp.req.headers) {
+            testing.expect(!ascii_eq(sp.req.headers[i].name, "authorization"), "first send carries no Authorization")
+            i = i + 1
+        }
+    }
+}
+
+fn test_send_authed_challenge_retry() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\", qop=auth")
+    tr.want_auth = "Digest username=\"t1\""
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "send clean")
+    testing.expect_eq(resp.status, 200, "retried send returns 200")
+    testing.expect_eq(sget(tr.calls), 2, "exactly two sends")
+    testing.expect_eq(sget(tr.auth_seen), 1, "Authorization on the retry only")
+}
+
+fn test_send_authed_passthrough_no_challenge() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("")
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "no error")
+    testing.expect_eq(resp.status, 200, "server accepted bare send")
+    testing.expect_eq(sget(tr.calls), 1, "no retry without challenge")
+}
+
+fn test_send_authed_second_401_surfaces() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := FakeDigestAlways{calls: mkshared(0), challenge: "Digest realm=\"r\", nonce=\"n\""}
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "second 401 is a response, not an error")
+    testing.expect_eq(resp.status, 401, "second 401 surfaces")
+    testing.expect_eq(sget(tr.calls), 2, "one resend, no loop")
+}
+
+fn test_send_authed_cookie_preserved() {
+    src := "method: get\nurl: http://api.example.test/x\nheaders:\n  - name: Cookie\n    value: sid=42\nauth:\n  type: digest\n  digest:\n    username: $TOK\n    password: p\n"
+    [r, e] = decode_src(src)
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\"")
+    tr.want_cookie = "sid=42"
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "clean")
+    testing.expect_eq(resp.status, 200, "ok")
+    testing.expect_eq(sget(tr.calls), 2, "retried")
+    testing.expect_eq(sget(tr.cookie_seen), 2, "Cookie present on both sends")
+}
+
+fn test_send_authed_algo_reject_is_error() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\", algorithm=MD5-sess")
+    [_, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se != nil, "unsupported algo surfaces as send error")
+    if se != nil {
+        testing.expect_streq(errors.msg(se), "digest algorithm MD5-sess is unsupported in this build", "reject text")
+    }
+    testing.expect_eq(sget(tr.calls), 1, "no credentialed retry attempted")
+}
+
+fn test_send_authed_transport_error_passthrough() {
+    tr := FakeFail{calls: mkshared(0)}
+    req := new(model.Req{method: "GET", url: "http://x", headers: nil, body: model.Body.Empty, timeout_ms: 0, follow: false, max_redirects: 0, httpver: "", synth: nil, verify: "", jar_off: false, h2: "", ssl_min: 0, ssl_max: 0, cert_pem: "", key_pem: "", proxies: nil, proxy_env: nil, no_proxy: "", proxy_go: false, cgi: false, max_body_bytes: 0})
+    d := new(PBasic{username: "u", password: "p"})
+    [_, se] = send_authed(tr, req, d)
+    testing.expect(se != nil, "transport error propagates")
+    testing.expect_eq(sget(tr.calls), 1, "single attempt")
+}
+
+fn test_req_target() {
+    testing.expect_streq(req_target("http://a.test/dir/x?q=1"), "/dir/x?q=1", "path+query")
+    testing.expect_streq(req_target("https://a.test"), "/", "authority-only")
+    testing.expect_streq(req_target("http://a.test?x=1"), "/?x=1", "query-only")
+    testing.expect_streq(req_target("http://a.test/"), "/", "slash root")
+}

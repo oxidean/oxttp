@@ -1375,7 +1375,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
             sp.req.headers = ohs
         }
-        [resp, se] = run_send(n.req.kind, sp.req, n.req, es, coll_dir, t)
+        [resp, se] = run_send(n.req.kind, sp.req, n.req, es, coll_dir, t, sp.digest)
         rts := time.unix_ms()
         if se != nil {
             msg := errors.msg(se)
@@ -1681,7 +1681,7 @@ fn req_clone(req: ref model.Req) -> own model.Req {
 // gRPC sends all messages then reads to end-of-stream; WebSocket
 // connects, sends the draft when non-empty, then reads until close
 // or the request timeout — the worker's bounded close handles both.
-fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport) -> [model.Resp, err] {
+fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport, digest: ref collection.PBasic) -> [model.Resp, err] {
     if kind == "websocket" {
         return run_ws(req, preq, es)
     }
@@ -1710,7 +1710,7 @@ fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: re
         o := new(grpc.GRPCSend{url: req.url, req: req_clone(req), method: meth, message: msg, authority: auth, proto_files: pfiles, proto_paths: ppaths, root: coll_dir, interactive: false})
         return grpc.send_grpc(o, nil)
     }
-    return t.send(req)
+    return collection.send_authed(t, req, digest)
 }
 
 // run_ws is the headless WebSocket exchange: open, send the draft

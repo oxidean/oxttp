@@ -278,6 +278,7 @@ struct App {
     pending: own model.Req,
     pending_preq: own collection.PRequest,
     pending_oauth: own oauth.Plan,
+    pending_digest: own collection.PBasic,
     oauth_mgr: own oauth.Manager,
     pending_name: str,
     sending: bool,

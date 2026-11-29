@@ -151,6 +151,10 @@ struct SendPlan {
     // and validation. Planning is pure: no token endpoint, socket, or browser
     // work happens here.
     oauth: own oauth.Plan,
+    // digest is present for auth.type=digest after substitution — the
+    // executor performs the 401→challenge→resend (ADR-0069/0070); the
+    // planned wire itself carries no Authorization.
+    digest: own PBasic,
     warns: []str,
     err: str,
 }
@@ -2091,7 +2095,7 @@ fn plan_req_mode(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: 
 // gRPC's scheme-less target rules and ws:// URL rewriting happen
 // inside. Upstream's gRPC field rejection applies first (spec §7).
 fn plan_stream(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: str) -> SendPlan {
-    sp := SendPlan{req: nil, oauth: nil, warns: nil, err: ""}
+    sp := SendPlan{req: nil, oauth: nil, digest: nil, warns: nil, err: ""}
     if r.kind == "grpc" {
         if len(r.method) > 0 || r.body != nil || len(r.params) > 0 || len(r.path_params) > 0 {
             sp.err = "gRPC requests can't have method, body, params, or path_params"
@@ -2109,7 +2113,7 @@ fn plan_stream(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: st
 }
 
 fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir: str, validate_oauth: bool, stream: bool) -> SendPlan {
-    sp := SendPlan{req: nil, oauth: nil, warns: nil, err: ""}
+    sp := SendPlan{req: nil, oauth: nil, digest: nil, warns: nil, err: ""}
     if len(r.kind) > 0 && r.kind != "graphql" {
         if !stream || (r.kind != "grpc" && r.kind != "websocket") {
             sp.err = "kind " + r.kind + " sends land M4 — unsupported in this build"
@@ -2390,9 +2394,21 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
                 return sp
             }
             hdrs = push(hdrs, model.Header{name: "Authorization", value: "Bearer " + tk})
-        } else if r.auth.type == "digest" {
-            sp.err = "digest auth needs challenge retry — unsupported in this build"
+        } else if r.auth.type == "digest" && r.auth.digest == nil {
+            sp.err = "auth.type digest requires a digest block"
             return sp
+        } else if r.auth.type == "digest" {
+            [du, due] = env.substitute(r.auth.digest.username, es, false)
+            if due != nil {
+                sp.err = errors.msg(due)
+                return sp
+            }
+            [dp, dpe] = env.substitute(r.auth.digest.password, es, false)
+            if dpe != nil {
+                sp.err = errors.msg(dpe)
+                return sp
+            }
+            sp.digest = new(PBasic{username: du, password: dp})
         }
     }
     // jar cookies — an explicit enabled Cookie row wins

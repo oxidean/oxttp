@@ -1,0 +1,63 @@
+package collection
+
+// send_authed is the posting send-path executor for credential-
+// bearing retries (ADR-0069). Today only digest uses it: bare send →
+// 401 + Digest challenge → one credentialed resend. ADR-0070 scoping:
+// the retry targets the same URL (cross-origin/downgrade carry is
+// structurally impossible — digest never follows a redirect here),
+// explicit Cookie headers ride the retried request verbatim via the
+// clone, and a second challenge surfaces as the final response
+// rather than looping.
+
+import "github.com/oxidean/oxttp/core/http"
+import "github.com/oxidean/oxttp/core/model"
+
+// send_authed sends req through t; when d carries digest credentials
+// and the first response is a 401 Digest challenge, it answers the
+// challenge on one retried send. Otherwise it is exactly t.send.
+fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.Resp, err] {
+    [resp, e] = t.send(req)
+    if e != nil || d == nil {
+        return resp, e
+    }
+    if resp.status != 401 {
+        return resp, nil
+    }
+    ch := http.digest_challenge(resp.headers)
+    if len(ch) == 0 {
+        return resp, nil
+    }
+    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, req.method, req_target(req.url))
+    if ae != nil {
+        return resp, ae
+    }
+    r2 := req_clone(req)
+    r2.headers = push(r2.headers, model.Header{name: "Authorization", value: auth})
+    return t.send(r2)
+}
+
+// req_target is the RFC-2617 digest `uri` directive: origin-form
+// path (+ query) of the request URL; "/" for authority-only URLs.
+fn req_target(u: str) -> str {
+    rest := u
+    si := find(rest, "://")
+    if si >= 0 {
+        rest = substr(rest, si + 3, len(rest))
+    }
+    i := 0
+    for i < len(rest) {
+        c := byteat(rest, i)
+        if c == 47 {
+            return substr(rest, i, len(rest))
+        }
+        if c == 63 {
+            return "/" + substr(rest, i, len(rest))
+        }
+        i = i + 1
+    }
+    return "/"
+}
+
+fn req_clone(req: ref model.Req) -> own model.Req {
+    return new(model.Req{method: req.method, url: req.url, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
+}
