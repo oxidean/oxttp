@@ -919,3 +919,42 @@ fn test_resp_search_modal_commits() {
     dispatch(a, kev("N", false, false, false))
     testing.expect_eq(a.resp_view.cy, 1, "N returns to previous hit")
 }
+
+fn test_curl_export_modal() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "POST"
+    a.url = new_line_edit("https://api.example.test/items")
+    a.coll_dir = "/tmp/coll"
+    a.curl_args = "--silent --show-error"
+    a.headers = new_kv()
+    a.headers.rows = push(a.headers.rows, KVRow{name: "Accept", value: "application/json", enabled: true})
+    a.body = new_text_view("{\"ok\": true}")
+    a.body_ct = ct_idx("application/json")
+    curl_export(a)
+    testing.expect_eq(top_modal(a), MCurlX, "curl export modal")
+    testing.expect(find(a.curlx_text, "curl --silent --show-error") == 0, "extra args right after curl")
+    testing.expect(find(a.curlx_text, "-X POST") >= 0, "method flag")
+    testing.expect(find(a.curlx_text, "https://api.example.test/items") >= 0, "url present")
+    testing.expect(find(a.curlx_text, "-H 'Accept: application/json'") >= 0, "header emitted")
+    testing.expect(find(a.curlx_text, "-d '{\"ok\": true}'") >= 0, "body quoted")
+    testing.expect(find(a.curlx_text, "Content-Type: application/json") >= 0, "body ct header emitted")
+}
+
+fn test_curl_export_file_abs() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "PUT"
+    a.url = new_line_edit("https://x/up")
+    a.coll_dir = "/tmp/coll"
+    r := new(collection.PRequest)
+    r.url = a.url.text
+    b := new(collection.PBody)
+    b.has_file = true
+    b.file = "assets/big.bin"
+    r.body = b
+    a.preq = r
+    a.body = new_text_view("(file body)")
+    curl_export(a)
+    testing.expect(find(a.curlx_text, "--data-binary '@/tmp/coll/assets/big.bin'") >= 0, "file body as @abs")
+}

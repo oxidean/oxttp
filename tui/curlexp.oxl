@@ -1,0 +1,154 @@
+package main
+
+// curlexp — §7.7 curl-command export: draft → posting export text,
+// shown in the MCurlX read-only dialog (mirrors grpcurl_export).
+// Clipboard copy stays degraded (no oxl clipboard API) — the dialog
+// text is the deliverable. Values/Variables toggle deferred: the
+// export keeps draft literals ($VAR unresolved) verbatim.
+
+// shq quotes a shell word: bare when safe, single-quoted with the
+// '\'' escape otherwise (mirrors cli shquote / grpcurl gq).
+fn shq(s: str) -> str {
+    ok := len(s) > 0
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 47 || c == 58 || c == 44 || c == 61 || c == 64 || c == 43) {
+            ok = false
+        }
+        i = i + 1
+    }
+    if ok {
+        return s
+    }
+    out := "'"
+    i = 0
+    for i < len(s) {
+        if byteat(s, i) == 39 {
+            out = out + "'\\''"
+        } else {
+            out = out + substr(s, i, i + 1)
+        }
+        i = i + 1
+    }
+    return out + "'"
+}
+
+// curl_abs resolves a file path against the collection root so the
+// exported command works from any cwd (corpus: "@abs").
+fn curl_abs(a: ref App, p: str) -> str {
+    if len(p) == 0 || byteat(p, 0) == 47 {
+        return p
+    }
+    return a.coll_dir + "/" + p
+}
+
+// curl_has_ct reports whether the header rows already carry a
+// Content-Type so the body flag doesn't double it.
+fn curl_has_ct(a: ref App) -> bool {
+    i := 0
+    for i < len(a.headers.rows) {
+        if a.headers.rows[i].enabled && lower_ascii(a.headers.rows[i].name) == "content-type" {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn curl_export(a: mut App) {
+    if a.kind == KGrpc {
+        grpcurl_export(a)
+        return
+    }
+    r := draft_to_request(a)
+    out := "curl"
+    if len(a.curl_args) > 0 {
+        out = out + " " + a.curl_args
+    }
+    out = out + " -X " + a.method
+    url := a.url.text
+    i := 0
+    for i < len(a.query_kv.rows) {
+        row := a.query_kv.rows[i]
+        if row.enabled && len(row.name) > 0 {
+            sep := "?"
+            if find(url, "?") >= 0 {
+                sep = "&"
+            }
+            url = url + sep + row.name
+            if len(row.value) > 0 {
+                url = url + "=" + row.value
+            }
+        }
+        i = i + 1
+    }
+    out = out + " " + shq(url)
+    i = 0
+    for i < len(a.headers.rows) {
+        row := a.headers.rows[i]
+        if row.enabled && len(row.name) > 0 {
+            out = out + " -H " + shq(row.name + ": " + row.value)
+        }
+        i = i + 1
+    }
+    if r.auth != nil {
+        if r.auth.type == "basic" && r.auth.basic != nil {
+            out = out + " -u " + shq(r.auth.basic.username + ":" + r.auth.basic.password)
+        } else if r.auth.type == "digest" && r.auth.digest != nil {
+            out = out + " --digest -u " + shq(r.auth.digest.username + ":" + r.auth.digest.password)
+        } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil {
+            out = out + " --oauth2-bearer " + shq(r.auth.bearer_token.token)
+        }
+    }
+    if r.body != nil {
+        b := r.body
+        if len(b.content_type) > 0 && !curl_has_ct(a) {
+            out = out + " -H " + shq("Content-Type: " + b.content_type)
+        }
+        if b.has_content {
+            out = out + " -d " + shq(b.content)
+        } else if b.has_form_data {
+            i = 0
+            for i < len(b.form_data) {
+                kv := b.form_data[i]
+                if kv.enabled {
+                    out = out + " -F " + shq(kv.name + "=" + kv.value)
+                }
+                i = i + 1
+            }
+        } else if b.has_multipart {
+            n := 0
+            i = 0
+            for i < len(b.multipart) {
+                pt := b.multipart[i]
+                if !pt.enabled {
+                    i = i + 1
+                    continue
+                }
+                n = n + 1
+                if pt.is_file {
+                    spec := pt.name + "=@" + curl_abs(a, pt.file)
+                    if len(pt.filename) > 0 {
+                        spec = spec + ";filename=" + pt.filename
+                    }
+                    if len(pt.content_type) > 0 {
+                        spec = spec + ";type=" + pt.content_type
+                    }
+                    out = out + " -F " + shq(spec)
+                } else {
+                    out = out + " --form-string " + shq(pt.name + "=" + pt.value)
+                }
+                i = i + 1
+            }
+            if n == 0 {
+                out = out + " -F ''"
+            }
+        } else if b.has_file {
+            out = out + " --data-binary " + shq("@" + curl_abs(a, b.file))
+        }
+    }
+    a.curlx_text = out + "\n\n(note: literal export — $VAR placeholders unresolved; clipboard copy unavailable, no clipboard API in std)"
+    a.curlx_top = 0
+    push_modal(a, MCurlX)
+}

@@ -69,6 +69,7 @@ fn new_app() -> own App {
     a.stream_kind = 0
     a.proto_sel = 0
     a.grpcurl_text = ""
+    a.curlx_text = ""
     a.resp_title = "response"
     a.resp_class = -1
     a.env = nil
@@ -1036,6 +1037,17 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("pgdn", "gurl-pgdn"))
         return bs
     }
+    if m == MCurlX {
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("enter", "modal-close"))
+        bs = push(bs, bind("up", "cxurl-up"))
+        bs = push(bs, bind("down", "cxurl-down"))
+        bs = push(bs, bind("k", "cxurl-up"))
+        bs = push(bs, bind("j", "cxurl-down"))
+        bs = push(bs, bind("pgup", "cxurl-pgup"))
+        bs = push(bs, bind("pgdn", "cxurl-pgdn"))
+        return bs
+    }
     return bs
 }
 
@@ -1541,6 +1553,8 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         pin_tab(a)
     } else if act == "export-grpcurl" {
         grpcurl_export(a)
+    } else if act == "export-curl" {
+        curl_export(a)
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -2634,6 +2648,29 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         return ENone
     }
+    if m == MCurlX {
+        n := count_lines(a.curlx_text)
+        if act == "cxurl-up" {
+            a.curlx_top = a.curlx_top - 1
+        } else if act == "cxurl-down" {
+            a.curlx_top = a.curlx_top + 1
+        } else if act == "cxurl-pgup" {
+            a.curlx_top = a.curlx_top - 10
+        } else if act == "cxurl-pgdn" {
+            a.curlx_top = a.curlx_top + 10
+        }
+        mt := n - 10
+        if mt < 0 {
+            mt = 0
+        }
+        if a.curlx_top < 0 {
+            a.curlx_top = 0
+        }
+        if a.curlx_top > mt {
+            a.curlx_top = mt
+        }
+        return ENone
+    }
     return ENone
 }
 
@@ -2809,7 +2846,7 @@ fn palette_items() -> []PItem {
     t = push(t, PItem{name: "Disconnect WebSocket", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Import curl command…", action: "import-curl", degrade: ""})
     t = push(t, PItem{name: "Import curl from clipboard", action: "", degrade: "no clipboard API in std"})
-    t = push(t, PItem{name: "Export as curl", action: "", degrade: "export lands S10"})
+    t = push(t, PItem{name: "Export as curl", action: "export-curl", degrade: ""})
     t = push(t, PItem{name: "Export as grpcurl", action: "export-grpcurl", degrade: ""})
     t = push(t, PItem{name: "Export as YAML", action: "", degrade: "no clipboard API in std"})
     t = push(t, PItem{name: "Toggle collection sidebar", action: "toggle-collection", degrade: ""})

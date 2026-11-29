@@ -732,6 +732,12 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         put_str_max(scr, r[0] + 2, r[1] + r[3] - 2, "escape closes · ↑↓ scroll · clipboard copy unavailable (no clipboard API)", r[2] - 4, 7, term.AttrDim)
         return
     }
+    if m == MCurlX {
+        r := draw_modal(scr, cols, rows, 72, 14, "export as curl")
+        put_text_lines(scr, drop_lines(a.curlx_text, a.curlx_top), r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 4)
+        put_str_max(scr, r[0] + 2, r[1] + r[3] - 2, "escape closes · ↑↓ scroll · clipboard copy unavailable (no clipboard API)", r[2] - 4, 7, term.AttrDim)
+        return
+    }
     if m == MHelp {
         r := draw_modal(scr, cols, rows, 56, 18, "help")
         put_str(scr, r[0] + 2, r[1] + 2, "global keys:", 6, term.AttrBold)

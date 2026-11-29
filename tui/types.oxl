@@ -407,6 +407,8 @@ struct App {
     var_edit: LineEdit,   // variables-edit modal input
     var_edit_name: str,   // edit-mode row name; "" = add-mode NAME=VALUE
     resp_search: LineEdit, // response-body search modal input (MSearch)
+    curlx_text: str,      // curl export dialog content (MCurlX)
+    curlx_top: int,
     vsug_on: bool,        // $-suggestion list live under the url bar
     vsug_sel: int,
     vsug_pos: int,        // url byte index of the activating '$'
@@ -459,6 +461,7 @@ let MSaveResp = 14
 let MVarEdit = 15
 let MGrpcurl = 16
 let MSearch = 17
+let MCurlX = 18
 
 // dispatch effects returned to the loop.
 let ENone = 0
