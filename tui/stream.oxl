@@ -452,8 +452,9 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
         }
         return
     }
-    // WebSocket — W7: the status line is the close code/reason.
-    code := sget(a.stream.code)
+    // WebSocket — W7: the status line is the close code/reason,
+    // already carried on the terminal Resp — no shared-cell re-read.
+    code := resp.status
     reason := ""
     if len(resp.events) > 0 {
         t := resp.events[len(resp.events) - 1].title

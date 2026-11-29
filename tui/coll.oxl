@@ -1570,6 +1570,8 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         }
     }
     a.resp_view = new_text_view(text)
+    // header/cookie/trailer rows render in received order — the
+    // corpus (§4.14 tables, §7.1) pins no sort.
     hs := mkslice(str, 0)
     i = 0
     for i < len(resp.headers) {
