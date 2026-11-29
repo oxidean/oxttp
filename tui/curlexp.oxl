@@ -40,6 +40,17 @@ fn shq(s: str) -> str {
     return out + "'"
 }
 
+// shqf is shq that always emits the quoted form — -F specs carry
+// curl grammar (= @ ; ,) so they single-quote even when the bytes
+// happen to be shell-safe.
+fn shqf(s: str) -> str {
+    q := shq(s)
+    if q == s {
+        return "'" + s + "'"
+    }
+    return q
+}
+
 // curl_abs resolves a file path against the collection root so the
 // exported command works from any cwd (corpus: "@abs").
 fn curl_abs(a: ref App, p: str) -> str {
@@ -251,7 +262,7 @@ fn curl_export(a: mut App) {
                     if len(pt.content_type) > 0 {
                         spec = spec + ";type=" + pt.content_type
                     }
-                    parts = push(parts, "-F " + shq(spec))
+                    parts = push(parts, "-F " + shqf(spec))
                 } else if len(pt.filename) > 0 || len(pt.content_type) > 0 {
                     // --form-string can't carry part metadata — the
                     // -F form keeps filename/type when present.
@@ -262,7 +273,7 @@ fn curl_export(a: mut App) {
                     if len(pt.content_type) > 0 {
                         spec = spec + ";type=" + pt.content_type
                     }
-                    parts = push(parts, "-F " + shq(spec))
+                    parts = push(parts, "-F " + shqf(spec))
                 } else {
                     parts = push(parts, "--form-string " + shq(pt.name + "=" + pt.value))
                 }
