@@ -22,6 +22,8 @@ struct FakeDigest {
     auth_seen: shared,
     cookie_seen: shared,
     challenge: str,
+    set_cookie: str,
+    hops: []model.Hop,
     want_auth: str,
     want_cookie: str,
 }
@@ -59,7 +61,14 @@ fn (f FakeDigest) send(req: ref model.Req) -> [model.Resp, err] {
     if len(auth) == 0 && len(f.challenge) > 0 {
         let hs: []model.Header = nil
         hs = push(hs, model.Header{name: "WWW-Authenticate", value: f.challenge})
-        return fake_digest_resp(401, hs, "no"), nil
+        if len(f.set_cookie) > 0 {
+            hs = push(hs, model.Header{name: "Set-Cookie", value: f.set_cookie})
+        }
+        r := fake_digest_resp(401, hs, "no")
+        if len(f.hops) > 0 {
+            r.hops = new(f.hops)
+        }
+        return r, nil
     }
     return fake_digest_resp(200, nil, "ok"), nil
 }
@@ -106,7 +115,7 @@ fn ascii_eq(a: str, b: str) -> bool {
 }
 
 fn new_digest_fake(challenge: str) -> FakeDigest {
-    return FakeDigest{calls: mkshared(0), auth_seen: mkshared(0), cookie_seen: mkshared(0), challenge: challenge, want_auth: "", want_cookie: ""}
+    return FakeDigest{calls: mkshared(0), auth_seen: mkshared(0), cookie_seen: mkshared(0), challenge: challenge, set_cookie: "", hops: nil, want_auth: "", want_cookie: ""}
 }
 
 fn test_plan_digest_block() {
@@ -184,12 +193,56 @@ fn test_send_authed_algo_reject_is_error() {
     es := plan_env()
     sp := plan_req(r, es, nil, "d")
     tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\", algorithm=MD5-sess")
-    [_, se] = send_authed(tr, sp.req, sp.digest)
-    testing.expect(se != nil, "unsupported algo surfaces as send error")
-    if se != nil {
-        testing.expect_streq(errors.msg(se), "digest algorithm MD5-sess is unsupported in this build", "reject text")
-    }
+    // the 401 stays the final response — the reject reason rides
+    // stream_error so callers keep the response record AND the why.
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "challenge reject is a response, not a send error")
+    testing.expect_eq(resp.status, 401, "the unanswered challenge response")
+    testing.expect_streq(resp.stream_error, "digest algorithm MD5-sess is unsupported in this build", "reject reason recorded")
     testing.expect_eq(sget(tr.calls), 1, "no credentialed retry attempted")
+}
+
+fn test_send_authed_multischeme_challenge() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    // RFC 7235 lets a header carry a challenge list — Digest after
+    // Basic must still be found.
+    tr := new_digest_fake("Basic realm=\"b\", Digest realm=\"r\", nonce=\"n\"")
+    tr.want_auth = "Digest username=\"t1\""
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "clean")
+    testing.expect_eq(resp.status, 200, "retried after Basic+Digest list")
+    testing.expect_eq(sget(tr.calls), 2, "challenge answered")
+}
+
+fn test_send_authed_challenge_cookie_carried() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\"")
+    tr.set_cookie = "sid=x9; Path=/; HttpOnly"
+    tr.want_cookie = "sid=x9"
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "clean")
+    testing.expect_eq(resp.status, 200, "ok")
+    testing.expect_eq(sget(tr.cookie_seen), 1, "challenge cookie rode the retry")
+}
+
+fn test_send_authed_effective_url_uri() {
+    [r, e] = decode_src(digest_req_src())
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\"")
+    // the transport followed /x → /secure before the 401 — the digest
+    // uri hashes the effective target, not the draft's.
+    tr.hops = push(tr.hops, model.Hop{req_head: "", status: 302, reason: "", version: "1.1", headers: nil, body: nil, elapsed_ms: 1.0, remote: "h:1", url: "http://api.example.test/x"})
+    tr.hops = push(tr.hops, model.Hop{req_head: "", status: 401, reason: "", version: "1.1", headers: nil, body: nil, elapsed_ms: 1.0, remote: "h:1", url: "http://api.example.test/secure"})
+    tr.want_auth = "uri=\"/secure\""
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "clean")
+    testing.expect_eq(resp.status, 200, "ok")
+    testing.expect_eq(sget(tr.calls), 2, "retried")
 }
 
 fn test_send_authed_transport_error_passthrough() {

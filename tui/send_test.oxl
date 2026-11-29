@@ -717,7 +717,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\":\"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0
@@ -955,7 +955,10 @@ fn test_curl_export_modal() {
     a.body_ct = ct_idx("application/json")
     curl_export(a)
     testing.expect_eq(top_modal(a), MCurlX, "curl export modal")
-    testing.expect(find(a.curlx_text, "curl --silent --show-error") == 0, "extra args right after curl")
+    testing.expect(find(a.curlx_text, "curl") == 0, "starts with curl")
+    testing.expect(find(a.curlx_text, "--silent --show-error") > 0, "extra args after curl")
+    // wrapped as multi-line ` \` continuations so the dialog can't clip
+    testing.expect(find(a.curlx_text, " \\\n  ") > 0, "continuation-wrapped export")
     testing.expect(find(a.curlx_text, "-X POST") >= 0, "method flag")
     testing.expect(find(a.curlx_text, "https://api.example.test/items") >= 0, "url present")
     testing.expect(find(a.curlx_text, "-H 'Accept: application/json'") >= 0, "header emitted")

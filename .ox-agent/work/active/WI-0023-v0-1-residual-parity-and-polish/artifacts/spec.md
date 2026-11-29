@@ -33,6 +33,10 @@ in `plan_req`. Implement:
   disk, re-stat identity (size+mtime) or abort — corpus §7.1. If our
   plan already materializes the body eagerly, document that the
   check is trivially satisfied.
+  **Tracked degradation:** the retried send re-reads the file
+  without the identity check — oxl 0.26.0 exposes no `os.stat`
+  (size/mtime) to verify with. Filed upstream; restore the check
+  when the API exists.
 
 ## S2 — Response body search (corpus §4.14)
 

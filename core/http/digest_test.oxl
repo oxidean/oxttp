@@ -75,3 +75,43 @@ fn test_digest_authorization_cnonce_generated() {
     testing.expect(e1 == nil && e2 == nil, "no errors")
     testing.expect(find(g1, "cnonce=\"") >= 0, "cnonce synthesized")
 }
+
+// a challenge list in one header value — Digest after Basic is found
+// and its params cut before a trailing challenge.
+fn test_digest_challenge_multischeme() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "WWW-Authenticate", value: "Basic realm=\"b\", Digest realm=\"r\", nonce=\"n\""})
+    testing.expect_streq(digest_challenge(hs), "realm=\"r\", nonce=\"n\"", "digest after basic")
+    hs2 := mkslice(model.Header, 0)
+    hs2 = push(hs2, model.Header{name: "WWW-Authenticate", value: "Digest realm=\"r\", nonce=\"n\", Basic realm=\"b\""})
+    testing.expect_streq(digest_challenge(hs2), "realm=\"r\", nonce=\"n\"", "digest params cut before next scheme")
+}
+
+// OWS around '=' and inside quoted values parses like the wire grammar.
+fn test_digest_params_ows_and_quotes() {
+    ch := "realm = \"r\", nonce= \"n\" , qop= \"auth\""
+    [got, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "spaced params parse")
+    testing.expect(find(got, "realm=\"r\"") >= 0, "realm found")
+    testing.expect(find(got, "nonce=\"n\"") >= 0, "nonce found")
+    testing.expect(find(got, "qop=auth") >= 0, "qop=auth selected")
+}
+
+// a quoted-pair decodes to its escaped byte; whitespace-only qop is
+// the legacy absent value.
+fn test_digest_params_quoted_pair_and_ws_qop() {
+    ch := "realm=\"a\\\"b\", nonce=\"n\", qop=\" \""
+    [got, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "whitespace qop is absent")
+    testing.expect(find(got, "realm=\"a\\\"b\"") >= 0, "realm decoded then re-escaped")
+    testing.expect(find(got, "qop=auth") < 0, "no qop emitted")
+}
+
+// quotes/backslashes in emitted values escape — otherwise the server
+// decodes a different username than HA1 hashed.
+fn test_digest_authorization_escapes_output() {
+    ch := "realm=\"r\", nonce=\"n\""
+    [got, e] = digest_authorization("DOM\\alice", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "no error")
+    testing.expect(find(got, "username=\"DOM\\\\alice\"") >= 0, "backslash escaped on the wire")
+}

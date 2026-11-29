@@ -29,7 +29,7 @@ import "github.com/oxidean/oxttp/core/model"
 // assumes the slot is free.
 fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.Resp, err] {
     [resp, e] = t.send(req)
-    if e != nil || d == nil || len(d.username) == 0 {
+    if e != nil || d == nil {
         return resp, e
     }
     if resp.status != 401 {
@@ -39,12 +39,58 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
     if len(ch) == 0 {
         return resp, nil
     }
-    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, req.method, req_target(req.url))
+    // the challenge was issued by the effective request — the last
+    // redirect hop when the transport followed one — so the digest
+    // uri hashes its target, not the draft's (RFC-2617 §3.2.2).
+    eff := req.url
+    if resp.hops != nil && len(resp.hops) > 0 && len(resp.hops[len(resp.hops) - 1].url) > 0 {
+        eff = resp.hops[len(resp.hops) - 1].url
+    }
+    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, req.method, req_target(eff))
     if ae != nil {
-        return resp, ae
+        // keep the 401 as the final response — the reason rides
+        // stream_error so callers record the response AND the why.
+        resp.stream_error = errors.msg(ae)
+        return resp, nil
     }
     r2 := req_clone(req)
     r2.headers = push(r2.headers, model.Header{name: "Authorization", value: auth})
+    // corpus §7.6 "cookies re-attached": the challenge's Set-Cookie
+    // pairs ride the retry (attributes stripped — they are cookie
+    // metadata, not value).
+    sc := ""
+    sci := 0
+    for sci < len(resp.headers) {
+        if strings.upper(resp.headers[sci].name) == "SET-COOKIE" {
+            nv := resp.headers[sci].value
+            se := find(nv, ";")
+            if se >= 0 {
+                nv = substr(nv, 0, se)
+            }
+            nv = strings.trim(nv)
+            if len(nv) > 0 {
+                if len(sc) > 0 {
+                    sc = sc + "; "
+                }
+                sc = sc + nv
+            }
+        }
+        sci = sci + 1
+    }
+    if len(sc) > 0 {
+        merged := false
+        hi := 0
+        for hi < len(r2.headers) {
+            if strings.upper(r2.headers[hi].name) == "COOKIE" {
+                r2.headers[hi].value = r2.headers[hi].value + "; " + sc
+                merged = true
+            }
+            hi = hi + 1
+        }
+        if !merged {
+            r2.headers = push(r2.headers, model.Header{name: "Cookie", value: sc})
+        }
+    }
     return t.send(r2)
 }
 

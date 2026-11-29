@@ -627,6 +627,11 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
     render_tabstrip(scr, x, y + 1, w, resp_tab_names(a), a.resp_tab, a.focus == FRespTabs)
     cur := resp_tab_label(a, a.resp_tab)
     a.resp_view.vis_h = h - 3
+    // a shrunken pane can strand top past the visible window —
+    // re-clamp so the cursor line stays on screen.
+    if a.resp_view.vis_h > 0 && a.resp_view.cy >= a.resp_view.top + a.resp_view.vis_h {
+        a.resp_view.top = a.resp_view.cy - a.resp_view.vis_h + 1
+    }
     if a.resp_tab == 0 && len(a.msg_rows) > 0 && a.msg_detail >= 0 {
         // event detail: the selected event's body occupies the pane
         i := 0

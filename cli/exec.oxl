@@ -18,8 +18,6 @@ import "std/encoding/json"
 
 import "std/encoding/base64"
 
-import "std/crypto/md5"
-
 import "std/net/url"
 
 import "std/net/tls"
@@ -832,144 +830,19 @@ fn charat(c: int) -> str {
 // WWW-Authenticate: Digest compute the MD5 response and resend
 // once. XH_TEST_DIGEST_AUTH_CNONCE pins cnonce for fixtures.
 
-// dig_params parses "realm=\"r\", nonce=\"n\"" into "k\x01v" rows —
-// quote-aware comma split (qop lists contain commas).
-fn dig_params(s: str) -> []str {
-    let out: []str = nil
-    i := 0
-    n := len(s)
-    for i < n {
-        for i < n && (byteat(s, i) == 32 || byteat(s, i) == 44 || byteat(s, i) == 9) {
-            i = i + 1
-        }
-        k0 := i
-        for i < n && byteat(s, i) != 61 && byteat(s, i) != 44 {
-            i = i + 1
-        }
-        if i >= n || byteat(s, i) != 61 {
-            return out
-        }
-        k := trim_ows(elwr(substr(s, k0, i)))
-        i = i + 1
-        v := ""
-        if i < n && byteat(s, i) == 34 {
-            i = i + 1
-            v0 := i
-            for i < n && byteat(s, i) != 34 {
-                i = i + 1
-            }
-            v = substr(s, v0, i)
-            if i < n {
-                i = i + 1
-            }
-        } else {
-            v0 := i
-            for i < n && byteat(s, i) != 44 {
-                i = i + 1
-            }
-            v = trim_ows(substr(s, v0, i))
-        }
-        out = push(out, k + charat(1) + v)
-    }
-    return out
-}
-
-fn dig_get(params: []str, key: str) -> str {
-    i := 0
-    for i < len(params) {
-        sp := find(params[i], charat(1))
-        if substr(params[i], 0, sp) == key {
-            return substr(params[i], sp + 1, len(params[i]))
-        }
-        i = i + 1
-    }
-    return ""
-}
-
 // digest_challenge returns the Digest params text when the 401
 // carries "WWW-Authenticate: Digest ..." (else "").
 fn digest_challenge(hs: []model.Header) -> str {
-    i := 0
-    for i < len(hs) {
-        if elwr(hs[i].name) == "www-authenticate" {
-            v := trim_ows(hs[i].value)
-            if len(v) > 7 && elwr(substr(v, 0, 6)) == "digest" && byteat(v, 6) == 32 {
-                return substr(v, 7, len(v))
-            }
-        }
-        i = i + 1
-    }
-    return ""
+    return http.digest_challenge(hs)
 }
 
 // digest_authorization builds the Authorization value or a degrade
-// reason (MD5-sess / qop without auth are out of scope per §D3).
+// reason (MD5-sess / qop without auth are out of scope per §D3) —
+// delegates to the shared parser in core/http so the wire grammar
+// fixes (multi-scheme lists, OWS, quoted-pairs, output escaping)
+// apply on both send paths.
 fn digest_authorization(p: ref ReqPlan, challenge: str, method: str, uri: str) -> [str, err] {
-    params := dig_params(challenge)
-    realm := dig_get(params, "realm")
-    nonce := dig_get(params, "nonce")
-    opaque := dig_get(params, "opaque")
-    algo := dig_get(params, "algorithm")
-    qopv := dig_get(params, "qop")
-    if len(algo) > 0 && elwr(algo) != "md5" {
-        return "", errors.new("digest algorithm " + algo + " is unsupported in this build")
-    }
-    qop := ""
-    if len(qopv) > 0 {
-        // qop may be a quoted list "auth,auth-int" — take auth only
-        qp := dig_splitq(qopv)
-        qi := 0
-        for qi < len(qp) {
-            if elwr(qp[qi]) == "auth" {
-                qop = "auth"
-            }
-            qi = qi + 1
-        }
-        if len(qop) == 0 {
-            return "", errors.new("digest qop " + qopv + " is unsupported in this build")
-        }
-    }
-    cnonce := p.digest_cnonce
-    if len(cnonce) == 0 {
-        cnonce = md5.hexdigest((itoa(now_ms()) + ":oxttp") as []byte)
-    }
-    ha1 := md5.hexdigest((p.digest_user + ":" + realm + ":" + p.digest_pass) as []byte)
-    ha2 := md5.hexdigest((method + ":" + uri) as []byte)
-    resp := ""
-    if len(qop) > 0 {
-        resp = md5.hexdigest((ha1 + ":" + nonce + ":00000001:" + cnonce + ":auth:" + ha2) as []byte)
-    } else {
-        resp = md5.hexdigest((ha1 + ":" + nonce + ":" + ha2) as []byte)
-    }
-    out := "Digest username=\"" + p.digest_user + "\", realm=\"" + realm + "\", nonce=\"" + nonce + "\", uri=\"" + uri + "\", response=\"" + resp + "\""
-    if len(opaque) > 0 {
-        out = out + ", opaque=\"" + opaque + "\""
-    }
-    if len(algo) > 0 {
-        out = out + ", algorithm=" + algo
-    }
-    if len(qop) > 0 {
-        out = out + ", qop=auth, nc=00000001, cnonce=\"" + cnonce + "\""
-    }
-    return out, nil
-}
-
-// dig_splitq splits a possibly-quoted qop list into tokens.
-fn dig_splitq(v: str) -> []str {
-    let out: []str = nil
-    i := 0
-    for i < len(v) {
-        i0 := i
-        for i < len(v) && byteat(v, i) != 44 {
-            i = i + 1
-        }
-        t := trim_ows(substr(v, i0, i))
-        if len(t) > 0 {
-            out = push(out, t)
-        }
-        i = i + 1
-    }
-    return out
+    return http.digest_authorization(p.digest_user, p.digest_pass, p.digest_cnonce, challenge, method, uri)
 }
 
 // --- body assembly

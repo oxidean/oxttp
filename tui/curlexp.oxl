@@ -9,6 +9,7 @@ package main
 import "std/net/url"
 
 import "github.com/oxidean/oxttp/core/collection"
+import "github.com/oxidean/oxttp/core/http"
 
 // shq quotes a shell word: bare when safe, single-quoted with the
 // '\'' escape otherwise (mirrors cli shquote / grpcurl gq).
@@ -44,7 +45,9 @@ fn curl_abs(a: ref App, p: str) -> str {
     if len(p) == 0 || byteat(p, 0) == 47 || len(a.coll_dir) == 0 {
         return p
     }
-    return a.coll_dir + "/" + p
+    // coll_dir can itself be relative — resolve so the export runs
+    // from any cwd, not just the collection root's parent.
+    return os.fullpath(a.coll_dir + "/" + p)
 }
 
 // curl_has_ct reports whether the header rows already carry a
@@ -60,6 +63,23 @@ fn curl_has_ct(a: ref App) -> bool {
     return false
 }
 
+// fesc escapes curl's -F form grammar metachars (\, ; ,) inside a
+// part spec — a comma in a filename would otherwise start a new
+// argument at curl's own parse layer, under the shell quoting.
+fn fesc(s: str) -> str {
+    b := mkslice(byte, 0)
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 92 || c == 59 || c == 44 {
+            b = push(b, 92)
+        }
+        b = push(b, c)
+        i = i + 1
+    }
+    return b as str
+}
+
 fn curl_export(a: mut App) {
     if a.kind == KGrpc {
         grpcurl_export(a)
@@ -70,15 +90,36 @@ fn curl_export(a: mut App) {
         return
     }
     r := draft_to_request(a)
-    out := "curl"
+    // args collect one logical flag per entry; the export then wraps
+    // with ` \` continuations — canonical multi-line curl, parses back
+    // via our own importer, and the dialog's line render can't clip.
+    let parts: []str = nil
     if len(a.curl_args) > 0 {
-        out = out + " " + a.curl_args
+        parts = push(parts, a.curl_args)
     }
-    // upstream to_curl omits -X for GET and emits headers before the URL.
-    if upper_ascii(a.method) != "GET" {
-        out = out + " -X " + upper_ascii(a.method)
+    has_body := r.graphql != nil
+    if r.body != nil && (r.body.has_content || r.body.has_form_data || r.body.has_multipart || r.body.has_file) {
+        has_body = true
+    }
+    m := upper_ascii(a.method)
+    if m == "HEAD" {
+        // -X HEAD still waits on a response body that never comes —
+        // --head is the wire-correct flag.
+        parts = push(parts, "--head")
+    } else if m != "GET" || has_body {
+        // upstream to_curl omits -X for bodyless GET; a body flag would
+        // otherwise upgrade the wire method to POST.
+        parts = push(parts, "-X " + m)
     }
     u := a.url.text
+    // query params insert before the fragment — after it they are
+    // fragment text and never reach the server.
+    frag := ""
+    fi := find(u, "#")
+    if fi >= 0 {
+        frag = substr(u, fi, len(u))
+        u = substr(u, 0, fi)
+    }
     i := 0
     for i < len(a.query_kv.rows) {
         row := a.query_kv.rows[i]
@@ -94,44 +135,53 @@ fn curl_export(a: mut App) {
         }
         i = i + 1
     }
+    u = u + frag
     i = 0
     for i < len(a.headers.rows) {
         row := a.headers.rows[i]
         if row.enabled && len(row.name) > 0 {
-            out = out + " -H " + shq(row.name + ": " + row.value)
+            parts = push(parts, "-H " + shq(row.name + ": " + row.value))
         }
         i = i + 1
     }
     if r.auth != nil {
         if r.auth.type == "basic" && r.auth.basic != nil && (len(r.auth.basic.username) > 0 || len(r.auth.basic.password) > 0) {
-            out = out + " -u " + shq(r.auth.basic.username + ":" + r.auth.basic.password)
+            parts = push(parts, "-u " + shq(r.auth.basic.username + ":" + r.auth.basic.password))
         } else if r.auth.type == "digest" && r.auth.digest != nil && (len(r.auth.digest.username) > 0 || len(r.auth.digest.password) > 0) {
-            out = out + " --digest -u " + shq(r.auth.digest.username + ":" + r.auth.digest.password)
+            parts = push(parts, "--digest -u " + shq(r.auth.digest.username + ":" + r.auth.digest.password))
         } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil && len(r.auth.bearer_token.token) > 0 {
-            out = out + " --oauth2-bearer " + shq(r.auth.bearer_token.token)
+            parts = push(parts, "--oauth2-bearer " + shq(r.auth.bearer_token.token))
         }
     }
-    out = out + " " + shq(u)
+    parts = push(parts, shq(u))
     if r.graphql != nil {
         // the wire lowers graphql to a JSON POST — the export mirrors it.
-        out = out + " -H " + shq("Content-Type: application/json")
-        out = out + " -d " + shq(collection.gql_document(r.graphql.query, r.graphql.variables, r.graphql.operation_name))
+        parts = push(parts, "-H " + shq("Content-Type: application/json"))
+        parts = push(parts, "-d " + shq(collection.gql_document(r.graphql.query, r.graphql.variables, r.graphql.operation_name)))
     }
     if r.body != nil {
         b := r.body
         if len(b.content_type) > 0 && !curl_has_ct(a) {
-            out = out + " -H " + shq("Content-Type: " + b.content_type)
+            parts = push(parts, "-H " + shq("Content-Type: " + b.content_type))
         }
         if b.has_content {
-            out = out + " -d " + shq(b.content)
+            // --data-raw keeps a leading `@` literal — -d would read
+            // it as a file reference under shell quoting too.
+            dflag := "-d "
+            if len(b.content) > 0 && byteat(b.content, 0) == 64 {
+                dflag = "--data-raw "
+            }
+            parts = push(parts, dflag + shq(b.content))
         } else if b.has_form_data {
             // urlencoded form → -d pairs, not -F: -F would change the
             // wire type to multipart (upstream posting #252 fix).
+            // components pre-encode like the wire — raw &,= would
+            // split pairs server-side.
             i = 0
             for i < len(b.form_data) {
                 kv := b.form_data[i]
                 if kv.enabled {
-                    out = out + " -d " + shq(kv.name + "=" + kv.value)
+                    parts = push(parts, "-d " + shq(url.queryescape(kv.name) + "=" + url.queryescape(kv.value)))
                 }
                 i = i + 1
             }
@@ -146,25 +196,46 @@ fn curl_export(a: mut App) {
                 }
                 n = n + 1
                 if pt.is_file {
-                    spec := pt.name + "=@" + curl_abs(a, pt.file)
+                    spec := fesc(pt.name) + "=@" + fesc(curl_abs(a, pt.file))
                     if len(pt.filename) > 0 {
-                        spec = spec + ";filename=" + pt.filename
+                        spec = spec + ";filename=" + fesc(pt.filename)
                     }
                     if len(pt.content_type) > 0 {
-                        spec = spec + ";type=" + pt.content_type
+                        spec = spec + ";type=" + fesc(pt.content_type)
                     }
-                    out = out + " -F " + shq(spec)
+                    parts = push(parts, "-F " + shq(spec))
+                } else if len(pt.filename) > 0 || len(pt.content_type) > 0 {
+                    // --form-string can't carry part metadata — the
+                    // -F form keeps filename/type when present.
+                    spec := fesc(pt.name) + "=" + fesc(pt.value)
+                    if len(pt.filename) > 0 {
+                        spec = spec + ";filename=" + fesc(pt.filename)
+                    }
+                    if len(pt.content_type) > 0 {
+                        spec = spec + ";type=" + fesc(pt.content_type)
+                    }
+                    parts = push(parts, "-F " + shq(spec))
                 } else {
-                    out = out + " --form-string " + shq(pt.name + "=" + pt.value)
+                    parts = push(parts, "--form-string " + shq(pt.name + "=" + pt.value))
                 }
                 i = i + 1
             }
             if n == 0 {
-                out = out + " -F ''"
+                // corpus §7.7: empty multipart frames explicitly —
+                // the wire's boundary + closing delimiter, matching
+                // render_multipart's empty-parts output.
+                parts = push(parts, "-H " + shq("Content-Type: multipart/form-data; boundary=" + http.MP_BOUNDARY))
+                parts = push(parts, "--data-raw " + shq("--" + http.MP_BOUNDARY + "--"))
             }
         } else if b.has_file {
-            out = out + " --data-binary " + shq("@" + curl_abs(a, b.file))
+            parts = push(parts, "--data-binary " + shq("@" + curl_abs(a, b.file)))
         }
+    }
+    out := "curl"
+    pi := 0
+    for pi < len(parts) {
+        out = out + " \\\n  " + parts[pi]
+        pi = pi + 1
     }
     a.curlx_text = out + "\n\n(note: literal export — $VAR placeholders unresolved; clipboard copy unavailable, no clipboard API in std)"
     a.curlx_top = 0

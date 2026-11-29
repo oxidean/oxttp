@@ -11,19 +11,81 @@ import "std/errors"
 import "github.com/oxidean/oxttp/core/model"
 
 // digest_challenge returns the Digest params text when the response
-// carries "WWW-Authenticate: Digest ..." (else "").
+// carries "WWW-Authenticate: Digest ..." (else ""). A header value may
+// hold a challenge list ("Basic realm=\"b\", Digest realm=\"r\"") —
+// scan for the Digest scheme at a token boundary and cut its params
+// at the next challenge in the same value.
 fn digest_challenge(hs: []model.Header) -> str {
     i := 0
     for i < len(hs) {
         if lwr(hs[i].name) == "www-authenticate" {
             v := trim_ows(hs[i].value)
-            if len(v) > 7 && lwr(substr(v, 0, 6)) == "digest" && byteat(v, 6) == 32 {
-                return substr(v, 7, len(v))
+            j := 0
+            for j + 6 < len(v) {
+                if lwr(substr(v, j, j + 6)) == "digest" && (byteat(v, j + 6) == 32 || byteat(v, j + 6) == 9) && (j == 0 || scheme_boundary(v, j)) {
+                    return substr(v, j + 7, challenge_end(v, j + 7))
+                }
+                j = j + 1
             }
         }
         i = i + 1
     }
     return ""
+}
+
+// scheme_boundary reports whether a scheme word at position p starts a
+// new challenge — the preceding non-OWS byte is a comma.
+fn scheme_boundary(v: str, p: int) -> bool {
+    p = p - 1
+    for p >= 0 && (byteat(v, p) == 32 || byteat(v, p) == 9) {
+        p = p - 1
+    }
+    return p >= 0 && byteat(v, p) == 44
+}
+
+// challenge_end finds where a challenge's params stop inside a list:
+// the next comma whose following token is a scheme word (token then
+// space/tab — auth-params take `name=` instead). Quote state is
+// tracked so commas inside quoted strings don't split.
+fn challenge_end(v: str, s: int) -> int {
+    i := s
+    inq := false
+    for i < len(v) {
+        c := byteat(v, i)
+        if inq {
+            if c == 92 {
+                i = i + 1
+            } else if c == 34 {
+                inq = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == 34 {
+            inq = true
+            i = i + 1
+            continue
+        }
+        if c == 44 {
+            j := i + 1
+            for j < len(v) && (byteat(v, j) == 32 || byteat(v, j) == 9) {
+                j = j + 1
+            }
+            k := j
+            for k < len(v) && tok_char(byteat(v, k)) {
+                k = k + 1
+            }
+            if k > j && k < len(v) && (byteat(v, k) == 32 || byteat(v, k) == 9) {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return len(v)
+}
+
+fn tok_char(c: int) -> bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 126 || c == 33 || c == 43
 }
 
 // digest_authorization builds the Authorization value or a degrade
@@ -35,7 +97,7 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
     nonce := dig_get(params, "nonce")
     opaque := dig_get(params, "opaque")
     algo := dig_get(params, "algorithm")
-    qopv := dig_get(params, "qop")
+    qopv := trim_ows(dig_get(params, "qop"))
     if len(algo) > 0 && lwr(algo) != "md5" {
         return "", errors.new("digest algorithm " + algo + " is unsupported in this build")
     }
@@ -64,17 +126,34 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
     } else {
         resp = md5.hexdigest((ha1 + ":" + nonce + ":" + ha2) as []byte)
     }
-    out := "Digest username=\"" + user + "\", realm=\"" + realm + "\", nonce=\"" + nonce + "\", uri=\"" + uri + "\", response=\"" + resp + "\""
+    out := "Digest username=\"" + dqs(user) + "\", realm=\"" + dqs(realm) + "\", nonce=\"" + dqs(nonce) + "\", uri=\"" + dqs(uri) + "\", response=\"" + resp + "\""
     if len(opaque) > 0 {
-        out = out + ", opaque=\"" + opaque + "\""
+        out = out + ", opaque=\"" + dqs(opaque) + "\""
     }
     if len(algo) > 0 {
         out = out + ", algorithm=" + algo
     }
     if len(qop) > 0 {
-        out = out + ", qop=auth, nc=00000001, cnonce=\"" + cnonce + "\""
+        out = out + ", qop=auth, nc=00000001, cnonce=\"" + dqs(cnonce) + "\""
     }
     return out, nil
+}
+
+// dqs escapes a value for emission inside a quoted-string — without
+// it a backslash or quote in e.g. "DOMAIN\alice" decodes differently
+// at the server than in the HA1 hash.
+fn dqs(s: str) -> str {
+    b := mkslice(byte, 0)
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 92 || c == 34 {
+            b = push(b, 92)
+        }
+        b = push(b, c)
+        i = i + 1
+    }
+    return b as str
 }
 
 // dig_params splits the challenge into "key<0x01>value" pairs —
@@ -96,14 +175,25 @@ fn dig_params(s: str) -> []str {
         }
         k := trim_ows(lwr(substr(s, k0, i)))
         i = i + 1
+        // OWS is legal between '=' and the value — skip it before
+        // the quoted-or-bare check or the quotes get kept verbatim.
+        for i < n && (byteat(s, i) == 32 || byteat(s, i) == 9) {
+            i = i + 1
+        }
         v := ""
         if i < n && byteat(s, i) == 34 {
             i = i + 1
-            v0 := i
+            vb := mkslice(byte, 0)
             for i < n && byteat(s, i) != 34 {
+                // a quoted-pair keeps the escaped byte verbatim and
+                // can't close the string.
+                if byteat(s, i) == 92 && i + 1 < n {
+                    i = i + 1
+                }
+                vb = push(vb, byteat(s, i))
                 i = i + 1
             }
-            v = substr(s, v0, i)
+            v = vb as str
             if i < n {
                 i = i + 1
             }
