@@ -318,7 +318,9 @@ fn urlencode_data(v: str) -> str {
 }
 
 // fsplit splits a -F spec on ';' outside curl's inner double quotes —
-// quoted runs keep their delimiters, and \" / \\ stay paired.
+// quoted runs keep their delimiters, and \" / \\ stay paired. A
+// quote only opens quoting where curl lets a quoted component
+// start (spec or keyword boundary); an embedded " is literal.
 fn fsplit(s: str) -> []str {
     out := mkslice(str, 0)
     cur := mkslice(byte, 0)
@@ -334,7 +336,7 @@ fn fsplit(s: str) -> []str {
             } else if c == 34 {
                 inq = false
             }
-        } else if c == 34 {
+        } else if c == 34 && len(cur) == 0 {
             inq = true
             cur = push(cur, c)
         } else if c == 59 {
@@ -349,8 +351,9 @@ fn fsplit(s: str) -> []str {
     return out
 }
 
-// funq strips one level of -F double quoting — escaped \" and \\
-// fold back to their literal bytes.
+// funq strips one level of -F double quoting — only \" and \\
+// decode inside quotes; a backslash before any other byte is
+// literal (curl preserves it verbatim).
 fn funq(s: str) -> str {
     if len(s) < 2 || byteat(s, 0) != 34 || byteat(s, len(s) - 1) != 34 {
         return s
@@ -359,7 +362,7 @@ fn funq(s: str) -> str {
     i := 1
     for i < len(s) - 1 {
         c := byteat(s, i)
-        if c == 92 && i + 1 < len(s) - 1 {
+        if c == 92 && i + 1 < len(s) - 1 && (byteat(s, i + 1) == 34 || byteat(s, i + 1) == 92) {
             i = i + 1
             c = byteat(s, i)
         }
@@ -376,7 +379,8 @@ fn parse_curl_part(c: mut CurlAcc, v: str, literal: bool) -> err {
     if !cv3.ok || len(name) == 0 {
         return errors.new("multipart fields need a name=value")
     }
-    name = funq(name)
+    // the name is never unquoted — curl takes name bytes literally
+    // up to '=' (and our exporter emits names raw for the same reason).
     p := model.Part{name: name, value: "", file: "", filename: "", content_type: "", enabled: true, is_file: false}
     if literal {
         p.value = value

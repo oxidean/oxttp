@@ -93,7 +93,8 @@ fn fquote(s: str) -> str {
 }
 
 // fesc encodes one -F spec component — values holding a grammar
-// delimiter get the quote form, plain values pass through.
+// delimiter or boundary whitespace (which curl trims unquoted)
+// get the quote form, plain values pass through.
 fn fesc(s: str) -> str {
     i := 0
     for i < len(s) {
@@ -103,13 +104,17 @@ fn fesc(s: str) -> str {
         }
         i = i + 1
     }
+    if len(s) > 0 && (byteat(s, 0) == 32 || byteat(s, 0) == 9 || byteat(s, len(s) - 1) == 32 || byteat(s, len(s) - 1) == 9) {
+        return fquote(s)
+    }
     return s
 }
 
 // fescv is fesc for a text part's content position — a leading @ or <
-// reads a file in curl's grammar, so those get forced quotes too.
+// reads a file and a leading ( opens curl's nested-multipart
+// grammar, so those get forced quotes too.
 fn fescv(s: str) -> str {
-    if len(s) > 0 && (byteat(s, 0) == 64 || byteat(s, 0) == 60) {
+    if len(s) > 0 && (byteat(s, 0) == 64 || byteat(s, 0) == 60 || byteat(s, 0) == 40) {
         return fquote(s)
     }
     return fesc(s)
@@ -236,23 +241,26 @@ fn curl_export(a: mut App) {
                 }
                 n = n + 1
                 if pt.is_file {
-                    spec := fesc(pt.name) + "=@" + fesc(curl_abs(a, pt.file))
+                    // names and type= serialize raw — curl keeps quote
+                    // bytes literally in both positions, so quoting
+                    // would corrupt them rather than protect them.
+                    spec := pt.name + "=@" + fesc(curl_abs(a, pt.file))
                     if len(pt.filename) > 0 {
                         spec = spec + ";filename=" + fesc(pt.filename)
                     }
                     if len(pt.content_type) > 0 {
-                        spec = spec + ";type=" + fesc(pt.content_type)
+                        spec = spec + ";type=" + pt.content_type
                     }
                     parts = push(parts, "-F " + shq(spec))
                 } else if len(pt.filename) > 0 || len(pt.content_type) > 0 {
                     // --form-string can't carry part metadata — the
                     // -F form keeps filename/type when present.
-                    spec := fesc(pt.name) + "=" + fescv(pt.value)
+                    spec := pt.name + "=" + fescv(pt.value)
                     if len(pt.filename) > 0 {
                         spec = spec + ";filename=" + fesc(pt.filename)
                     }
                     if len(pt.content_type) > 0 {
-                        spec = spec + ";type=" + fesc(pt.content_type)
+                        spec = spec + ";type=" + pt.content_type
                     }
                     parts = push(parts, "-F " + shq(spec))
                 } else {

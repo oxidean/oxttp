@@ -717,7 +717,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\": \"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0
@@ -1133,6 +1133,42 @@ fn test_curl_export_multipart_grammar_quoting() {
         testing.expect_streq(r.body.multipart[1].value, "@notes.txt", "literal @ survives")
         testing.expect(!r.body.multipart[1].is_file, "literal stays text")
         testing.expect_streq(r.body.multipart[1].content_type, "text/plain", "type survives")
+    }
+}
+
+fn test_curl_export_multipart_edge_grammar() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "POST"
+    a.url = new_line_edit("https://api.example.test/e")
+    a.headers = new_kv()
+    a.body = new_text_view("")
+    a.preq = new(collection.PRequest)
+    a.preq.body = new(collection.PBody)
+    a.preq.body.has_multipart = true
+    ps := mkslice(model.Part, 0)
+    // curl takes name bytes literally to '=' — a comma name must not
+    // pick up inner quotes (they would survive into the field name).
+    ps = push(ps, model.Part{name: "a,b", value: "", file: "/tmp/x.txt", filename: "", content_type: "", enabled: true, is_file: true})
+    // a leading '(' opens curl's nested-multipart grammar — quoting
+    // keeps it literal, and boundary whitespace must not be trimmed.
+    ps = push(ps, model.Part{name: "n", value: "(draft)", file: "", filename: "", content_type: "text/plain", enabled: true, is_file: false})
+    ps = push(ps, model.Part{name: "pad", value: " padded ", file: "", filename: "", content_type: "text/plain", enabled: true, is_file: false})
+    a.preq.body.multipart = ps
+    curl_export(a)
+    testing.expect(find(a.curlx_text, "-F 'a,b=@/tmp/x.txt'") >= 0, "comma name unquoted")
+    testing.expect(find(a.curlx_text, "-F 'n=\"(draft)\";type=text/plain'") >= 0, "paren value quoted")
+    testing.expect(find(a.curlx_text, "-F 'pad=\" padded \";type=text/plain'") >= 0, "boundary whitespace quoted")
+    [r, e] = import_curl(a.curlx_text)
+    testing.expect(e == nil, "edge export re-imports")
+    if e != nil {
+        return
+    }
+    testing.expect_eq(len(r.body.multipart), 3, "three parts survive")
+    if len(r.body.multipart) == 3 {
+        testing.expect_streq(r.body.multipart[0].name, "a,b", "comma name survives")
+        testing.expect_streq(r.body.multipart[1].value, "(draft)", "paren literal survives")
+        testing.expect_streq(r.body.multipart[2].value, " padded ", "whitespace survives")
     }
 }
 

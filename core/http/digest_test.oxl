@@ -72,6 +72,11 @@ fn test_digest_authorization_md5_sess() {
     want := md5.hexdigest((ha1 + ":n:" + ha2) as []byte)
     testing.expect(find(auth, "response=\"" + want + "\"") >= 0, "sess response")
     testing.expect(find(auth, "algorithm=MD5-sess") >= 0, "algorithm echoed")
+    // no-qop sess still transmits cnonce — the server needs it to
+    // rebuild A1' = H(H(u:r:p):nonce:cnonce).
+    testing.expect(find(auth, "cnonce=\"cn\"") >= 0, "sess cnonce on the wire")
+    testing.expect(find(auth, "qop=") < 0, "no qop directive without qop")
+    testing.expect(find(auth, "nc=") < 0, "no nc without qop")
 }
 
 fn test_digest_challenge_picks_supported() {
