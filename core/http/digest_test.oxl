@@ -1,0 +1,77 @@
+package http
+
+// Digest auth challenge/response tests — RFC-2617 canonical vectors
+// plus the degrade rejects the CLI pins (cli/exec.oxl is the
+// reference semantics this ports).
+
+import "std/errors"
+import "std/testing"
+
+import "github.com/oxidean/oxttp/core/model"
+
+fn test_digest_challenge_found() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "WWW-Authenticate", value: "Digest realm=\"r\", nonce=\"n\""})
+    hs = push(hs, model.Header{name: "Content-Type", value: "text/plain"})
+    testing.expect_streq(digest_challenge(hs), "realm=\"r\", nonce=\"n\"", "challenge params")
+}
+
+fn test_digest_challenge_absent() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "WWW-Authenticate", value: "Basic realm=\"r\""})
+    testing.expect_streq(digest_challenge(hs), "", "basic is not a digest challenge")
+    testing.expect_streq(digest_challenge(nil), "", "no headers")
+}
+
+fn test_digest_challenge_case() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "www-authenticate", value: "digest realm=\"r\""})
+    testing.expect_streq(digest_challenge(hs), "realm=\"r\"", "lowercase header+scheme")
+}
+
+// RFC-2617 §3.5 worked example.
+fn test_digest_authorization_rfc_vector() {
+    ch := "realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", qop=\"auth\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\""
+    [got, e] = digest_authorization("Mufasa", "Circle Of Life", "0a4f113b", ch, "GET", "/dir/index.html")
+    testing.expect(e == nil, "no error")
+    want := "Digest username=\"Mufasa\", realm=\"testrealm@host.com\", nonce=\"dcd98b7102dd2f0e8b11d0f600bfb0c093\", uri=\"/dir/index.html\", response=\"6629fae49393a05397450978507c4ef1\", opaque=\"5ccc069c403ebaf9f0171e9517f40e41\", qop=auth, nc=00000001, cnonce=\"0a4f113b\""
+    testing.expect_streq(got, want, "rfc vector")
+}
+
+fn test_digest_authorization_no_qop() {
+    ch := "realm=\"r\", nonce=\"n\""
+    [got, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "no error")
+    testing.expect(find(got, "response=\"") >= 0, "has response")
+    testing.expect(find(got, "qop=") < 0, "no qop emitted")
+    testing.expect(find(got, "opaque=") < 0, "no opaque emitted")
+}
+
+fn test_digest_authorization_qop_list() {
+    ch := "realm=\"r\", nonce=\"n\", qop=\"auth,auth-int\""
+    [got, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "auth picked from list")
+    testing.expect(find(got, "qop=auth") >= 0, "qop=auth emitted")
+}
+
+fn test_digest_authorization_algo_reject() {
+    ch := "realm=\"r\", nonce=\"n\", algorithm=MD5-sess"
+    [_, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e != nil, "md5-sess rejected")
+    testing.expect_streq(errors.msg(e), "digest algorithm MD5-sess is unsupported in this build", "algo reject text")
+}
+
+fn test_digest_authorization_qop_reject() {
+    ch := "realm=\"r\", nonce=\"n\", qop=\"auth-int\""
+    [_, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e != nil, "auth-int-only rejected")
+    testing.expect_streq(errors.msg(e), "digest qop auth-int is unsupported in this build", "qop reject text")
+}
+
+fn test_digest_authorization_cnonce_generated() {
+    ch := "realm=\"r\", nonce=\"n\", qop=auth"
+    [g1, e1] = digest_authorization("u", "p", "", ch, "GET", "/x")
+    [g2, e2] = digest_authorization("u", "p", "", ch, "GET", "/x")
+    testing.expect(e1 == nil && e2 == nil, "no errors")
+    testing.expect(find(g1, "cnonce=\"") >= 0, "cnonce synthesized")
+}
