@@ -1153,12 +1153,12 @@ fn test_curl_export_multipart_edge_grammar() {
     // a leading '(' opens curl's nested-multipart grammar — quoting
     // keeps it literal, and boundary whitespace must not be trimmed.
     ps = push(ps, model.Part{name: "n", value: "(draft)", file: "", filename: "", content_type: "text/plain", enabled: true, is_file: false})
-    ps = push(ps, model.Part{name: "pad", value: " padded ", file: "", filename: "", content_type: "text/plain", enabled: true, is_file: false})
+    ps = push(ps, model.Part{name: "pad", value: " padded ", file: "", filename: "", content_type: "text/plain; charset=utf-8", enabled: true, is_file: false})
     a.preq.body.multipart = ps
     curl_export(a)
     testing.expect(find(a.curlx_text, "-F 'a,b=@/tmp/x.txt'") >= 0, "comma name unquoted")
     testing.expect(find(a.curlx_text, "-F 'n=\"(draft)\";type=text/plain'") >= 0, "paren value quoted")
-    testing.expect(find(a.curlx_text, "-F 'pad=\" padded \";type=text/plain'") >= 0, "boundary whitespace quoted")
+    testing.expect(find(a.curlx_text, "-F 'pad=\" padded \";type=text/plain; charset=utf-8'") >= 0, "boundary whitespace + charset param quoted")
     [r, e] = import_curl(a.curlx_text)
     testing.expect(e == nil, "edge export re-imports")
     if e != nil {
@@ -1169,6 +1169,7 @@ fn test_curl_export_multipart_edge_grammar() {
         testing.expect_streq(r.body.multipart[0].name, "a,b", "comma name survives")
         testing.expect_streq(r.body.multipart[1].value, "(draft)", "paren literal survives")
         testing.expect_streq(r.body.multipart[2].value, " padded ", "whitespace survives")
+        testing.expect_streq(r.body.multipart[2].content_type, "text/plain; charset=utf-8", "media-type params survive")
     }
 }
 

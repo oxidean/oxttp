@@ -418,6 +418,10 @@ fn parse_curl_part(c: mut CurlAcc, v: str, literal: bool) -> err {
             p.content_type = funq(substr(tok, 5, len(tok)))
         } else if len(tok) > 9 && substr(tok, 0, 9) == "filename=" {
             p.filename = funq(substr(tok, 9, len(tok)))
+        } else if len(p.content_type) > 0 {
+            // segments after type= that aren't recognized form
+            // attributes are media-type params — keep them verbatim.
+            p.content_type = p.content_type + ";" + tok
         }
         si = si + 1
     }
