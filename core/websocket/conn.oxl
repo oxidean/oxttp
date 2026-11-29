@@ -39,8 +39,17 @@ fn badconn() -> Conn {
     return Conn{wire: nil, readbuf: nil, timeout_ms: 0, max_frame: 0, max_message: 0, deadline: 0, protocol: "", fragmented: 0, frag_kind: 0, frag: nil, close_sent: 0, closed: 1, protocol_error: 0}
 }
 
+// protocol_fail marks the conn for a 1002 protocol close and returns
+// the error (RFC 6455 §7.2.2 — generic protocol error).
 fn (c mut Conn) protocol_fail(msg: str) -> err {
-    c.protocol_error = 1
+    c.protocol_error = 1002
+    return fail(msg)
+}
+
+// utf8_fail is protocol_fail with close code 1007 — invalid UTF-8 in
+// a text message or close reason (spec W5; RFC 6455 §7.2.2).
+fn (c mut Conn) utf8_fail(msg: str) -> err {
+    c.protocol_error = 1007
     return fail(msg)
 }
 
@@ -205,8 +214,8 @@ fn (c mut Conn) read_message() -> [Message, err] {
     if e != nil && c.closed == 0 {
         if c.protocol_error != 0 && c.close_sent == 0 {
             payload := mkslice(byte, 2)
-            payload[0] = 3
-            payload[1] = 234
+            payload[0] = c.protocol_error / 256
+            payload[1] = c.protocol_error % 256
             if c.send_frame(8, true, payload) == nil {
                 c.close_sent = 1
             }
@@ -250,7 +259,7 @@ fn (c mut Conn) read_message_inner() -> [Message, err] {
                 }
                 reason := substr(data as str, 2, len(data))
                 if !utf8.valid(reason) {
-                    return Message{kind: 0, data: nil}, c.protocol_fail("invalid UTF-8 close reason")
+                    return Message{kind: 0, data: nil}, c.utf8_fail("invalid UTF-8 close reason")
                 }
             }
             if c.close_sent == 0 {
@@ -279,7 +288,7 @@ fn (c mut Conn) read_message_inner() -> [Message, err] {
                 c.frag_kind = 0
                 c.frag = mkslice(byte, 0)
                 if kind == 1 && !utf8.valid(assembled as str) {
-                    return Message{kind: 0, data: nil}, c.protocol_fail("invalid UTF-8 text message")
+                    return Message{kind: 0, data: nil}, c.utf8_fail("invalid UTF-8 text message")
                 }
                 return Message{kind: kind, data: assembled}, nil
             }
@@ -296,7 +305,7 @@ fn (c mut Conn) read_message_inner() -> [Message, err] {
         }
         if fin {
             if op == 1 && !utf8.valid(data as str) {
-                return Message{kind: 0, data: nil}, c.protocol_fail("invalid UTF-8 text message")
+                return Message{kind: 0, data: nil}, c.utf8_fail("invalid UTF-8 text message")
             }
             return Message{kind: op, data: data}, nil
         }
@@ -457,8 +466,8 @@ fn (c mut Conn) poll_message() -> [Message, err] {
     if e != nil && !http.IsPollErr(e) && c.closed == 0 {
         if c.protocol_error != 0 && c.close_sent == 0 {
             payload := mkslice(byte, 2)
-            payload[0] = 3
-            payload[1] = 234
+            payload[0] = c.protocol_error / 256
+            payload[1] = c.protocol_error % 256
             if c.send_frame(8, true, payload) == nil {
                 c.close_sent = 1
             }

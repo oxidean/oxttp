@@ -946,8 +946,12 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
         if a.kind != KGraphql {
             r.graphql = a.preq.graphql
         }
-        r.grpc = a.preq.grpc
-        r.websocket = a.preq.websocket
+        if a.kind != KGrpc {
+            r.grpc = a.preq.grpc
+        }
+        if a.kind != KWs {
+            r.websocket = a.preq.websocket
+        }
         if r.body == nil && locked {
             r.body = a.preq.body
         }
@@ -1362,7 +1366,7 @@ fn begin_send_preq(a: mut App) -> int {
                 u0 = "http://" + u0
             }
         }
-        jar = jar_for(a, url_origin(u0))
+        jar = jar_for(a, jar_origin(u0))
     }
     sp := collection.plan_req(a.pending_preq, es, jar, a.coll_dir)
     wi := 0
@@ -1580,7 +1584,7 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         if ascii_eq(resp.headers[i].name, "set-cookie") {
             cks = push(cks, resp.headers[i].value)
             if attach {
-                jar_set(a, url_origin(req_url), cookie_nv(resp.headers[i].value))
+                jar_set(a, jar_origin(req_url), cookie_nv(resp.headers[i].value))
             }
         }
         i = i + 1
@@ -1896,7 +1900,7 @@ fn pad3(n: int) -> str {
 }
 
 fn ws_collapse(s: str) -> str {
-    out := ""
+    out := mkslice(byte, 0)
     pending := false
     i := 0
     for i < len(s) {
@@ -1905,18 +1909,18 @@ fn ws_collapse(s: str) -> str {
             pending = true
         } else {
             if pending && len(out) > 0 {
-                out = out + " "
+                out = push(out, 32)
             }
             pending = false
             // copy the whole glyph, not one byte
             gl := term.glyph_len(s, i)
-            out = out + substr(s, i, i + gl)
+            out = bcat(out, substr(s, i, i + gl))
             i = i + gl
             continue
         }
         i = i + 1
     }
-    return out
+    return out as str
 }
 
 fn trunc_cols(s: str, max: int) -> str {

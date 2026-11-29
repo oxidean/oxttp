@@ -23,8 +23,8 @@ fn stream_new(open: bool) -> own Stream {
     return new(Stream{queue: nil, refusal: "", open: open, ended: false, wake: mkchan()})
 }
 
-// send_text parses protojson into the send queue. A refusal replaces
-// any earlier refusal; successful sends keep it (upstream keeps the
+// send_text parses protojson into the send queue. The first refusal
+// is kept — later refusals don't replace it (upstream keeps the
 // first refusal — the exchange reports it once sends drain).
 fn (s mut Stream) send_text(r: ref proto.Registry, md: proto.FMethod, text: str) {
     if s.ended {
@@ -32,7 +32,9 @@ fn (s mut Stream) send_text(r: ref proto.Registry, md: proto.FMethod, text: str)
     }
     [wire, e] = proto.UnmarshalJson(r, md.input_type, text)
     if e != nil {
-        s.refusal = errors.msg(e)
+        if len(s.refusal) == 0 {
+            s.refusal = errors.msg(e)
+        }
     } else {
         s.queue = push(s.queue, wire)
     }

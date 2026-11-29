@@ -28,7 +28,7 @@ fn stream_kind(k: int) -> bool {
 }
 
 fn stream_live(a: ref App) -> bool {
-    return a.stream != nil && sget(a.stream.state) == model.STREAM_OPEN
+    return a.stream != nil && sget(a.stream.state) < model.STREAM_ENDED
 }
 
 // stream_title — the pane title while a stream is open or has just
@@ -70,7 +70,7 @@ fn begin_stream_send(a: mut App) -> int {
             if find(u2, "://") < 0 {
                 u2 = "ws://" + u2
             }
-            jar = jar_for(a, url_origin(u2))
+            jar = jar_for(a, jar_origin(u2))
         }
     }
     sp := collection.plan_stream(a.pending_preq, es, jar, a.coll_dir)
@@ -98,7 +98,6 @@ fn begin_stream_send(a: mut App) -> int {
 fn exec_stream_send(a: mut App) {
     if stream_live(a) {
         stream_queue_draft(a)
-        a.pending_preq = nil
         return
     }
     if a.pending == nil {
@@ -187,13 +186,14 @@ fn ws_extra(req: ref model.Req) -> WsExtra {
 // ws_open connects the WebSocket and sends the draft (W3). A rejected
 // upgrade still renders an HTTP-flavored response (W8).
 fn ws_open(a: mut App) {
-    req := a.pending
-    a.pending = nil
     oe := oauth_preflight(a, http.H1{})
     if len(oe) > 0 {
+        a.pending = nil
         send_failed(a, oe)
         return
     }
+    req := a.pending
+    a.pending = nil
     [u, pe] = websocket.ParseWsUrl(req.url)
     if pe != nil {
         send_failed(a, errors.msg(pe))
@@ -202,10 +202,10 @@ fn ws_open(a: mut App) {
     wx := ws_extra(req)
     [r, e] = websocket.StreamOpen(u, req, wx.extra, wx.subs, req.timeout_ms, 0, 0)
     if e != nil {
-        a.pending_preq = nil
         if len(r.header) > 0 {
             install_ws_reject(a, r.header, errors.msg(e))
         } else {
+            a.pending_preq = nil
             send_failed(a, errors.msg(e))
         }
         return
@@ -221,13 +221,14 @@ fn ws_open(a: mut App) {
 // grpc_open starts the interactive call — the draft's protojson is the
 // upfront send (G5); sends continue through the handle afterwards.
 fn grpc_open(a: mut App) {
-    req := a.pending
-    a.pending = nil
     oe := oauth_preflight(a, http.H1{})
     if len(oe) > 0 {
+        a.pending = nil
         send_failed(a, oe)
         return
     }
+    req := a.pending
+    a.pending = nil
     msg := ""
     if a.pending_preq != nil && a.pending_preq.grpc != nil {
         msg = a.pending_preq.grpc.message
@@ -266,7 +267,6 @@ fn grpc_open(a: mut App) {
     }
     a.stream = h
     a.stream_kind = a.kind
-    a.pending_preq = nil
     stream_pane_reset(a)
     drain_stream(a)
 }
@@ -435,6 +435,9 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
         if resp.grpc_code == 0 {
             a.resp_class = 0
         }
+        if len(resp.stream_error) > 0 && a.resp_class != 2 {
+            a.resp_class = 3
+        }
         let trs: []str = nil
         i := 0
         for i < len(resp.trailers) {
@@ -459,7 +462,7 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
         t := resp.events[len(resp.events) - 1].title
         p := find(t, " · ")
         if p >= 0 {
-            reason = substr(t, p + 3, len(t))
+            reason = substr(t, p + len(" · "), len(t))
         }
     }
     a.resp_title = "response · " + itoa(code)
@@ -471,7 +474,9 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
         a.resp_class = 0
     }
     if len(resp.stream_error) > 0 {
-        a.resp_class = 3
+        if a.resp_class != 2 {
+            a.resp_class = 3
+        }
         a.resp_title = a.resp_title + " · Stream interrupted"
     }
     if a.msg_following && len(a.msg_rows) > 0 {
@@ -532,6 +537,7 @@ fn grpcurl_export(a: mut App) {
     }
     r := grpc.Export(pr.url, meth, msg, auth, hdrs, timeout, verify, a.ssl_ca, a.ssl_cert, a.ssl_key, pfiles, ppaths, a.coll_dir)
     a.grpcurl_text = r.text
+    a.grpcurl_top = 0
     if r.unix {
         a.grpcurl_text = a.grpcurl_text + "\n\n(note: oxttp can't dial unix sockets — the command still works for grpcurl)"
     }

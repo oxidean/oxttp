@@ -79,9 +79,9 @@ jobs:
   # the checkout before compiling: each test still runs exactly once,
   # while the compiler only carries the target package's test variants.
   # The tui closure outgrew the ~40GiB runner commit ceiling (WI-0021
-  # added grpc+websocket+stream to it), so `tui` splits into two legs
-  # that each keep half of the package's test files — the same
-  # every-test-once invariant, spread across two compiles.
+  # added grpc+websocket+stream to it) — `oxl build` alone peaks at
+  # ~38GiB, so a test-file split can't help; the swap steps below
+  # reclaim unused runner images/SDKs and size swap for ~48GiB commit.
   test:
     name: oxl-test-$suite
     if: github.event.action != 'edited'
@@ -98,13 +98,16 @@ jobs:
           - core/collection
           - core/config
           - core/env
+          - core/grpc
           - core/http
           - core/importing
           - core/item
           - core/model
           - core/oauth
+          - core/proto
           - core/session
           - core/term
+          - core/websocket
           - core/yaml
           - shared/args
           - tui

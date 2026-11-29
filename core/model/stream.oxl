@@ -10,8 +10,11 @@ import "std/errors"
 // StreamItem is one queued outgoing message. data carries the wire
 // payload — protojson text for gRPC (the worker marshals against the
 // schema), the frame payload for WebSocket; binary marks a ws binary
-// message.
-struct StreamItem { data: []byte, binary: bool }
+// message. last half-closes the send side behind this item — the
+// in-order close keeps send-then-END deterministic (channel order,
+// not select's random arm pick) while ctl_ch END keeps its
+// queued-drop semantics for interactive disconnect (W4).
+struct StreamItem { data: []byte, binary: bool, last: bool }
 
 // Control values on StreamHandle.ctl_ch: END half-closes the send side
 // (gRPC CloseSend) or asks a ws worker for a bounded normal close
@@ -65,7 +68,15 @@ fn stream_handle_new() -> own StreamHandle {
 // full — the caller drops it (upstream drops unsent messages on a
 // full/disconnected queue).
 fn stream_send(h: ref StreamHandle, data: []byte, binary: bool) -> bool {
-    return try_send(h.send_ch, new(StreamItem{data: data, binary: binary}))
+    return try_send(h.send_ch, new(StreamItem{data: data, binary: binary, last: false}))
+}
+
+// stream_send_last queues one outgoing message that half-closes the
+// send side behind it (grpc CloseSend / ws bounded 1000 close after
+// the payload is on the wire) — run mode's send-then-close. Unlike
+// ctl_ch END it can't win the select coin flip ahead of the payload.
+fn stream_send_last(h: ref StreamHandle, data: []byte, binary: bool) -> bool {
+    return try_send(h.send_ch, new(StreamItem{data: data, binary: binary, last: true}))
 }
 
 // stream_end asks the worker for the normal half-close (grpc

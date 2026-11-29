@@ -150,7 +150,7 @@ fn new_draft() -> RDraft {
         msg_detail: -1, msg_following: true, msg_rows: nil, resp_tlr_rows: nil,
         grpc_method: new_line_edit(""), grpc_authority: new_line_edit(""),
         proto_files: new_kv(), proto_paths: new_kv(), ws_binary: false,
-        stream: nil,
+        stream: nil, stream_kind: 0,
         resp_body: "",
         resp_hdr_rows: nil, resp_ck_rows: nil, resp_tr_rows: nil,
         resp_title: "response", resp_class: -1,
@@ -234,7 +234,7 @@ fn draft_capture(a: ref App) -> RDraft {
         resp_tlr_rows: copy_strs(a.resp_tlr_rows),
         grpc_method: a.grpc_method, grpc_authority: a.grpc_authority,
         proto_files: copy_kv(a.proto_files), proto_paths: copy_kv(a.proto_paths),
-        ws_binary: a.ws_binary, stream: a.stream,
+        ws_binary: a.ws_binary, stream: a.stream, stream_kind: a.stream_kind,
         resp_body: a.resp_body,
         resp_hdr_rows: copy_strs(a.resp_hdr_rows),
         resp_ck_rows: copy_strs(a.resp_ck_rows),
@@ -287,7 +287,7 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.proto_paths = copy_kv(d.proto_paths)
     a.ws_binary = d.ws_binary
     a.stream = d.stream
-    a.stream_kind = d.kind
+    a.stream_kind = d.stream_kind
     a.proto_sel = 0
     a.resp_body = d.resp_body
     a.resp_hdr_rows = copy_strs(d.resp_hdr_rows)
@@ -1012,6 +1012,12 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         // clipboard API in std, so the text is shown for manual copy.
         bs = push(bs, bind("escape", "modal-close"))
         bs = push(bs, bind("enter", "modal-close"))
+        bs = push(bs, bind("up", "gurl-up"))
+        bs = push(bs, bind("down", "gurl-down"))
+        bs = push(bs, bind("k", "gurl-up"))
+        bs = push(bs, bind("j", "gurl-down"))
+        bs = push(bs, bind("pgup", "gurl-pgup"))
+        bs = push(bs, bind("pgdn", "gurl-pgdn"))
         return bs
     }
     return bs
@@ -1465,12 +1471,18 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
     } else if act == "gql-op-enter" || act == "gql-op-exit" {
         a.gql_op_on = false
     } else if act == "proto-prev" {
+        if a.proto_sel >= 2 {
+            kv_commit(a)
+        }
         if a.proto_sel == 0 {
             a.focus = FReqTabs
         } else {
             a.proto_sel = a.proto_sel - 1
         }
     } else if act == "proto-next" {
+        if a.proto_sel >= 2 {
+            kv_commit(a)
+        }
         if a.proto_sel < 3 {
             a.proto_sel = a.proto_sel + 1
         }
@@ -2570,6 +2582,29 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
             a.resp_view.move(0, -10, false)
         } else if act == "tv-pgdn" {
             a.resp_view.move(0, 10, false)
+        }
+        return ENone
+    }
+    if m == MGrpcurl {
+        n := count_lines(a.grpcurl_text)
+        if act == "gurl-up" {
+            a.grpcurl_top = a.grpcurl_top - 1
+        } else if act == "gurl-down" {
+            a.grpcurl_top = a.grpcurl_top + 1
+        } else if act == "gurl-pgup" {
+            a.grpcurl_top = a.grpcurl_top - 10
+        } else if act == "gurl-pgdn" {
+            a.grpcurl_top = a.grpcurl_top + 10
+        }
+        mt := n - 10
+        if mt < 0 {
+            mt = 0
+        }
+        if a.grpcurl_top < 0 {
+            a.grpcurl_top = 0
+        }
+        if a.grpcurl_top > mt {
+            a.grpcurl_top = mt
         }
         return ENone
     }

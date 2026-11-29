@@ -1993,7 +1993,22 @@ fn subst_oauth_active(v: str, es: ref env.EnvSet) -> [str, err] {
 // substituted before defaults/validation exactly per spec §2; code-only
 // fields stay inactive (and may contain unresolved variables) for
 // client-credentials.
+// oauth_resource_url maps the ws upgrade schemes onto their http
+// family — ws:// → http://, wss:// → https:// — so OAuth validation
+// and token cache keying see the request's origin, not its upgrade
+// transport notation (corpus §7.4: OAuth needs wss:// except loopback).
+fn oauth_resource_url(u: str) -> str {
+    if len(u) >= 5 && substr(u, 0, 5) == "ws://" {
+        return "http" + substr(u, 2, len(u))
+    }
+    if len(u) >= 6 && substr(u, 0, 6) == "wss://" {
+        return "https" + substr(u, 3, len(u))
+    }
+    return u
+}
+
 fn plan_oauth(o: ref POAuth2, es: ref env.EnvSet, resource_url: str, coll_dir: str, verify_ssl: bool, proxy_url: str, validate: bool) -> [own oauth.Plan, err] {
+    ru := oauth_resource_url(resource_url)
     c := oauth.Config{grant_type: o.grant_type, authorization_url: "", token_url: "", client_id: "", client_secret: "", scope: "", redirect_uri: "", client_auth: o.client_auth}
     [tu, te] = subst_oauth_active(o.token_url, es)
     if te != nil {
@@ -2036,7 +2051,7 @@ fn plan_oauth(o: ref POAuth2, es: ref env.EnvSet, resource_url: str, coll_dir: s
     }
     c = oauth.with_defaults(c)
     if validate {
-        ve := oauth.validate_config(c, resource_url)
+        ve := oauth.validate_config(c, ru)
         if ve != nil {
             return nil, ve
         }
@@ -2048,7 +2063,7 @@ fn plan_oauth(o: ref POAuth2, es: ref env.EnvSet, resource_url: str, coll_dir: s
             root = abs
         }
     }
-    id := oauth.CacheIdentity{collection_root: root, resource_url: resource_url, verify_ssl: verify_ssl, proxy_url: proxy_url}
+    id := oauth.CacheIdentity{collection_root: root, resource_url: ru, verify_ssl: verify_ssl, proxy_url: proxy_url}
     return new(oauth.Plan{cfg: c, identity: id}), nil
 }
 

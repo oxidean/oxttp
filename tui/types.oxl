@@ -135,6 +135,7 @@ struct RDraft {
     proto_paths: KVTable,
     ws_binary: bool,
     stream: own model.StreamHandle, // live exchange worker; nil = closed
+    stream_kind: int,              // kind the stream opened under (survives kind edits)
     resp_title: str,
     resp_class: int, // status_class for title color; -1 = no response
     path: str,       // backing .posting.yaml — "" = unsaved
@@ -329,6 +330,7 @@ struct App {
     stream_kind: int,     // draft kind the stream opened under
     proto_sel: int,       // Proto tab focus: 0 method, 1 authority, 2 files, 3 paths
     grpcurl_text: str,    // export dialog content (MGrpcurl)
+    grpcurl_top: int,     // scroll offset within the export text
     resp_title: str,
     resp_class: int,
     path: str,           // live draft backing file (mirrors RDraft.path)

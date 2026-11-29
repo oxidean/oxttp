@@ -439,6 +439,62 @@ fn as_wire_tls(c: tls.Conn) -> Wire {
     return c
 }
 
+// WsBase is the dialed socket for a ws target — for wss through a
+// proxy the CONNECT tunnel is already established on it.
+struct WsBase { conn: net.Conn, via: bool, pauth: str }
+
+// ws_base_conn resolves the proxy (W2 — proxy_url/env, ADR-0046/0047
+// semantics) and dials the base socket: proxy host:port when one
+// applies, origin otherwise; for wss the CONNECT tunnel is completed
+// here so the caller's TLS/bridge path runs on the tunnel unchanged.
+// pauth is the proxy credential a proxied plaintext handshake must
+// emit as Proxy-Authorization.
+fn ws_base_conn(u: WsUrl, req: ref model.Req, timeout_ms: int) -> [WsBase, err] {
+    bad := WsBase{conn: net.Conn{fd: -1, st: nil, g: 0}, via: false, pauth: ""}
+    [pxy, pxe] = http.ResolveWsProxy(req, u.host, u.port, u.secure)
+    if pxe != nil {
+        return bad, pxe
+    }
+    dhost := u.host
+    dport := u.port
+    if pxy.via {
+        dhost = pxy.host
+        dport = pxy.port
+    }
+    [raw, de] = http.DialOwnedTCP(dhost, dport, timeout_ms)
+    if de != nil {
+        return bad, de
+    }
+    if u.secure && pxy.via {
+        ce := http.ProxyConnect(raw, u.host + ":" + itoa(u.port), pxy.auth, timeout_ms)
+        if ce != nil {
+            raw.close()
+            return bad, ce
+        }
+    }
+    return WsBase{conn: raw, via: pxy.via, pauth: pxy.auth}, nil
+}
+
+// WsForm is a proxied plaintext handshake's request shape: absolute
+// ws:// URI target + the header block with Proxy-Authorization.
+struct WsForm { u: WsUrl, extra: str }
+
+// ws_proxy_form gives the request shape a proxied plaintext handshake
+// sends: the absolute http:// URI (transport reuse — the same shape
+// h1 emits for plaintext http through a proxy; proxies refuse non-http
+// absolute-URIs) and a Proxy-Authorization line when the proxy URL
+// carries creds and the caller didn't already supply one.
+fn ws_proxy_form(u: WsUrl, extra: str, pauth: str) -> WsForm {
+    u2 := WsUrl{host: u.host, port: u.port, path: "http://" + u.host + port_suffix(u.port, u.secure) + u.path, secure: u.secure}
+    lx := lwr(extra)
+    hp := find(lx, "proxy-authorization:")
+    caller_set := hp == 0 || (hp >= 2 && substr(lx, hp - 2, hp) == "\r\n")
+    if len(pauth) > 0 && !caller_set {
+        extra = extra + "Proxy-Authorization: " + pauth + "\r\n"
+    }
+    return WsForm{u: u2, extra: extra}
+}
+
 // Dial connects u over the owned transport (W1/W2/W8): ws:// dials
 // DialOwnedTCP, wss:// WrapOwnedTLS with u.host as SNI/cert identity
 // and req's TLS knobs. extra is the caller's verbatim header block
@@ -461,17 +517,22 @@ fn Dial(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_
     if max_message <= 0 {
         max_message = 4194304
     }
-    [raw, de] = http.DialOwnedTCP(u.host, u.port, timeout_ms)
-    if de != nil {
-        return badresult(de)
+    reqbox := new(req)
+    [b, be2] = ws_base_conn(u, reqbox, timeout_ms)
+    if be2 != nil {
+        return badresult(be2)
     }
+    raw := b.conn
     if u.secure {
-        reqbox := new(req)
         [tv, te] = http.WrapOwnedTLS(raw, u.host, reqbox, timeout_ms)
         if te != nil {
             return badresult(te)
         }
         return dial_finish(as_wire_tls(tv), u, extra, subs, timeout_ms, max_frame, max_message)
+    }
+    if b.via {
+        f := ws_proxy_form(u, extra, b.pauth)
+        return dial_finish(as_wire(raw), f.u, f.extra, subs, timeout_ms, max_frame, max_message)
     }
     return dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
 }
@@ -497,10 +558,11 @@ fn DialInteractive(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeou
     if max_message <= 0 {
         max_message = 4194304
     }
-    [raw, de] = http.DialOwnedTCP(u.host, u.port, timeout_ms)
-    if de != nil {
-        return badresult(de)
+    [b, be2] = ws_base_conn(u, req, timeout_ms)
+    if be2 != nil {
+        return badresult(be2)
     }
+    raw := b.conn
     if u.secure {
         [pair, be] = http.LoopbackPair(timeout_ms)
         if be != nil {
@@ -524,7 +586,14 @@ fn DialInteractive(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeou
         res.conn.wire = pw.aswire()
         return res, nil
     }
-    [res2, e3] = dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
+    fu := u
+    fx := extra
+    if b.via {
+        f := ws_proxy_form(u, extra, b.pauth)
+        fu = f.u
+        fx = f.extra
+    }
+    [res2, e3] = dial_finish(as_wire(raw), fu, fx, subs, timeout_ms, max_frame, max_message)
     if e3 != nil {
         return res2, e3
     }

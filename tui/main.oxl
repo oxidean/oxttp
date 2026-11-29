@@ -185,6 +185,15 @@ fn main() {
                 if pe3 != nil {
                     break
                 }
+                if a.want_shot {
+                    a.want_shot = false
+                    we := write_screenshot(sess.scr, "posting-screenshot.txt")
+                    if we != nil {
+                        a.toast(2, "screenshot failed: " + errors.msg(we))
+                    } else {
+                        a.toast(1, "screenshot → posting-screenshot.txt")
+                    }
+                }
             }
             continue
         }

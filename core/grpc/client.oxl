@@ -470,8 +470,8 @@ fn send_grpc(o: ref GRPCSend, stream: own Stream) -> [model.Resp, err] {
 fn response_of(call: ref GRPCCall, r: ref proto.Registry, md: proto.FMethod, sent_wire: [][]byte, raws: [][]byte, send_err: str, recv_err: str, interactive: bool) -> model.Resp {
     resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
     st := call.GetStatus()
-    resp.grpc_code = st.code
-    resp.reason = GRPCCodeName(st.code)
+    resp.grpc_code = st.raw_code
+    resp.reason = GRPCCodeName(st.raw_code)
     if st.code == 0 {
         resp.status = 200
     } else {
@@ -485,7 +485,7 @@ fn response_of(call: ref GRPCCall, r: ref proto.Registry, md: proto.FMethod, sen
         i = i + 1
     }
     // trailers tab carries grpc-status/grpc-message first (G8)
-    resp.trailers = push(resp.trailers, model.Header{name: "grpc-status", value: itoa(st.code)})
+    resp.trailers = push(resp.trailers, model.Header{name: "grpc-status", value: itoa(st.raw_code)})
     if len(st.message) > 0 {
         resp.trailers = push(resp.trailers, model.Header{name: "grpc-message", value: st.message})
     }
@@ -559,7 +559,7 @@ fn messages_body(md: proto.FMethod, texts: []str) -> str {
 // from the grpc-status-details-bin trailer as google.rpc.Status (G8).
 fn status_body(call: ref GRPCCall, r: ref proto.Registry, st: Status) -> str {
     j := json.jobj()
-    json.jadd(j, "code", json.jint(st.code))
+    json.jadd(j, "code", json.jint(st.raw_code))
     if len(st.message) > 0 {
         json.jadd(j, "message", json.jstr(st.message))
     }

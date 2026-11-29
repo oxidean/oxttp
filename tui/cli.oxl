@@ -1293,7 +1293,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             } else {
                 u0 = scheme_norm(u0)
             }
-            jlist = jar_for_list(jar, url_origin(u0))
+            jlist = jar_for_list(jar, jar_origin(u0))
         }
         sp := collection.plan_req(n.req, es, jlist, coll_dir)
         if n.req.kind == "grpc" || n.req.kind == "websocket" {
@@ -1387,7 +1387,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             continue
         }
         // carry cookies for this run only (upstream run.go).
-        jar = jar_collect(jar, url_origin(sp.req.url), resp)
+        jar = jar_collect(jar, jar_origin(sp.req.url), resp)
         // WI-0017 (ADR-0045): client certs are TLS1.3-only — a 1.2
         // negotiation presents an empty certificate_list; warn like
         // the interactive toast (CLI W2 parity).
@@ -1587,6 +1587,20 @@ fn jesc(s: str) -> str {
     return json.tojson(json.jstr(s))
 }
 
+// jar_origin — url_origin keyed on the http-equivalent scheme so
+// ws/wss-set cookies return to http(s) steps of the same run (and
+// vice versa); the jar has no ws scheme of its own.
+fn jar_origin(u: str) -> str {
+    o := url_origin(u)
+    if len(o) >= 5 && substr(o, 0, 5) == "ws://" {
+        return "http://" + substr(o, 5, len(o))
+    }
+    if len(o) >= 6 && substr(o, 0, 6) == "wss://" {
+        return "https://" + substr(o, 6, len(o))
+    }
+    return o
+}
+
 fn jappend(acc: str, first: bool, item: str) -> str {
     if first {
         return acc + item
@@ -1730,18 +1744,24 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
             model.stream_cancel(r.handle)
             return bad, errors.new("websocket: message exceeds the 1 MiB send cap")
         }
+        sent := true
         if bin {
             [bb, bbe] = base64.decode(msg)
             if bbe != nil {
                 model.stream_cancel(r.handle)
                 return bad, errors.new("websocket: binary message is not valid base64")
             }
-            model.stream_send(r.handle, bb, true)
+            sent = model.stream_send_last(r.handle, bb, true)
         } else {
-            model.stream_send(r.handle, msg as []byte, false)
+            sent = model.stream_send_last(r.handle, msg as []byte, false)
         }
+        if !sent {
+            model.stream_cancel(r.handle)
+            return bad, errors.new("websocket: send queue rejected the message")
+        }
+    } else {
+        model.stream_end(r.handle)
     }
-    model.stream_end(r.handle)
     rch := r.handle.resp_ch
     out := new(model.Resp)
     got := false
@@ -1775,35 +1795,37 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
 }
 
 fn events_json(evs: own []model.StreamEvent) -> str {
-    out := "["
+    out := mkslice(byte, 0)
+    out = push(out, 91)
     i := 0
     first := true
     for i < len(evs) {
         ev := evs[i]
         if !first {
-            out = out + ","
+            out = push(out, 44)
         }
         first = false
-        out = out + "{\"at\":" + itoa(ev.at_ms) + ",\"kind\":" + itoa(ev.kind)
+        out = bcat(out, "{\"at\":" + itoa(ev.at_ms) + ",\"kind\":" + itoa(ev.kind))
         if len(ev.title) > 0 {
-            out = out + ",\"title\":" + jesc(ev.title)
+            out = bcat(out, ",\"title\":" + jesc(ev.title))
         }
         // upstream []byte marshals base64 — keep that wire shape even
         // for a legal empty event payload.
-        out = out + ",\"body\":" + jesc(base64.encode(ev.body))
+        out = bcat(out, ",\"body\":" + jesc(base64.encode(ev.body)))
         if len(ev.content_type) > 0 {
-            out = out + ",\"contentType\":" + jesc(ev.content_type)
+            out = bcat(out, ",\"contentType\":" + jesc(ev.content_type))
         }
         if len(ev.event) > 0 {
-            out = out + ",\"event\":" + jesc(ev.event)
+            out = bcat(out, ",\"event\":" + jesc(ev.event))
         }
         if len(ev.id) > 0 {
-            out = out + ",\"id\":" + jesc(ev.id)
+            out = bcat(out, ",\"id\":" + jesc(ev.id))
         }
-        out = out + "}"
+        out = push(out, 125)
         i = i + 1
     }
-    return out + "]"
+    out = push(out, 93)
+    return out as str
 }
 
 fn is_utf8(b: []byte) -> bool {

@@ -1746,6 +1746,73 @@ fn proxy_connect(c: net.Conn, authority: str, auth: str, tmo: int) -> err {
     return errors.new("http: proxy CONNECT headers too large")
 }
 
+// WsProxy is the resolved proxy for one ws dial — via=false is a
+// direct dial; auth carries the CONNECT/Proxy-Authorization Basic
+// credential ("" when the proxy URL has no userinfo).
+struct WsProxy { via: bool, host: str, port: int, auth: str }
+
+// ResolveWsProxy picks + validates the proxy for one ws dial with the
+// same per-hop semantics as roundtrip (ADR-0046/0047): --proxy list
+// else env (Go httpproxy rules when proxy_go), NO_PROXY matched
+// against the origin. The selection scheme maps ws→http / wss→https —
+// Go resolves ws URLs by their http family. Errors name the invalid
+// part only — the URL can carry a userinfo password (review F8).
+fn ResolveWsProxy(req: ref model.Req, host: str, port: int, secure: bool) -> [WsProxy, err] {
+    np := WsProxy{via: false, host: "", port: 0, auth: ""}
+    scheme := "http"
+    if secure {
+        scheme = "https"
+    }
+    purl := ""
+    if req.proxy_go {
+        [gp, gpe] = pick_proxy_go(req, scheme, host, itoa(port))
+        if gpe != nil {
+            return np, gpe
+        }
+        purl = gp
+    } else if len(req.proxies) > 0 || len(req.proxy_env) > 0 {
+        purl = pick_proxy(req, scheme, host)
+    }
+    if len(purl) == 0 {
+        return np, nil
+    }
+    [pu, pue] = url.parse(purl)
+    if pue != nil {
+        return np, errors.new("http: invalid proxy URL")
+    }
+    if lwr(pu.scheme) != "http" {
+        return np, errors.new("http: proxy URL scheme \"" + pu.scheme + "\" is unsupported in this build")
+    }
+    phost := pu.hostname()
+    if len(phost) == 0 {
+        return np, errors.new("http: proxy URL has no host")
+    }
+    if find(phost, ":") >= 0 {
+        return np, errors.new("http: IPv6 addresses not supported")
+    }
+    pport := 80
+    pps := pu.port()
+    if len(pps) > 0 {
+        [pv, pve] = strconv.atoi(pps)
+        if pve != nil || pv <= 0 || pv > 65535 {
+            return np, errors.new("http: invalid proxy port")
+        }
+        pport = pv
+    }
+    pauth := ""
+    if pu.hasuser {
+        pauth = "Basic " + base64.encode((pu.user + ":" + pu.password) as []byte)
+    }
+    return WsProxy{via: true, host: phost, port: pport, auth: pauth}, nil
+}
+
+// ProxyConnect exports proxy_connect for the ws dial path — CONNECT
+// on the already-dialed proxy socket, 200 required (wss through a
+// proxy per W2).
+fn ProxyConnect(c: net.Conn, authority: str, auth: str, tmo: int) -> err {
+    return proxy_connect(c, authority, auth, tmo)
+}
+
 // connect_response_status — std port verbatim: strict status-line +
 // header validation on the CONNECT reply (TE forbidden, CL must be
 // 0); non-200/1xx is an error carrying the status.

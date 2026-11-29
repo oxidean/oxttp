@@ -167,6 +167,13 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
                             stream_error = errors.msg(re)
                             interrupted = true
                             done = true
+                        } else if it.last {
+                            // send_last: the payload is on the wire — now
+                            // take the same bounded 1000 close as ctl END.
+                            conn.set_deadline(now_ms() + 250)
+                            conn.close(1000, "")
+                            ws_code = 1000
+                            done = true
                         }
                     }
                 }

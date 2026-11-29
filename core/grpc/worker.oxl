@@ -116,6 +116,15 @@ fn grpc_stream_main(call: own GRPCCall, reg: own proto.Registry, md: proto.FMeth
                             sent_wire = push(sent_wire, wire)
                             [jt2, _je2] = proto.MarshalJson(reg, md.input_type, wire)
                             log.record(0, "", jt2 as []byte, "application/json", "", false)
+                            if it.last {
+                                ce2 := call.CloseSend()
+                                if ce2 != nil {
+                                    send_err = errors.msg(ce2)
+                                } else {
+                                    send_closed = true
+                                    log.record(2, "Sending finished", nil, "", "", false)
+                                }
+                            }
                         }
                     }
                 }
@@ -170,8 +179,8 @@ fn grpc_stream_main(call: own GRPCCall, reg: own proto.Registry, md: proto.FMeth
     // terminal row: "Call ended: <CODENAME>[ · message]" — error kind
     // for a non-OK status (upstream finish()).
     st := call.GetStatus()
-    sset(code, st.code)
-    title := "Call ended: " + GRPCCodeName(st.code)
+    sset(code, st.raw_code)
+    title := "Call ended: " + GRPCCodeName(st.raw_code)
     if len(st.message) > 0 {
         title = title + " · " + st.message
     }

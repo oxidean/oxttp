@@ -7,6 +7,8 @@ package grpc
 // a command line grpcurl itself would accept.
 import "github.com/oxidean/oxttp/core/model"
 
+import "github.com/oxidean/oxttp/core/proto"
+
 struct GrpcurlResult { text: str, unix: bool }
 
 // gq quotes a shell word: bare when safe, single-quoted with the
@@ -131,7 +133,7 @@ fn Export(url: str, method: str, message: str, authority: str, headers: []model.
             continue
         }
         flag := " -proto "
-        if has_suffix(f, ".protoset") || has_suffix(f, ".pb") {
+        if proto.IsDescriptorSet(f) {
             flag = " -protoset "
         }
         r.text = r.text + flag + gq(gabs(f, root))

@@ -442,6 +442,31 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
     }
 }
 
+// count_lines returns the number of \n-separated lines in txt.
+fn count_lines(txt: str) -> int {
+    n := 1
+    i := 0
+    for i < len(txt) {
+        if byteat(txt, i) == 10 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// drop_lines returns txt with the first n lines removed.
+fn drop_lines(txt: str, n: int) -> str {
+    i := 0
+    for n > 0 && i < len(txt) {
+        if byteat(txt, i) == 10 {
+            n = n - 1
+        }
+        i = i + 1
+    }
+    return substr(txt, i, len(txt))
+}
+
 // put_text_lines draws a \n-separated text block inside a pane.
 fn put_text_lines(scr: mut term.AnsiScreen, txt: str, x: int, y: int, w: int, h: int) {
     row := 0
@@ -703,8 +728,8 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
     }
     if m == MGrpcurl {
         r := draw_modal(scr, cols, rows, 72, 14, "export as grpcurl")
-        put_text_lines(scr, a.grpcurl_text, r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 4)
-        put_str_max(scr, r[0] + 2, r[1] + r[3] - 2, "escape closes · clipboard copy unavailable (no clipboard API)", r[2] - 4, 7, term.AttrDim)
+        put_text_lines(scr, drop_lines(a.grpcurl_text, a.grpcurl_top), r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 4)
+        put_str_max(scr, r[0] + 2, r[1] + r[3] - 2, "escape closes · ↑↓ scroll · clipboard copy unavailable (no clipboard API)", r[2] - 4, 7, term.AttrDim)
         return
     }
     if m == MHelp {
