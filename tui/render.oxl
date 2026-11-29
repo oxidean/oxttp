@@ -931,6 +931,12 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         put_str_max(scr, r[0] + 2, r[1] + 2, lbl + a.var_edit.text, r[2] - 4, 7, 0)
         return
     }
+    if m == MSearch {
+        r := draw_modal(scr, cols, rows, 44, 7, "search response")
+        put_str_max(scr, r[0] + 2, r[1] + 2, "find " + a.resp_search.text, r[2] - 4, 7, 0)
+        put_str(scr, r[0] + 2, r[1] + 4, "enter commits · n/N cycle hits", 7, term.AttrDim)
+        return
+    }
     if m == MEnvSwitch {
         h := 4 + len(a.env_names)
         if h > 14 {
