@@ -717,7 +717,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\": \"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0
@@ -1111,7 +1111,7 @@ fn test_curlx_scroll_bound_and_hscroll() {
     a.method = "GET"
     a.url = new_line_edit("https://x")
     curl_export(a)
-    a.curlx_text = "curl \\\n  -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'"
+    a.curlx_text = "curl \\\n  -H 'Authorization: Bearer abcdef...6789'"
     dispatch(a, knamed(term.KeyRight))
     testing.expect(a.curlx_off > 0, "right scrolls horizontally")
     dispatch(a, knamed(term.KeyLeft))
@@ -1127,6 +1127,7 @@ fn test_curlx_scroll_bound_and_hscroll() {
     scr := term.new_ansi(80, 12)
     render(a, scr, "v")
     testing.expect_eq(a.curlx_vis, 4, "vis tracks the shrunken dialog")
+    dispatch(a, knamed(term.KeyPgDown))
     dispatch(a, knamed(term.KeyPgDown))
     testing.expect_eq(a.curlx_top, count_lines(a.curlx_text) - 4, "top bound uses real vis not 10")
 }

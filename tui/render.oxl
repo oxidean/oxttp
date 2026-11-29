@@ -1276,10 +1276,10 @@ fn code_name(c: int) -> str {
         return "end"
     }
     if c == term.KeyPgUp {
-        return "pageup"
+        return "pgup"
     }
     if c == term.KeyPgDown {
-        return "pagedown"
+        return "pgdn"
     }
     if c >= term.KeyF1 {
         return "f" + itoa(c - term.KeyF1 + 1)
