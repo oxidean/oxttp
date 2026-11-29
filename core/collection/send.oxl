@@ -11,8 +11,8 @@ package collection
 // rather than looping.
 //
 // Known degradations (tracked, not silent):
-// - The challenge response's Set-Cookie is neither jarred nor carried
-//   onto the retry — the jar collects only the final response.
+// - The challenge response's Set-Cookie rides the retry but is not
+//   jarred — the jar collects only the final response.
 // - A streaming file body is re-read on the resend; oxl 0.26.0 has no
 //   os.stat to re-verify identity per corpus §7.1.
 
@@ -39,14 +39,12 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
     if len(ch) == 0 {
         return resp, nil
     }
-    // the challenge was issued by the effective request — the last
-    // redirect hop when the transport followed one — so the digest
-    // uri hashes its target, not the draft's (RFC-2617 §3.2.2).
-    eff := req.url
-    if resp.hops != nil && len(resp.hops) > 0 && len(resp.hops[len(resp.hops) - 1].url) > 0 {
-        eff = resp.hops[len(resp.hops) - 1].url
-    }
-    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, req.method, req_target(eff))
+    // HA2 binds the challenged exchange's method + target — after
+    // redirects that's the wire request line, not the draft's (hops
+    // record the URL that produced each redirect; the challenged
+    // exchange is never a hop, it is resp itself).
+    er := http.eff_digest_req(resp, req.method, req.url)
+    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, er.method, er.target)
     if ae != nil {
         // keep the 401 as the final response — the reason rides
         // stream_error so callers record the response AND the why.
@@ -59,6 +57,7 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
     // pairs ride the retry (attributes stripped — they are cookie
     // metadata, not value).
     sc := ""
+    scn := ""
     sci := 0
     for sci < len(resp.headers) {
         if strings.upper(resp.headers[sci].name) == "SET-COOKIE" {
@@ -68,11 +67,15 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
                 nv = substr(nv, 0, se)
             }
             nv = strings.trim(nv)
-            if len(nv) > 0 {
+            // name=value only — the jar drops bare tokens, so does the
+            // carry (h1 jar-lite parity).
+            eq := find(nv, "=")
+            if eq > 0 {
                 if len(sc) > 0 {
                     sc = sc + "; "
                 }
                 sc = sc + nv
+                scn = scn + ";" + substr(nv, 0, eq) + ";"
             }
         }
         sci = sci + 1
@@ -81,8 +84,35 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
         merged := false
         hi := 0
         for hi < len(r2.headers) {
-            if strings.upper(r2.headers[hi].name) == "COOKIE" {
-                r2.headers[hi].value = r2.headers[hi].value + "; " + sc
+            if !merged && strings.upper(r2.headers[hi].name) == "COOKIE" {
+                // a carried challenge cookie replaces a same-named pair —
+                // jar replace-by-name, not stale-first append.
+                kept := ""
+                rest := r2.headers[hi].value
+                for len(rest) > 0 {
+                    one := rest
+                    se2 := find(rest, ";")
+                    if se2 >= 0 {
+                        one = substr(rest, 0, se2)
+                        rest = substr(rest, se2 + 1, len(rest))
+                    } else {
+                        rest = ""
+                    }
+                    one = strings.trim(one)
+                    eq2 := find(one, "=")
+                    dup := eq2 > 0 && find(scn, ";" + substr(one, 0, eq2) + ";") >= 0
+                    if len(one) > 0 && !dup {
+                        if len(kept) > 0 {
+                            kept = kept + "; "
+                        }
+                        kept = kept + one
+                    }
+                }
+                if len(kept) > 0 {
+                    r2.headers[hi].value = kept + "; " + sc
+                } else {
+                    r2.headers[hi].value = sc
+                }
                 merged = true
             }
             hi = hi + 1
@@ -106,5 +136,13 @@ fn req_target(u: str) -> str {
 }
 
 fn req_clone(req: ref model.Req) -> own model.Req {
-    return new(model.Req{method: req.method, url: req.url, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
+    r := new(model.Req{method: req.method, url: req.url, headers: nil, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
+    // element-wise copy — sharing the backing array would let the
+    // retry's header edits write through to the caller's request.
+    i := 0
+    for i < len(req.headers) {
+        r.headers = push(r.headers, req.headers[i])
+        i = i + 1
+    }
+    return r
 }

@@ -858,6 +858,9 @@ struct ReqPlan {
     digest_user: str,
     digest_pass: str,
     digest_cnonce: str,
+    digest_on: int, // digest auth configured — gates the 401 retry even
+                    // when the username itself is empty (upstream sends
+                    // username="" rather than skipping)
     resume_off: int, // existing -o size when --continue sets Range
 }
 
@@ -1189,6 +1192,7 @@ fn plan(i: ref Intent, env: []str, stdin: str, stdin_tty: int) -> own ReqPlan {
                 cred = cred + ":" + prompt_password(i, env)
             }
             colon := find(cred, ":")
+            p.digest_on = 1
             p.digest_user = substr(cred, 0, colon)
             p.digest_pass = substr(cred, colon + 1, len(cred))
             p.digest_cnonce = env_get(env, "XH_TEST_DIGEST_AUTH_CNONCE")
@@ -1206,6 +1210,7 @@ fn plan(i: ref Intent, env: []str, stdin: str, stdin_tty: int) -> own ReqPlan {
         if colon < 0 {
             colon = len(p.sess.auth_raw)
         }
+        p.digest_on = 1
         p.digest_user = substr(p.sess.auth_raw, 0, colon)
         p.digest_pass = substr(p.sess.auth_raw, colon + 1, len(p.sess.auth_raw))
         p.digest_cnonce = env_get(env, "XH_TEST_DIGEST_AUTH_CNONCE")
@@ -1223,6 +1228,7 @@ fn plan(i: ref Intent, env: []str, stdin: str, stdin_tty: int) -> own ReqPlan {
             if i.auth_type == "bearer" {
                 auth_line = "Bearer " + pw
             } else if i.auth_type == "digest" {
+                p.digest_on = 1
                 p.digest_user = lg
                 p.digest_pass = pw
                 p.digest_cnonce = env_get(env, "XH_TEST_DIGEST_AUTH_CNONCE")
@@ -2946,18 +2952,11 @@ fn execute(i: ref Intent, envpairs: []str, stdin: str, stdin_tty: int, out_tty: 
     // response and resend once (transparent retry: the 401 is not a
     // history hop). Unsupported challenge params error-degrade; no
     // Digest header → the 401 passes through as-is.
-    if resp.status == 401 && len(p.digest_user) > 0 {
+    if resp.status == 401 && p.digest_on != 0 {
         ch := digest_challenge(resp.headers)
         if len(ch) > 0 {
-            [u2, ue2] = url.parse(p.req.url)
-            duri := "/"
-            if ue2 == nil {
-                duri = u2.request_uri()
-                if len(duri) == 0 {
-                    duri = "/"
-                }
-            }
-            [az, derr] = digest_authorization(p, ch, p.req.method, duri)
+            er := http.eff_digest_req(resp, p.req.method, p.req.url)
+            [az, derr] = digest_authorization(p, ch, er.method, er.target)
             if derr != nil {
                 r.stderr = warn + prog + ": error: " + errors.msg(derr) + "\n"
                 r.code = 1

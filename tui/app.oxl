@@ -1038,6 +1038,10 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("j", "gurl-down"))
         bs = push(bs, bind("pgup", "gurl-pgup"))
         bs = push(bs, bind("pgdn", "gurl-pgdn"))
+        bs = push(bs, bind("left", "gurl-left"))
+        bs = push(bs, bind("right", "gurl-right"))
+        bs = push(bs, bind("h", "gurl-left"))
+        bs = push(bs, bind("l", "gurl-right"))
         return bs
     }
     if m == MBodyCT {
@@ -1058,6 +1062,10 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("j", "cxurl-down"))
         bs = push(bs, bind("pgup", "cxurl-pgup"))
         bs = push(bs, bind("pgdn", "cxurl-pgdn"))
+        bs = push(bs, bind("left", "cxurl-left"))
+        bs = push(bs, bind("right", "cxurl-right"))
+        bs = push(bs, bind("h", "cxurl-left"))
+        bs = push(bs, bind("l", "cxurl-right"))
         return bs
     }
     return bs
@@ -2676,8 +2684,16 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
             a.grpcurl_top = a.grpcurl_top - 10
         } else if act == "gurl-pgdn" {
             a.grpcurl_top = a.grpcurl_top + 10
+        } else if act == "gurl-left" {
+            a.grpcurl_off = a.grpcurl_off - 4
+        } else if act == "gurl-right" {
+            a.grpcurl_off = a.grpcurl_off + 4
         }
-        mt := n - 10
+        vh := a.grpcurl_vis
+        if vh <= 0 {
+            vh = 10
+        }
+        mt := n - vh
         if mt < 0 {
             mt = 0
         }
@@ -2686,6 +2702,9 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         if a.grpcurl_top > mt {
             a.grpcurl_top = mt
+        }
+        if a.grpcurl_off < 0 {
+            a.grpcurl_off = 0
         }
         return ENone
     }
@@ -2699,8 +2718,16 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
             a.curlx_top = a.curlx_top - 10
         } else if act == "cxurl-pgdn" {
             a.curlx_top = a.curlx_top + 10
+        } else if act == "cxurl-left" {
+            a.curlx_off = a.curlx_off - 4
+        } else if act == "cxurl-right" {
+            a.curlx_off = a.curlx_off + 4
         }
-        mt := n - 10
+        vh := a.curlx_vis
+        if vh <= 0 {
+            vh = 10
+        }
+        mt := n - vh
         if mt < 0 {
             mt = 0
         }
@@ -2709,6 +2736,9 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         if a.curlx_top > mt {
             a.curlx_top = mt
+        }
+        if a.curlx_off < 0 {
+            a.curlx_off = 0
         }
         return ENone
     }

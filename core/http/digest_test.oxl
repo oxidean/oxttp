@@ -74,6 +74,16 @@ fn test_digest_authorization_cnonce_generated() {
     [g2, e2] = digest_authorization("u", "p", "", ch, "GET", "/x")
     testing.expect(e1 == nil && e2 == nil, "no errors")
     testing.expect(find(g1, "cnonce=\"") >= 0, "cnonce synthesized")
+    // two empty-cnonce calls must not mint the same value back-to-back
+    testing.expect(find(g1, "cnonce=\"") >= 0 && g1 != g2, "back-to-back cnonces differ")
+}
+
+// a quoted string can contain the word "digest" — the scheme scan is
+// quote-aware so it can't false-match inside another scheme's params.
+fn test_digest_challenge_quoted_nonmatch() {
+    let hs: []model.Header = nil
+    hs = push(hs, model.Header{name: "WWW-Authenticate", value: "Bearer realm=\"a, digest x\""})
+    testing.expect_streq(digest_challenge(hs), "", "digest inside quotes is not a challenge")
 }
 
 // a challenge list in one header value — Digest after Basic is found

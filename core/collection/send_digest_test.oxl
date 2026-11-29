@@ -23,7 +23,7 @@ struct FakeDigest {
     cookie_seen: shared,
     challenge: str,
     set_cookie: str,
-    hops: []model.Hop,
+    req_head: str,
     want_auth: str,
     want_cookie: str,
 }
@@ -54,7 +54,9 @@ fn (f FakeDigest) send(req: ref model.Req) -> [model.Resp, err] {
     }
     if len(cookie) > 0 {
         sadd(f.cookie_seen, 1)
-        if len(f.want_cookie) > 0 {
+        // the verbatim check binds the credentialed retry — the first
+        // send legitimately carries the request's original Cookie.
+        if len(f.want_cookie) > 0 && len(auth) > 0 {
             testing.expect_streq(cookie, f.want_cookie, "retry cookie verbatim")
         }
     }
@@ -65,9 +67,7 @@ fn (f FakeDigest) send(req: ref model.Req) -> [model.Resp, err] {
             hs = push(hs, model.Header{name: "Set-Cookie", value: f.set_cookie})
         }
         r := fake_digest_resp(401, hs, "no")
-        if len(f.hops) > 0 {
-            r.hops = new(f.hops)
-        }
+        r.req_head = f.req_head
         return r, nil
     }
     return fake_digest_resp(200, nil, "ok"), nil
@@ -115,7 +115,7 @@ fn ascii_eq(a: str, b: str) -> bool {
 }
 
 fn new_digest_fake(challenge: str) -> FakeDigest {
-    return FakeDigest{calls: mkshared(0), auth_seen: mkshared(0), cookie_seen: mkshared(0), challenge: challenge, set_cookie: "", hops: nil, want_auth: "", want_cookie: ""}
+    return FakeDigest{calls: mkshared(0), auth_seen: mkshared(0), cookie_seen: mkshared(0), challenge: challenge, set_cookie: "", req_head: "", want_auth: "", want_cookie: ""}
 }
 
 fn test_plan_digest_block() {
@@ -229,15 +229,32 @@ fn test_send_authed_challenge_cookie_carried() {
     testing.expect_eq(sget(tr.cookie_seen), 1, "challenge cookie rode the retry")
 }
 
+fn test_send_authed_challenge_cookie_replaces_named() {
+    src := "method: get\nurl: http://api.example.test/x\nheaders:\n  - name: Cookie\n    value: sid=old; keep=1\nauth:\n  type: digest\n  digest:\n    username: $TOK\n    password: p\n"
+    [r, e] = decode_src(src)
+    es := plan_env()
+    sp := plan_req(r, es, nil, "d")
+    tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\"")
+    // challenge re-sets sid — the carried pair replaces the stale one
+    // (jar replace-by-name), not a stale-first append.
+    tr.set_cookie = "sid=new; Path=/"
+    tr.want_cookie = "keep=1; sid=new"
+    [resp, se] = send_authed(tr, sp.req, sp.digest)
+    testing.expect(se == nil, "clean")
+    testing.expect_eq(resp.status, 200, "ok")
+    testing.expect_eq(sget(tr.cookie_seen), 2, "challenge cookie replaced same-named pair")
+}
+
 fn test_send_authed_effective_url_uri() {
     [r, e] = decode_src(digest_req_src())
     es := plan_env()
     sp := plan_req(r, es, nil, "d")
     tr := new_digest_fake("Digest realm=\"r\", nonce=\"n\"")
-    // the transport followed /x → /secure before the 401 — the digest
-    // uri hashes the effective target, not the draft's.
-    tr.hops = push(tr.hops, model.Hop{req_head: "", status: 302, reason: "", version: "1.1", headers: nil, body: nil, elapsed_ms: 1.0, remote: "h:1", url: "http://api.example.test/x"})
-    tr.hops = push(tr.hops, model.Hop{req_head: "", status: 401, reason: "", version: "1.1", headers: nil, body: nil, elapsed_ms: 1.0, remote: "h:1", url: "http://api.example.test/secure"})
+    // the transport followed /x → /secure before the 401 — the wire
+    // request line on the challenged response carries the effective
+    // method + target, which is what HA2 binds (resp.hops records the
+    // redirect-producing URL, never the challenged one).
+    tr.req_head = "GET /secure HTTP/1.1\r\nHost: api.example.test\r\n"
     tr.want_auth = "uri=\"/secure\""
     [resp, se] = send_authed(tr, sp.req, sp.digest)
     testing.expect(se == nil, "clean")

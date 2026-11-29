@@ -536,6 +536,7 @@ fn grpcurl_export(a: mut App) {
     r := grpc.Export(pr.url, meth, msg, auth, hdrs, timeout, verify, a.ssl_ca, a.ssl_cert, a.ssl_key, pfiles, ppaths, a.coll_dir)
     a.grpcurl_text = r.text
     a.grpcurl_top = 0
+    a.grpcurl_off = 0
     if r.unix {
         a.grpcurl_text = a.grpcurl_text + "\n\n(note: oxttp can't dial unix sockets — the command still works for grpcurl)"
     }

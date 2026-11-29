@@ -333,6 +333,8 @@ struct App {
     proto_sel: int,       // Proto tab focus: 0 method, 1 authority, 2 files, 3 paths
     grpcurl_text: str,    // export dialog content (MGrpcurl)
     grpcurl_top: int,     // scroll offset within the export text
+    grpcurl_off: int,     // horizontal scroll offset (long flag lines)
+    grpcurl_vis: int,     // last-rendered visible rows — clamps top
     resp_title: str,
     resp_class: int,
     path: str,           // live draft backing file (mirrors RDraft.path)
@@ -410,6 +412,8 @@ struct App {
     resp_search: LineEdit, // response-body search modal input (MSearch)
     curlx_text: str,      // curl export dialog content (MCurlX)
     curlx_top: int,
+    curlx_off: int,       // horizontal scroll offset (long flag lines)
+    curlx_vis: int,       // last-rendered visible rows — clamps top
     ct_sel: int,          // body content-type menu cursor (MBodyCT)
     vsug_on: bool,        // $-suggestion list live under the url bar
     vsug_sel: int,

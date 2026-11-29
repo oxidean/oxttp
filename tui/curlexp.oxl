@@ -7,6 +7,7 @@ package main
 // export keeps draft literals ($VAR unresolved) verbatim.
 
 import "std/net/url"
+import "std/path"
 
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/http"
@@ -42,12 +43,21 @@ fn shq(s: str) -> str {
 // curl_abs resolves a file path against the collection root so the
 // exported command works from any cwd (corpus: "@abs").
 fn curl_abs(a: ref App, p: str) -> str {
-    if len(p) == 0 || byteat(p, 0) == 47 || len(a.coll_dir) == 0 {
+    if len(p) == 0 || path.isabs(p) || len(a.coll_dir) == 0 {
         return p
     }
-    // coll_dir can itself be relative — resolve so the export runs
-    // from any cwd, not just the collection root's parent.
-    return os.fullpath(a.coll_dir + "/" + p)
+    // join without resolving the leaf — realpath fails on files that
+    // don't exist and the export only names the path, never opens it.
+    if path.isabs(a.coll_dir) {
+        return path.join2(a.coll_dir, p)
+    }
+    // coll_dir is relative — resolve the DIR (it exists at send time)
+    // so the export runs from any cwd, then join the leaf.
+    d := os.fullpath(a.coll_dir)
+    if len(d) == 0 {
+        return path.join2(a.coll_dir, p)
+    }
+    return path.join2(d, p)
 }
 
 // curl_has_ct reports whether the header rows already carry a
@@ -156,7 +166,9 @@ fn curl_export(a: mut App) {
     parts = push(parts, shq(u))
     if r.graphql != nil {
         // the wire lowers graphql to a JSON POST — the export mirrors it.
-        parts = push(parts, "-H " + shq("Content-Type: application/json"))
+        if !curl_has_ct(a) {
+            parts = push(parts, "-H " + shq("Content-Type: application/json"))
+        }
         parts = push(parts, "-d " + shq(collection.gql_document(r.graphql.query, r.graphql.variables, r.graphql.operation_name)))
     }
     if r.body != nil {
@@ -190,7 +202,9 @@ fn curl_export(a: mut App) {
             i = 0
             for i < len(b.multipart) {
                 pt := b.multipart[i]
-                if !pt.enabled {
+                // empty-name parts have no -F form the importer can
+                // re-read — skip them like disabled rows.
+                if !pt.enabled || len(pt.name) == 0 {
                     i = i + 1
                     continue
                 }
@@ -239,5 +253,6 @@ fn curl_export(a: mut App) {
     }
     a.curlx_text = out + "\n\n(note: literal export — $VAR placeholders unresolved; clipboard copy unavailable, no clipboard API in std)"
     a.curlx_top = 0
+    a.curlx_off = 0
     push_modal(a, MCurlX)
 }

@@ -1067,3 +1067,66 @@ fn test_body_ct_selector_pick() {
     r := draft_to_request(a)
     testing.expect_streq(r.body.content_type, "application/xml", "ct flows to request body")
 }
+
+// headline claim — the export text re-imports through the project's
+// own curl parser, not just the display shape (continuations, quoting,
+// fragment-before-query, -d body all survive).
+fn test_curl_export_roundtrips_importer() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "POST"
+    a.url = new_line_edit("https://api.example.test/items?x=1#frag")
+    a.coll_dir = "/tmp/coll"
+    a.headers = new_kv()
+    a.headers.rows = push(a.headers.rows, KVRow{name: "Accept", value: "application/json", enabled: true})
+    a.body = new_text_view("{\"ok\": true}")
+    a.body_ct = ct_idx("application/json")
+    curl_export(a)
+    [r, e] = import_curl(a.curlx_text)
+    testing.expect(e == nil, "export re-imports cleanly")
+    if e != nil {
+        return
+    }
+    testing.expect_streq(r.method, "POST", "method survives")
+    testing.expect(find(r.url, "api.example.test/items") >= 0, "url survives")
+    testing.expect(find(r.url, "#") < 0 || find(r.url, "?") < find(r.url, "#"), "query ahead of fragment")
+    acc := false
+    i := 0
+    for i < len(r.headers) {
+        if r.headers[i].name == "Accept" && r.headers[i].value == "application/json" {
+            acc = true
+        }
+        i = i + 1
+    }
+    testing.expect(acc, "Accept header survives")
+    testing.expect(r.body != nil && r.body.has_content && find(r.body.content, "\"ok\": true") >= 0, "body survives")
+}
+
+// small terminals shrink the dialog below the 10 rows the old bound
+// assumed — top must clamp to n - vis (render stores vis per frame),
+// and ←→ scroll single long flag lines that outrun the fixed width.
+fn test_curlx_scroll_bound_and_hscroll() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "GET"
+    a.url = new_line_edit("https://x")
+    curl_export(a)
+    a.curlx_text = "curl \\\n  -H 'Authorization: Bearer abcdefghijklmnopqrstuvwxyz0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789'"
+    dispatch(a, knamed(term.KeyRight))
+    testing.expect(a.curlx_off > 0, "right scrolls horizontally")
+    dispatch(a, knamed(term.KeyLeft))
+    dispatch(a, knamed(term.KeyLeft))
+    testing.expect_eq(a.curlx_off, 0, "left clamps at zero")
+    a.curlx_text = "curl"
+    i := 0
+    for i < 20 {
+        a.curlx_text = a.curlx_text + "\n  -d x" + itoa(i)
+        i = i + 1
+    }
+    // 12-row terminal: modal h clamps to 8 → 4 content rows visible
+    scr := term.new_ansi(80, 12)
+    render(a, scr, "v")
+    testing.expect_eq(a.curlx_vis, 4, "vis tracks the shrunken dialog")
+    dispatch(a, knamed(term.KeyPgDown))
+    testing.expect_eq(a.curlx_top, count_lines(a.curlx_text) - 4, "top bound uses real vis not 10")
+}
