@@ -382,6 +382,9 @@ fn push_modal(a: mut App, m: int) {
     if m == MSearch {
         a.resp_search = new_line_edit(a.resp_view.search)
     }
+    if m == MBodyCT {
+        a.ct_sel = a.body_ct
+    }
     if m == MSaveResp {
         a.sresp_in = new_line_edit(sresp_default(a))
     }
@@ -1037,6 +1040,15 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("pgdn", "gurl-pgdn"))
         return bs
     }
+    if m == MBodyCT {
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("up", "ct-up"))
+        bs = push(bs, bind("down", "ct-down"))
+        bs = push(bs, bind("k", "ct-up"))
+        bs = push(bs, bind("j", "ct-down"))
+        bs = push(bs, bind("enter", "ct-pick"))
+        return bs
+    }
     if m == MCurlX {
         bs = push(bs, bind("escape", "modal-close"))
         bs = push(bs, bind("enter", "modal-close"))
@@ -1555,6 +1567,8 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         grpcurl_export(a)
     } else if act == "export-curl" {
         curl_export(a)
+    } else if act == "body-ct" {
+        push_modal(a, MBodyCT)
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -2531,6 +2545,9 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     if m == MMethodMenu {
         return method_action(a, act)
     }
+    if m == MBodyCT {
+        return ct_action(a, act)
+    }
     if m == MPalette {
         return palette_action(a, act)
     }
@@ -2845,6 +2862,7 @@ fn palette_items() -> []PItem {
     t = push(t, PItem{name: "gRPC stream open/end", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Disconnect WebSocket", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Import curl command…", action: "import-curl", degrade: ""})
+    t = push(t, PItem{name: "Body content type…", action: "body-ct", degrade: ""})
     t = push(t, PItem{name: "Import curl from clipboard", action: "", degrade: "no clipboard API in std"})
     t = push(t, PItem{name: "Export as curl", action: "export-curl", degrade: ""})
     t = push(t, PItem{name: "Export as grpcurl", action: "export-grpcurl", degrade: ""})
@@ -3177,4 +3195,35 @@ fn feed_text(a: mut App, s: str) {
         dispatch(a, ev)
         i = i + gl
     }
+}
+
+// ct_names is the corpus §4.7 raw-body content-type selector's fixed
+// four-slot list; indices mirror body_ct (0 json 1 text 2 xml 3 html).
+fn ct_names() -> []str {
+    t := mkslice(str, 0)
+    t = push(t, "JSON")
+    t = push(t, "Text")
+    t = push(t, "XML")
+    t = push(t, "HTML")
+    return t
+}
+
+fn ct_action(a: mut App, act: str) -> int {
+    if act == "ct-up" {
+        a.ct_sel = a.ct_sel - 1
+        if a.ct_sel < 0 {
+            a.ct_sel = 3
+        }
+        return ENone
+    }
+    if act == "ct-down" {
+        a.ct_sel = (a.ct_sel + 1) - ((a.ct_sel + 1) / 4) * 4
+        return ENone
+    }
+    if act == "ct-pick" {
+        a.body_ct = a.ct_sel
+        pin_tab(a)
+        pop_modal(a)
+    }
+    return ENone
 }

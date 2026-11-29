@@ -958,3 +958,18 @@ fn test_curl_export_file_abs() {
     curl_export(a)
     testing.expect(find(a.curlx_text, "--data-binary '@/tmp/coll/assets/big.bin'") >= 0, "file body as @abs")
 }
+
+fn test_body_ct_selector_pick() {
+    a := new_app()
+    a.kind = KHttp
+    a.body = new_text_view("<x/>")
+    push_modal(a, MBodyCT)
+    testing.expect_eq(top_modal(a), MBodyCT, "ct menu open")
+    testing.expect_eq(a.ct_sel, 0, "cursor on current ct")
+    dispatch(a, knamed(term.KeyDown))
+    dispatch(a, knamed(term.KeyDown))
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_eq(a.body_ct, 2, "XML picked")
+    r := draft_to_request(a)
+    testing.expect_streq(r.body.content_type, "application/xml", "ct flows to request body")
+}

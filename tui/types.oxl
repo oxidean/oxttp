@@ -409,6 +409,7 @@ struct App {
     resp_search: LineEdit, // response-body search modal input (MSearch)
     curlx_text: str,      // curl export dialog content (MCurlX)
     curlx_top: int,
+    ct_sel: int,          // body content-type menu cursor (MBodyCT)
     vsug_on: bool,        // $-suggestion list live under the url bar
     vsug_sel: int,
     vsug_pos: int,        // url byte index of the activating '$'
@@ -462,6 +463,7 @@ let MVarEdit = 15
 let MGrpcurl = 16
 let MSearch = 17
 let MCurlX = 18
+let MBodyCT = 19
 
 // dispatch effects returned to the loop.
 let ENone = 0
