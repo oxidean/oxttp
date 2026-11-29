@@ -4,6 +4,7 @@ package http
 // plus the degrade rejects the CLI pins (cli/exec.oxl is the
 // reference semantics this ports).
 
+import "std/crypto/md5"
 import "std/errors"
 import "std/testing"
 
@@ -55,10 +56,32 @@ fn test_digest_authorization_qop_list() {
 }
 
 fn test_digest_authorization_algo_reject() {
-    ch := "realm=\"r\", nonce=\"n\", algorithm=MD5-sess"
+    ch := "realm=\"r\", nonce=\"n\", algorithm=SHA-256"
     [_, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
-    testing.expect(e != nil, "md5-sess rejected")
-    testing.expect_streq(errors.msg(e), "digest algorithm MD5-sess is unsupported in this build", "algo reject text")
+    testing.expect(e != nil, "sha-256 rejected")
+    testing.expect_streq(errors.msg(e), "digest algorithm SHA-256 is unsupported in this build", "algo reject text")
+}
+
+fn test_digest_authorization_md5_sess() {
+    ch := "realm=\"r\", nonce=\"n\", algorithm=MD5-sess"
+    [auth, e] = digest_authorization("u", "p", "cn", ch, "GET", "/x")
+    testing.expect(e == nil, "md5-sess accepted")
+    // HA1 = H(H(u:r:p):n:cn) = H(44add22b6f3179b751eafd68ee370f7d:n:cn)
+    ha1 := md5.hexdigest("44add22b6f3179b751eafd68ee370f7d:n:cn" as []byte)
+    ha2 := md5.hexdigest("GET:/x" as []byte)
+    want := md5.hexdigest((ha1 + ":n:" + ha2) as []byte)
+    testing.expect(find(auth, "response=\"" + want + "\"") >= 0, "sess response")
+    testing.expect(find(auth, "algorithm=MD5-sess") >= 0, "algorithm echoed")
+}
+
+fn test_digest_challenge_picks_supported() {
+    hs := mkslice(model.Header, 1)
+    hs[0] = model.Header{name: "WWW-Authenticate", value: "Digest realm=\"r\", algorithm=SHA-256, nonce=\"a\", Digest realm=\"r\", nonce=\"b\""}
+    ch := digest_challenge(hs)
+    testing.expect(find(ch, "nonce=\"b\"") >= 0, "later supported challenge wins")
+    hs[0] = model.Header{name: "WWW-Authenticate", value: "Digest realm=\"r\", algorithm=SHA-256, nonce=\"a\""}
+    ch = digest_challenge(hs)
+    testing.expect_streq(ch, "realm=\"r\", algorithm=SHA-256, nonce=\"a\"", "unsupported still returned for error text")
 }
 
 fn test_digest_authorization_qop_reject() {

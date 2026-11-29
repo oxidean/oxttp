@@ -2,8 +2,8 @@ package http
 
 // Digest auth (RFC-2617) challenge/response math — shared by the
 // posting send paths via send_authed (ADR-0069/0070). Ported from
-// cli/exec.oxl: same param grammar, same degrade texts, MD5 + qop=auth
-// only.
+// cli/exec.oxl: same param grammar, same degrade texts, MD5/MD5-sess +
+// qop=auth only.
 
 import "std/crypto/md5"
 import "std/crypto/rand"
@@ -19,6 +19,7 @@ import "github.com/oxidean/oxttp/core/model"
 // scan for the Digest scheme at a token boundary and cut its params
 // at the next challenge in the same value.
 fn digest_challenge(hs: []model.Header) -> str {
+    first := ""
     i := 0
     for i < len(hs) {
         if lwr(hs[i].name) == "www-authenticate" {
@@ -36,14 +37,45 @@ fn digest_challenge(hs: []model.Header) -> str {
                 } else if c == 34 {
                     inq = true
                 } else if lwr(substr(v, j, j + 6)) == "digest" && (byteat(v, j + 6) == 32 || byteat(v, j + 6) == 9) && (j == 0 || scheme_boundary(v, j)) {
-                    return substr(v, j + 7, challenge_end(v, j + 7))
+                    cs := substr(v, j + 7, challenge_end(v, j + 7))
+                    if digest_supported(cs) {
+                        return cs
+                    }
+                    if len(first) == 0 {
+                        first = cs
+                    }
                 }
                 j = j + 1
             }
         }
         i = i + 1
     }
-    return ""
+    return first
+}
+
+// digest_supported reports whether digest_authorization can answer
+// this challenge — RFC 7616 selection picks the first offered
+// challenge we can compute, not the first offered.
+fn digest_supported(ch: str) -> bool {
+    params := dig_params(ch)
+    algo := dig_get(params, "algorithm")
+    if len(algo) > 0 && lwr(algo) != "md5" && lwr(algo) != "md5-sess" {
+        return false
+    }
+    qopv := trim_ows(dig_get(params, "qop"))
+    if len(qopv) > 0 {
+        qp := dig_splitq(qopv)
+        qi := 0
+        ok := false
+        for qi < len(qp) {
+            if lwr(qp[qi]) == "auth" {
+                ok = true
+            }
+            qi = qi + 1
+        }
+        return ok
+    }
+    return true
 }
 
 // scheme_boundary reports whether a scheme word at position p starts a
@@ -142,9 +174,8 @@ fn eff_digest_req(resp: model.Resp, method: str, urlstr: str) -> own EffReq {
         r.target = t2
         return r
     }
-    [au, ae] = url.parse(t2)
-    if ae == nil {
-        r.target = au.request_uri()
+    if len(t2) > 0 {
+        r.target = t2
     }
     return r
 }
@@ -159,7 +190,7 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
     opaque := dig_get(params, "opaque")
     algo := dig_get(params, "algorithm")
     qopv := trim_ows(dig_get(params, "qop"))
-    if len(algo) > 0 && lwr(algo) != "md5" {
+    if len(algo) > 0 && lwr(algo) != "md5" && lwr(algo) != "md5-sess" {
         return "", errors.new("digest algorithm " + algo + " is unsupported in this build")
     }
     qop := ""
@@ -186,6 +217,10 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
         cnonce = hex.encode(cb)
     }
     ha1 := md5.hexdigest((user + ":" + realm + ":" + pass) as []byte)
+    if lwr(algo) == "md5-sess" {
+        // RFC 2617 sess variant — A1' = H(H(u:r:p):nonce:cnonce).
+        ha1 = md5.hexdigest((ha1 + ":" + nonce + ":" + cnonce) as []byte)
+    }
     ha2 := md5.hexdigest((method + ":" + uri) as []byte)
     resp := ""
     if len(qop) > 0 {

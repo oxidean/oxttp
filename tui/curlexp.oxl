@@ -73,21 +73,46 @@ fn curl_has_ct(a: ref App) -> bool {
     return false
 }
 
-// fesc escapes curl's -F form grammar metachars (\, ; ,) inside a
-// part spec — a comma in a filename would otherwise start a new
-// argument at curl's own parse layer, under the shell quoting.
-fn fesc(s: str) -> str {
+// fquote wraps a -F spec component in curl's inner double-quote
+// syntax — the only form-grammar escape that survives \, ; and ,
+// (backslash-prefixing a delimiter does NOT stop curl's own split).
+fn fquote(s: str) -> str {
     b := mkslice(byte, 0)
+    b = push(b, 34)
     i := 0
     for i < len(s) {
         c := byteat(s, i)
-        if c == 92 || c == 59 || c == 44 {
+        if c == 92 || c == 34 {
             b = push(b, 92)
         }
         b = push(b, c)
         i = i + 1
     }
+    b = push(b, 34)
     return b as str
+}
+
+// fesc encodes one -F spec component — values holding a grammar
+// delimiter get the quote form, plain values pass through.
+fn fesc(s: str) -> str {
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 92 || c == 34 || c == 59 || c == 44 {
+            return fquote(s)
+        }
+        i = i + 1
+    }
+    return s
+}
+
+// fescv is fesc for a text part's content position — a leading @ or <
+// reads a file in curl's grammar, so those get forced quotes too.
+fn fescv(s: str) -> str {
+    if len(s) > 0 && (byteat(s, 0) == 64 || byteat(s, 0) == 60) {
+        return fquote(s)
+    }
+    return fesc(s)
 }
 
 fn curl_export(a: mut App) {
@@ -112,9 +137,10 @@ fn curl_export(a: mut App) {
         has_body = true
     }
     m := upper_ascii(a.method)
-    if m == "HEAD" {
+    if m == "HEAD" && !has_body {
         // -X HEAD still waits on a response body that never comes —
-        // --head is the wire-correct flag.
+        // --head is the wire-correct flag. With a body it would pair
+        // with -d and curl refuses the combination, so fall to -X.
         parts = push(parts, "--head")
     } else if m != "GET" || has_body {
         // upstream to_curl omits -X for bodyless GET; a body flag would
@@ -221,7 +247,7 @@ fn curl_export(a: mut App) {
                 } else if len(pt.filename) > 0 || len(pt.content_type) > 0 {
                     // --form-string can't carry part metadata — the
                     // -F form keeps filename/type when present.
-                    spec := fesc(pt.name) + "=" + fesc(pt.value)
+                    spec := fesc(pt.name) + "=" + fescv(pt.value)
                     if len(pt.filename) > 0 {
                         spec = spec + ";filename=" + fesc(pt.filename)
                     }

@@ -1717,7 +1717,7 @@ fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: re
 // when non-empty, bounded close, read until the terminal response or
 // the request timeout (cancel on timeout — arrived messages keep).
 fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet) -> [model.Resp, err] {
-    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     [u, pe] = websocket.ParseWsUrl(req.url)
     if pe != nil {
         return bad, pe
@@ -1728,7 +1728,7 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
         if len(r.header) > 0 {
             // W8: a rejected upgrade renders the HTTP-flavored head.
             hs := websocket.ParseHeadStatus(r.header)
-            return model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(r.header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errors.msg(e), trailers: nil, grpc_code: 0}, nil
+            return model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(r.header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errors.msg(e), trailers: nil, grpc_code: 0, challenge: nil}, nil
         }
         return bad, e
     }
@@ -1796,7 +1796,7 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
     if !got {
         return bad, errors.new("websocket: cancel grace elapsed without a terminal response")
     }
-    return model.Resp{status: out.status, reason: out.reason, headers: out.headers, body: out.body, elapsed_ms: out.elapsed_ms, remote: out.remote, version: out.version, req_head: out.req_head, hops: out.hops, trace: out.trace, tls_ver: out.tls_ver, events: out.events, stream_error: out.stream_error, trailers: out.trailers, grpc_code: out.grpc_code}, nil
+    return model.Resp{status: out.status, reason: out.reason, headers: out.headers, body: out.body, elapsed_ms: out.elapsed_ms, remote: out.remote, version: out.version, req_head: out.req_head, hops: out.hops, trace: out.trace, tls_ver: out.tls_ver, events: out.events, stream_error: out.stream_error, trailers: out.trailers, grpc_code: out.grpc_code, challenge: out.challenge}, nil
 }
 
 fn events_json(evs: own []model.StreamEvent) -> str {

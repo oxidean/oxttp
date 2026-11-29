@@ -58,6 +58,7 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
     // metadata, not value).
     sc := ""
     scn := ""
+    scv := mkslice(str, 0)
     sci := 0
     for sci < len(resp.headers) {
         if strings.upper(resp.headers[sci].name) == "SET-COOKIE" {
@@ -71,13 +72,34 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
             // carry (h1 jar-lite parity).
             eq := find(nv, "=")
             if eq > 0 {
-                if len(sc) > 0 {
-                    sc = sc + "; "
+                // later same-named challenge cookies replace earlier
+                // ones — a "sid=old; sid=new" wire order must not send
+                // the stale first pair (jar replace-by-name parity).
+                di := -1
+                di2 := 0
+                for di2 < len(scv) {
+                    e2 := find(scv[di2], "=")
+                    if e2 > 0 && substr(scv[di2], 0, e2) == substr(nv, 0, eq) {
+                        di = di2
+                    }
+                    di2 = di2 + 1
                 }
-                sc = sc + nv
-                scn = scn + ";" + substr(nv, 0, eq) + ";"
+                if di >= 0 {
+                    scv[di] = nv
+                } else {
+                    scv = push(scv, nv)
+                    scn = scn + ";" + substr(nv, 0, eq) + ";"
+                }
             }
         }
+        sci = sci + 1
+    }
+    sci = 0
+    for sci < len(scv) {
+        if len(sc) > 0 {
+            sc = sc + "; "
+        }
+        sc = sc + scv[sci]
         sci = sci + 1
     }
     if len(sc) > 0 {
@@ -121,7 +143,29 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
             r2.headers = push(r2.headers, model.Header{name: "Cookie", value: sc})
         }
     }
-    return t.send(r2)
+    [retry, re2] = t.send(r2)
+    if re2 != nil {
+        return retry, re2
+    }
+    // the 401 was itself a wire exchange — hang it off the retry so
+    // install_resp can jar its Set-Cookie under the challenged
+    // origin. hops stays redirect-pure for the "hops: N" rendering.
+    ch_url := req.url
+    if resp.hops != nil && len(resp.hops) > 0 {
+        lh := resp.hops[len(resp.hops) - 1]
+        loc := http.hdr_get(lh.headers, "location")
+        if len(loc) > 0 {
+            [bu, be3] = url.parse(lh.url)
+            if be3 == nil {
+                [nu, ne3] = http.resolve_location(bu, loc)
+                if ne3 == nil {
+                    ch_url = nu.string()
+                }
+            }
+        }
+    }
+    retry.challenge = new(model.Hop{req_head: resp.req_head, status: resp.status, reason: resp.reason, version: resp.version, headers: resp.headers, body: resp.body, elapsed_ms: resp.elapsed_ms, remote: resp.remote, url: ch_url})
+    return retry, nil
 }
 
 // req_target is the RFC-2617 digest `uri` directive — the same

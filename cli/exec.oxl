@@ -837,7 +837,8 @@ fn digest_challenge(hs: []model.Header) -> str {
 }
 
 // digest_authorization builds the Authorization value or a degrade
-// reason (MD5-sess / qop without auth are out of scope per §D3) —
+// reason (non-MD5-family algorithms / qop without auth are out of
+// scope per §D3) —
 // delegates to the shared parser in core/http so the wire grammar
 // fixes (multi-scheme lists, OWS, quoted-pairs, output escaping)
 // apply on both send paths.

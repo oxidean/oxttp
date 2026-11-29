@@ -50,7 +50,7 @@ fn fake_resp(status: int, ct: str, body: str, hops: own []model.Hop) -> model.Re
     return model.Resp{status: status, reason: "OK", headers: hs,
         body: body as []byte, elapsed_ms: 14.0, remote: "127.0.0.1:9",
         version: "1.1", req_head: "", hops: hops, trace: tr, tls_ver: 0,
-        events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+        events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
 }
 
 // stage_send arms a.pending/a.pending_preq the way begin_send leaves
@@ -708,7 +708,7 @@ fn oauth_fake_resp(body: str) -> model.Resp {
     hs = push(hs, model.Header{name: "Content-Type", value: "application/json"})
     return model.Resp{status: 200, reason: "OK", headers: hs,
         body: body as []byte, elapsed_ms: 1.0, remote: "127.0.0.1:9",
-        version: "1.1", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+        version: "1.1", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
 }
 
 fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
@@ -1071,6 +1071,71 @@ fn test_body_ct_selector_pick() {
 // headline claim — the export text re-imports through the project's
 // own curl parser, not just the display shape (continuations, quoting,
 // fragment-before-query, -d body all survive).
+fn test_curl_export_head_with_body() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "HEAD"
+    a.url = new_line_edit("https://api.example.test/h")
+    a.headers = new_kv()
+    a.body = new_text_view("hello")
+    a.body_ct = ct_idx("text/plain")
+    curl_export(a)
+    // --head and -d are mutually exclusive in curl — a body-bearing
+    // HEAD falls back to -X HEAD instead of emitting a dead command.
+    testing.expect(find(a.curlx_text, "--head") < 0, "no --head with body")
+    testing.expect(find(a.curlx_text, "-X HEAD") >= 0, "-X HEAD emitted")
+    testing.expect(find(a.curlx_text, "-d hello") >= 0, "body kept")
+}
+
+fn test_curl_export_head_bodyless() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "HEAD"
+    a.url = new_line_edit("https://api.example.test/h")
+    a.headers = new_kv()
+    a.body = new_text_view("")
+    curl_export(a)
+    testing.expect(find(a.curlx_text, "--head") >= 0, "--head kept bodyless")
+    testing.expect(find(a.curlx_text, "-X HEAD") < 0, "no -X HEAD bodyless")
+}
+
+fn test_curl_export_multipart_grammar_quoting() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "POST"
+    a.url = new_line_edit("https://api.example.test/m")
+    a.headers = new_kv()
+    a.body = new_text_view("")
+    a.coll_dir = "/tmp"
+    a.preq = new(collection.PRequest)
+    a.preq.body = new(collection.PBody)
+    a.preq.body.has_multipart = true
+    ps := mkslice(model.Part, 0)
+    ps = push(ps, model.Part{name: "up", value: "", file: "/tmp/a,b.txt", filename: "", content_type: "", enabled: true, is_file: true})
+    ps = push(ps, model.Part{name: "note", value: "@notes.txt", file: "", filename: "", content_type: "text/plain", enabled: true, is_file: false})
+    a.preq.body.multipart = ps
+    curl_export(a)
+    // curl's -F grammar splits on , and ; — quoting, not backslash,
+    // keeps the filename one component (backslash would still split).
+    testing.expect(find(a.curlx_text, "-F 'up=@\"/tmp/a,b.txt\"'") >= 0, "comma filename quoted")
+    // a literal @ value must not read a file — quoted content position.
+    testing.expect(find(a.curlx_text, "-F 'note=\"@notes.txt\";type=text/plain'") >= 0, "literal @ quoted")
+    // and the exported spec re-imports to the same parts.
+    [r, e] = import_curl(a.curlx_text)
+    testing.expect(e == nil, "multipart export re-imports")
+    if e != nil {
+        return
+    }
+    testing.expect_eq(len(r.body.multipart), 2, "two parts survive")
+    if len(r.body.multipart) == 2 {
+        testing.expect_streq(r.body.multipart[0].file, "/tmp/a,b.txt", "file name survives comma")
+        testing.expect(r.body.multipart[0].is_file, "file kind survives")
+        testing.expect_streq(r.body.multipart[1].value, "@notes.txt", "literal @ survives")
+        testing.expect(!r.body.multipart[1].is_file, "literal stays text")
+        testing.expect_streq(r.body.multipart[1].content_type, "text/plain", "type survives")
+    }
+}
+
 fn test_curl_export_roundtrips_importer() {
     a := new_app()
     a.kind = KHttp
@@ -1111,7 +1176,7 @@ fn test_curlx_scroll_bound_and_hscroll() {
     a.method = "GET"
     a.url = new_line_edit("https://x")
     curl_export(a)
-    a.curlx_text = "curl \\\n  -H 'Authorization: Bearer abcdef...6789'"
+    a.curlx_text = "curl \\\n  -H 'X-Long-Header: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa'"
     dispatch(a, knamed(term.KeyRight))
     testing.expect(a.curlx_off > 0, "right scrolls horizontally")
     dispatch(a, knamed(term.KeyLeft))

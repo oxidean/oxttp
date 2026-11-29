@@ -1587,6 +1587,19 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     if a.pending_preq != nil && a.pending_preq.options != nil {
         attach = a.pending_preq.options.attach_cookies
     }
+    // digest-challenge exchange (401) may carry Set-Cookie — jar it
+    // under the challenged origin BEFORE the retry's own pairs so a
+    // newer same-named cookie still replaces it.
+    if attach && resp.challenge != nil && len(resp.challenge.url) > 0 {
+        corg := url_origin(resp.challenge.url)
+        ci2 := 0
+        for ci2 < len(resp.challenge.headers) {
+            if ascii_eq(resp.challenge.headers[ci2].name, "set-cookie") {
+                jar_set(a, corg, cookie_nv(resp.challenge.headers[ci2].value))
+            }
+            ci2 = ci2 + 1
+        }
+    }
     cks := mkslice(str, 0)
     i = 0
     for i < len(resp.headers) {

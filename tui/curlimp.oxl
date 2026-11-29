@@ -317,6 +317,58 @@ fn urlencode_data(v: str) -> str {
     return urlenc(v)
 }
 
+// fsplit splits a -F spec on ';' outside curl's inner double quotes —
+// quoted runs keep their delimiters, and \" / \\ stay paired.
+fn fsplit(s: str) -> []str {
+    out := mkslice(str, 0)
+    cur := mkslice(byte, 0)
+    i := 0
+    inq := false
+    for i < len(s) {
+        c := byteat(s, i)
+        if inq {
+            cur = push(cur, c)
+            if c == 92 && i + 1 < len(s) {
+                i = i + 1
+                cur = push(cur, byteat(s, i))
+            } else if c == 34 {
+                inq = false
+            }
+        } else if c == 34 {
+            inq = true
+            cur = push(cur, c)
+        } else if c == 59 {
+            out = push(out, cur as str)
+            cur = mkslice(byte, 0)
+        } else {
+            cur = push(cur, c)
+        }
+        i = i + 1
+    }
+    out = push(out, cur as str)
+    return out
+}
+
+// funq strips one level of -F double quoting — escaped \" and \\
+// fold back to their literal bytes.
+fn funq(s: str) -> str {
+    if len(s) < 2 || byteat(s, 0) != 34 || byteat(s, len(s) - 1) != 34 {
+        return s
+    }
+    b := mkslice(byte, 0)
+    i := 1
+    for i < len(s) - 1 {
+        c := byteat(s, i)
+        if c == 92 && i + 1 < len(s) - 1 {
+            i = i + 1
+            c = byteat(s, i)
+        }
+        b = push(b, c)
+        i = i + 1
+    }
+    return b as str
+}
+
 fn parse_curl_part(c: mut CurlAcc, v: str, literal: bool) -> err {
     cv3 := cut(v, "=")
     name := cv3.a
@@ -324,47 +376,46 @@ fn parse_curl_part(c: mut CurlAcc, v: str, literal: bool) -> err {
     if !cv3.ok || len(name) == 0 {
         return errors.new("multipart fields need a name=value")
     }
+    name = funq(name)
     p := model.Part{name: name, value: "", file: "", filename: "", content_type: "", enabled: true, is_file: false}
     if literal {
         p.value = value
         c.form = push(c.form, p)
         return nil
     }
-    if len(value) > 0 && (byteat(value, 0) == 60 || byteat(value, 0) == 40) {
-        return errors.new("file-content fields and nested multipart aren't supported; use text or @path")
-    }
-    if len(value) > 0 && byteat(value, 0) == 64 {
-        p.is_file = true
-        value = substr(value, 1, len(value))
-    }
-    // ;type= / ;filename= suffixes split on ';'
-    content := value
-    rest := ""
-    ci := find(value, ";")
-    if ci >= 0 {
-        content = substr(value, 0, ci)
-        rest = substr(value, ci + 1, len(value))
-    }
-    if p.is_file {
-        if len(content) == 0 || content == "-" {
-            return errors.new("multipart files need a regular file path, not stdin")
-        }
-        p.file = content
+    // ;type= / ;filename= suffixes split on ';' outside quoting.
+    segs := fsplit(value)
+    spec := segs[0]
+    if len(spec) > 0 && byteat(spec, 0) == 34 {
+        // quoted content is literal text — never a file reference.
+        p.value = funq(spec)
     } else {
-        p.value = content
+        if len(spec) > 0 && (byteat(spec, 0) == 60 || byteat(spec, 0) == 40) {
+            return errors.new("file-content fields and nested multipart aren't supported; use text or @path")
+        }
+        if len(spec) > 0 && byteat(spec, 0) == 64 {
+            p.is_file = true
+            spec = substr(spec, 1, len(spec))
+        }
+        spec = funq(spec)
+        if p.is_file {
+            if len(spec) == 0 || spec == "-" {
+                return errors.new("multipart files need a regular file path, not stdin")
+            }
+            p.file = spec
+        } else {
+            p.value = spec
+        }
     }
-    for len(rest) > 0 {
-        tk := cut(rest, ";")
-        tok := tk.a
-        rest = tk.b
-        if !tk.ok {
-            rest = ""
-        }
+    si := 1
+    for si < len(segs) {
+        tok := segs[si]
         if len(tok) > 5 && substr(tok, 0, 5) == "type=" {
-            p.content_type = substr(tok, 5, len(tok))
+            p.content_type = funq(substr(tok, 5, len(tok)))
         } else if len(tok) > 9 && substr(tok, 0, 9) == "filename=" {
-            p.filename = substr(tok, 9, len(tok))
+            p.filename = funq(substr(tok, 9, len(tok)))
         }
+        si = si + 1
     }
     c.form = push(c.form, p)
     return nil
