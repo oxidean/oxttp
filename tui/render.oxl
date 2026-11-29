@@ -311,6 +311,29 @@ fn render_kv(scr: mut term.AnsiScreen, t: KVTable, x: int, y: int, w: int, h: in
     }
 }
 
+// coll_node_attrs applies corpus §4.9 styling: the focused open
+// request renders bold, other open requests underlined (the ANSI-8
+// stand-in for upstream's dotted underline), a preview tab italic.
+fn coll_node_attrs(a: ref App, n: TreeNode) -> int {
+    a2 := 0
+    i := 0
+    for i < len(a.tabs) {
+        t := a.tabs[i]
+        if len(t.draft.path) > 0 && t.draft.path == n.path {
+            if i == a.cur_tab {
+                a2 = a2 | term.AttrBold
+            } else {
+                a2 = a2 | term.AttrUnderline
+            }
+            if t.preview {
+                a2 = a2 | term.AttrItalic
+            }
+        }
+        i = i + 1
+    }
+    return a2
+}
+
 fn render_sidebar(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
     draw_pane(scr, x, y, w, h, "collection", a.focus == FSidebar, a.theme.primary)
     put_str_max(scr, x + 2, y + 1, a.env_name, w - 4, 3, 0)
@@ -350,6 +373,9 @@ fn render_sidebar(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, 
         }
         if a.focus == FSidebar && vis[vi] == a.coll.cur {
             a2 = a2 | term.AttrReverse
+        }
+        if !n.is_dir {
+            a2 = a2 | coll_node_attrs(a, n)
         }
         put_str_max(scr, x + 1, y + 2 + i, pad + glyph + n.name, w - 2, f, a2)
         i = i + 1

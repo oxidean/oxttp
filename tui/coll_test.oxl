@@ -775,3 +775,28 @@ fn test_oauth_auth_render_masking_and_file_seed() {
     r := draft_to_request(a)
     testing.expect_streq(r.auth.oauth2.client_secret, "literal-secret", "masked summary does not alter editable model")
 }
+
+fn test_coll_node_attrs_49() {
+    scratch_coll()
+    a := app_in(COLL_SCRATCH)
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Get users")
+    tree_open(a)
+    a.focus = FUrl
+    feed_text(a, "!")
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Create user")
+    tree_open(a)
+    // focused open request → bold; the other open tab → underline;
+    // the preview tab also italic (corpus §4.9).
+    n0 := a.coll.nodes[node_idx(a, "Get users")]
+    n1 := a.coll.nodes[node_idx(a, "Create user")]
+    a0 := coll_node_attrs(a, n0)
+    a1 := coll_node_attrs(a, n1)
+    testing.expect((a0 & term.AttrUnderline) > 0, "other open request underlined")
+    testing.expect((a0 & term.AttrItalic) > 0, "preview tab italic")
+    testing.expect((a1 & term.AttrBold) > 0, "focused open request bold")
+    testing.expect((a1 & term.AttrItalic) == 0, "pinned tab not italic")
+    d := a.coll.nodes[0]
+    testing.expect_eq(coll_node_attrs(a, d), 0, "unopened node unstyled")
+}
