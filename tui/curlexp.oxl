@@ -6,6 +6,10 @@ package main
 // text is the deliverable. Values/Variables toggle deferred: the
 // export keeps draft literals ($VAR unresolved) verbatim.
 
+import "std/net/url"
+
+import "github.com/oxidean/oxttp/core/collection"
+
 // shq quotes a shell word: bare when safe, single-quoted with the
 // '\'' escape otherwise (mirrors cli shquote / grpcurl gq).
 fn shq(s: str) -> str {
@@ -37,7 +41,7 @@ fn shq(s: str) -> str {
 // curl_abs resolves a file path against the collection root so the
 // exported command works from any cwd (corpus: "@abs").
 fn curl_abs(a: ref App, p: str) -> str {
-    if len(p) == 0 || byteat(p, 0) == 47 {
+    if len(p) == 0 || byteat(p, 0) == 47 || len(a.coll_dir) == 0 {
         return p
     }
     return a.coll_dir + "/" + p
@@ -61,29 +65,35 @@ fn curl_export(a: mut App) {
         grpcurl_export(a)
         return
     }
+    if a.kind == KWs {
+        a.toast(0, "Export as curl applies to HTTP requests")
+        return
+    }
     r := draft_to_request(a)
     out := "curl"
     if len(a.curl_args) > 0 {
         out = out + " " + a.curl_args
     }
-    out = out + " -X " + a.method
-    url := a.url.text
+    // upstream to_curl omits -X for GET and emits headers before the URL.
+    if upper_ascii(a.method) != "GET" {
+        out = out + " -X " + upper_ascii(a.method)
+    }
+    u := a.url.text
     i := 0
     for i < len(a.query_kv.rows) {
         row := a.query_kv.rows[i]
         if row.enabled && len(row.name) > 0 {
             sep := "?"
-            if find(url, "?") >= 0 {
+            if find(u, "?") >= 0 {
                 sep = "&"
             }
-            url = url + sep + row.name
+            u = u + sep + url.queryescape(row.name)
             if len(row.value) > 0 {
-                url = url + "=" + row.value
+                u = u + "=" + url.queryescape(row.value)
             }
         }
         i = i + 1
     }
-    out = out + " " + shq(url)
     i = 0
     for i < len(a.headers.rows) {
         row := a.headers.rows[i]
@@ -93,13 +103,19 @@ fn curl_export(a: mut App) {
         i = i + 1
     }
     if r.auth != nil {
-        if r.auth.type == "basic" && r.auth.basic != nil {
+        if r.auth.type == "basic" && r.auth.basic != nil && (len(r.auth.basic.username) > 0 || len(r.auth.basic.password) > 0) {
             out = out + " -u " + shq(r.auth.basic.username + ":" + r.auth.basic.password)
-        } else if r.auth.type == "digest" && r.auth.digest != nil {
+        } else if r.auth.type == "digest" && r.auth.digest != nil && (len(r.auth.digest.username) > 0 || len(r.auth.digest.password) > 0) {
             out = out + " --digest -u " + shq(r.auth.digest.username + ":" + r.auth.digest.password)
-        } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil {
+        } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil && len(r.auth.bearer_token.token) > 0 {
             out = out + " --oauth2-bearer " + shq(r.auth.bearer_token.token)
         }
+    }
+    out = out + " " + shq(u)
+    if r.graphql != nil {
+        // the wire lowers graphql to a JSON POST — the export mirrors it.
+        out = out + " -H " + shq("Content-Type: application/json")
+        out = out + " -d " + shq(collection.gql_document(r.graphql.query, r.graphql.variables, r.graphql.operation_name))
     }
     if r.body != nil {
         b := r.body
@@ -109,11 +125,13 @@ fn curl_export(a: mut App) {
         if b.has_content {
             out = out + " -d " + shq(b.content)
         } else if b.has_form_data {
+            // urlencoded form → -d pairs, not -F: -F would change the
+            // wire type to multipart (upstream posting #252 fix).
             i = 0
             for i < len(b.form_data) {
                 kv := b.form_data[i]
                 if kv.enabled {
-                    out = out + " -F " + shq(kv.name + "=" + kv.value)
+                    out = out + " -d " + shq(kv.name + "=" + kv.value)
                 }
                 i = i + 1
             }

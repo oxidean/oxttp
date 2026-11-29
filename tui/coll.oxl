@@ -1390,6 +1390,8 @@ fn begin_send_preq(a: mut App) -> int {
         a.oauth_status = "authorizing OAuth… browser authorization may wait up to three minutes"
     }
     if !fold_ssl(a) {
+        a.pending_oauth = nil
+        a.pending_digest = nil
         return ENone
     }
     if len(a.pending_name) == 0 {
@@ -1471,6 +1473,8 @@ fn exec_send_t(a: mut App, t: http.Transport) {
         oe := oauth_preflight(a, t)
         if len(oe) > 0 {
             a.pending = nil
+            a.pending_oauth = nil
+            a.pending_digest = nil
             send_failed(a, oe)
             return
         }

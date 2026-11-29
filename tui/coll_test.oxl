@@ -794,9 +794,9 @@ fn test_coll_node_attrs_49() {
     a0 := coll_node_attrs(a, n0)
     a1 := coll_node_attrs(a, n1)
     testing.expect((a0 & term.AttrUnderline) > 0, "other open request underlined")
-    testing.expect((a0 & term.AttrItalic) > 0, "preview tab italic")
+    testing.expect((a0 & term.AttrItalic) == 0, "pinned tab not italic")
     testing.expect((a1 & term.AttrBold) > 0, "focused open request bold")
-    testing.expect((a1 & term.AttrItalic) == 0, "pinned tab not italic")
+    testing.expect((a1 & term.AttrItalic) > 0, "preview tab italic")
     d := a.coll.nodes[0]
     testing.expect_eq(coll_node_attrs(a, d), 0, "unopened node unstyled")
 }

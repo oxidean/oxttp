@@ -72,6 +72,7 @@ struct TextView {
     cx: int,
     cy: int,
     top: int,
+    vis_h: int, // pane rows — set at render; 0 = unbounded (scroll-up only)
     anchor_x: int, // -1 = no visual selection
     anchor_y: int,
     search: str,

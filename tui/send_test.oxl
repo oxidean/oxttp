@@ -918,6 +918,28 @@ fn test_resp_search_modal_commits() {
     testing.expect_eq(a.resp_view.cy, 3, "n advances to next hit")
     dispatch(a, kev("N", false, false, false))
     testing.expect_eq(a.resp_view.cy, 1, "N returns to previous hit")
+    dispatch(a, kev("N", false, false, false))
+    testing.expect_eq(a.resp_view.cy, 3, "N wraps to last hit")
+    dispatch(a, kev("n", false, false, false))
+    testing.expect_eq(a.resp_view.cy, 1, "n wraps to first hit")
+    // escape clears the committed search (corpus §4.14)
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.resp_view.search_hits), 0, "escape clears hits")
+    testing.expect_streq(a.resp_view.search, "", "escape clears query")
+}
+
+// vim landing: the commit lands on the first hit at/after the cursor.
+fn test_resp_search_lands_after_cursor() {
+    a := new_app()
+    a.focus = FRespPane
+    a.resp_view = new_text_view("alpha hit\nbeta hit\ngamma\ndelta hit\nomega hit")
+    a.resp_view.cy = 2
+    dispatch(a, kev("/", false, false, false))
+    dispatch(a, kev("h", false, false, false))
+    dispatch(a, kev("i", false, false, false))
+    dispatch(a, kev("t", false, false, false))
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_eq(a.resp_view.cy, 3, "commit lands on first hit at/after cursor")
 }
 
 fn test_curl_export_modal() {
@@ -939,6 +961,75 @@ fn test_curl_export_modal() {
     testing.expect(find(a.curlx_text, "-H 'Accept: application/json'") >= 0, "header emitted")
     testing.expect(find(a.curlx_text, "-d '{\"ok\": true}'") >= 0, "body quoted")
     testing.expect(find(a.curlx_text, "Content-Type: application/json") >= 0, "body ct header emitted")
+}
+
+// corpus §7.7 + upstream posting #252: urlencoded form exports as -d
+// pairs, never -F (that would change the wire type to multipart).
+fn test_curl_export_form_data_uses_d() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "POST"
+    a.url = new_line_edit("https://api.example.test/f")
+    b := new(collection.PBody)
+    b.content_type = "application/x-www-form-urlencoded"
+    b.has_form_data = true
+    b.form_data = push(b.form_data, model.KV{name: "a", value: "1", enabled: true})
+    b.form_data = push(b.form_data, model.KV{name: "b", value: "2", enabled: true})
+    r := new(collection.PRequest)
+    r.url = a.url.text
+    r.body = b
+    a.preq = r
+    curl_export(a)
+    testing.expect(find(a.curlx_text, "-d 'a=1'") >= 0, "form row as -d")
+    testing.expect(find(a.curlx_text, "-d 'b=2'") >= 0, "second form row as -d")
+    testing.expect(find(a.curlx_text, "-F 'a=1'") < 0, "no -F for urlencoded form")
+}
+
+// upstream to_curl omits -X for GET.
+fn test_curl_export_get_omits_x() {
+    a := new_app()
+    a.kind = KHttp
+    a.method = "GET"
+    a.url = new_line_edit("https://api.example.test/g")
+    curl_export(a)
+    testing.expect_eq(top_modal(a), MCurlX, "modal still opens")
+    testing.expect(find(a.curlx_text, "-X") < 0, "no -X on GET")
+}
+
+// ws kinds degrade honestly; graphql lowers to its JSON POST document.
+fn test_curl_export_kind_routing() {
+    a := new_app()
+    a.kind = KWs
+    a.url = new_line_edit("wss://api.example.test/ws")
+    curl_export(a)
+    testing.expect_eq(top_modal(a), MNone, "ws export degrades to toast")
+    g := new_app()
+    g.kind = KGraphql
+    g.url = new_line_edit("https://api.example.test/graphql")
+    g.gql_query = new_text_view("{ me { name } }")
+    curl_export(g)
+    testing.expect_eq(top_modal(g), MCurlX, "graphql exports as curl")
+    testing.expect(find(g.curlx_text, "-d '") >= 0, "graphql document emitted as -d")
+    testing.expect(find(g.curlx_text, "application/json") >= 0, "graphql ct header")
+    testing.expect(find(g.curlx_text, "me") >= 0, "query text present")
+}
+
+// palette dispatch: the rows route through run_named_action, not just
+// the widget path (the WI-0023 review blocker — rows were dead).
+fn test_palette_dispatches_export_actions() {
+    a := new_app()
+    a.kind = KHttp
+    a.url = new_line_edit("https://api.example.test/p")
+    run_named_action(a, "export-curl")
+    testing.expect_eq(top_modal(a), MCurlX, "palette export-curl opens dialog")
+    pop_modal(a)
+    run_named_action(a, "body-ct")
+    testing.expect_eq(top_modal(a), MBodyCT, "palette body-ct opens selector")
+    pop_modal(a)
+    g := new_app()
+    g.kind = KGrpc
+    run_named_action(g, "export-grpcurl")
+    testing.expect_eq(top_modal(g), MGrpcurl, "palette export-grpcurl opens dialog")
 }
 
 fn test_curl_export_file_abs() {

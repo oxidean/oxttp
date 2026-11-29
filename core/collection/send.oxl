@@ -3,11 +3,20 @@ package collection
 // send_authed is the posting send-path executor for credential-
 // bearing retries (ADR-0069). Today only digest uses it: bare send →
 // 401 + Digest challenge → one credentialed resend. ADR-0070 scoping:
-// the retry targets the same URL (cross-origin/downgrade carry is
-// structurally impossible — digest never follows a redirect here),
-// explicit Cookie headers ride the retried request verbatim via the
+// the retry targets the same URL; if the retried send redirects
+// internally, the transport's redirect_headers strips Authorization
+// cross-origin (incl. https→http), so no credential carry escapes.
+// Explicit Cookie headers ride the retried request verbatim via the
 // clone, and a second challenge surfaces as the final response
 // rather than looping.
+//
+// Known degradations (tracked, not silent):
+// - The challenge response's Set-Cookie is neither jarred nor carried
+//   onto the retry — the jar collects only the final response.
+// - A streaming file body is re-read on the resend; oxl 0.26.0 has no
+//   os.stat to re-verify identity per corpus §7.1.
+
+import "std/net/url"
 
 import "github.com/oxidean/oxttp/core/http"
 import "github.com/oxidean/oxttp/core/model"
@@ -15,9 +24,12 @@ import "github.com/oxidean/oxttp/core/model"
 // send_authed sends req through t; when d carries digest credentials
 // and the first response is a 401 Digest challenge, it answers the
 // challenge on one retried send. Otherwise it is exactly t.send.
+// Callers must not have an explicit Authorization header already on
+// req — plan_req gates sp.digest on that; the appended header here
+// assumes the slot is free.
 fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.Resp, err] {
     [resp, e] = t.send(req)
-    if e != nil || d == nil {
+    if e != nil || d == nil || len(d.username) == 0 {
         return resp, e
     }
     if resp.status != 401 {
@@ -36,26 +48,15 @@ fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.R
     return t.send(r2)
 }
 
-// req_target is the RFC-2617 digest `uri` directive: origin-form
-// path (+ query) of the request URL; "/" for authority-only URLs.
+// req_target is the RFC-2617 digest `uri` directive — the same
+// request-target the wire emits (u.request_uri()), so the HA2 hash
+// can't diverge on fragments or non-canonical percent-encoding.
 fn req_target(u: str) -> str {
-    rest := u
-    si := find(rest, "://")
-    if si >= 0 {
-        rest = substr(rest, si + 3, len(rest))
+    [p, e] = url.parse(u)
+    if e != nil {
+        return "/"
     }
-    i := 0
-    for i < len(rest) {
-        c := byteat(rest, i)
-        if c == 47 {
-            return substr(rest, i, len(rest))
-        }
-        if c == 63 {
-            return "/" + substr(rest, i, len(rest))
-        }
-        i = i + 1
-    }
-    return "/"
+    return p.request_uri()
 }
 
 fn req_clone(req: ref model.Req) -> own model.Req {

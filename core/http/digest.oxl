@@ -15,9 +15,9 @@ import "github.com/oxidean/oxttp/core/model"
 fn digest_challenge(hs: []model.Header) -> str {
     i := 0
     for i < len(hs) {
-        if elwr(hs[i].name) == "www-authenticate" {
+        if lwr(hs[i].name) == "www-authenticate" {
             v := trim_ows(hs[i].value)
-            if len(v) > 7 && elwr(substr(v, 0, 6)) == "digest" && byteat(v, 6) == 32 {
+            if len(v) > 7 && lwr(substr(v, 0, 6)) == "digest" && byteat(v, 6) == 32 {
                 return substr(v, 7, len(v))
             }
         }
@@ -36,7 +36,7 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
     opaque := dig_get(params, "opaque")
     algo := dig_get(params, "algorithm")
     qopv := dig_get(params, "qop")
-    if len(algo) > 0 && elwr(algo) != "md5" {
+    if len(algo) > 0 && lwr(algo) != "md5" {
         return "", errors.new("digest algorithm " + algo + " is unsupported in this build")
     }
     qop := ""
@@ -44,7 +44,7 @@ fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, metho
         qp := dig_splitq(qopv)
         qi := 0
         for qi < len(qp) {
-            if elwr(qp[qi]) == "auth" {
+            if lwr(qp[qi]) == "auth" {
                 qop = "auth"
             }
             qi = qi + 1
@@ -94,7 +94,7 @@ fn dig_params(s: str) -> []str {
         if i >= n || byteat(s, i) != 61 {
             return out
         }
-        k := trim_ows(elwr(substr(s, k0, i)))
+        k := trim_ows(lwr(substr(s, k0, i)))
         i = i + 1
         v := ""
         if i < n && byteat(s, i) == 34 {
@@ -153,18 +153,4 @@ fn charat(c: int) -> str {
     b := mkslice(byte, 1)
     b[0] = c
     return b as str
-}
-fn elwr(s: str) -> str {
-    b := s as []byte
-    out := mkslice(byte, len(s))
-    i := 0
-    for i < len(s) {
-        c := b[i]
-        if c >= 65 && c <= 90 {
-            c = c + 32
-        }
-        out[i] = c
-        i = i + 1
-    }
-    return out as str
 }

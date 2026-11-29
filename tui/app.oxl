@@ -1217,6 +1217,12 @@ fn fixed_action(a: mut App, act: str) -> int {
         if stream_escape(a) {
             return ENone
         }
+        // response-pane escape clears a committed body search — the
+        // sidebar's two-level pattern (corpus §4.14).
+        if (a.focus == FRespPane || a.focus == FRespTabs) && (len(a.resp_view.search_hits) > 0 || len(a.resp_view.search) > 0) {
+            a.resp_view.do_search("")
+            return ENone
+        }
         if a.focus == FSidebar {
             if a.coll.anchor >= 0 {
                 a.coll.anchor = -1
@@ -2623,7 +2629,25 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     if m == MSearch {
         if act == "tvsearch-commit" {
             a.resp_view.do_search(a.resp_search.text)
-            a.resp_view.search_next(0)
+            // land on the first hit at/after the cursor (vim semantics),
+            // not blindly on hits[0]; wrap when none follows.
+            si := -1
+            i := 0
+            for i < len(a.resp_view.search_hits) {
+                if a.resp_view.search_hits[i] >= a.resp_view.cy {
+                    si = i
+                    break
+                }
+                i = i + 1
+            }
+            if si < 0 && len(a.resp_view.search_hits) > 0 {
+                si = 0
+            }
+            if si >= 0 {
+                a.resp_view.search_idx = si
+                a.resp_view.cy = a.resp_view.search_hits[si]
+                a.resp_view.clamp()
+            }
             pop_modal(a)
         } else {
             mline_action(a, m, act)
@@ -2973,6 +2997,22 @@ fn run_named_action(a: mut App, act: str) -> int {
     }
     if act == "import-curl" {
         push_modal(a, MCurl)
+        return ENone
+    }
+    if act == "export-curl" {
+        curl_export(a)
+        return ENone
+    }
+    if act == "export-grpcurl" {
+        grpcurl_export(a)
+        return ENone
+    }
+    if act == "body-ct" {
+        if a.kind == KHttp {
+            push_modal(a, MBodyCT)
+        } else {
+            a.toast(0, "Body content type applies to HTTP requests")
+        }
         return ENone
     }
     if act == "save-response" {

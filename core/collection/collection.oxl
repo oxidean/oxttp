@@ -2408,6 +2408,13 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
                 sp.err = errors.msg(dpe)
                 return sp
             }
+            // The credentialed retry appends Authorization after this
+            // plan's bad_wire sweep — CR/LF in the creds would splice
+            // into the retried head unchecked.
+            if bad_wire(du) || bad_wire(dp) {
+                sp.err = "auth.digest credentials contain CR/LF characters"
+                return sp
+            }
             sp.digest = new(PBasic{username: du, password: dp})
         }
     }
