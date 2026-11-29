@@ -232,11 +232,8 @@ fn grpc_open(a: mut App) {
     msg := ""
     if a.pending_preq != nil && a.pending_preq.grpc != nil {
         msg = a.pending_preq.grpc.message
-        if a.pending_preq.options != nil && a.pending_preq.options.substitute_body_variables {
-            es := a.env
-            if es == nil {
-                es = new(env.EnvSet)
-            }
+        if a.pending_preq.options == nil || a.pending_preq.options.substitute_body_variables {
+            es := collection.scoped_env(a.pending_preq, a.env)
             [m2, me] = env.substitute(msg, es, false)
             if me == nil {
                 msg = m2
@@ -345,12 +342,12 @@ fn stream_queue_draft(a: mut App) {
 // stream_toggle — the `stream` action (alt+j / palette rows): gRPC
 // opens or ends the send side; WebSocket disconnects (G5/W4).
 fn stream_toggle(a: mut App) -> int {
-    if !stream_kind(a.kind) {
-        a.degrade("stream applies to gRPC/WebSocket kinds")
-        return ENone
-    }
     if stream_live(a) {
         model.stream_end(a.stream)
+        return ENone
+    }
+    if !stream_kind(a.kind) {
+        a.degrade("stream applies to gRPC/WebSocket kinds")
         return ENone
     }
     if a.kind == KWs {

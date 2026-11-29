@@ -105,7 +105,7 @@ fn test_ws_worker_interrupted() {
     testing.expect(resp != nil, "resp arrived")
     titles := ww_titles(resp.events)
     testing.expect(find(titles, "WebSocket interrupted:") >= 0, "interrupted row: " + titles)
-    testing.expect_eq(sget(r.handle.state), model.STREAM_ENDED, "state ended")
+    testing.expect_eq(sget(r.handle.state), model.STREAM_INTERRUPTED, "state interrupted")
     f.l.close()
 }
 

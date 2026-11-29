@@ -629,9 +629,8 @@ fn test_ws_fragmentation() {
 }
 
 fn test_ws_protocol_errors() {
-    // invalid UTF-8 in a text frame → client protocol-fails; the
-    // std-verbatim close code is 1002 (upstream maps its own event
-    // code — a P6 runtime concern, not wire behavior).
+    // invalid UTF-8 in a text frame → client fails; spec W5/RFC 6455
+    // §7.2.2 pins close code 1007 (0x03ef) for type-inconsistent data.
     f := ws_start("M 1 1 ff80\nW")
     [r, de] = ws_dial(f.port, "", nil)
     testing.expect(de == nil, "dial: " + errstr(de))
@@ -640,7 +639,7 @@ fn test_ws_protocol_errors() {
     testing.expect(re != nil, "invalid UTF-8 errors")
     testing.expect(find(errors.msg(re), "UTF-8") >= 0, "utf8 named: " + errors.msg(re))
     dump := ws_wait(f)
-    testing.expect(find(dump, "F 8 1 1 2 03ea") >= 0, "1002 close sent: " + dump)
+    testing.expect(find(dump, "F 8 1 1 2 03ef") >= 0, "1007 close sent: " + dump)
     f.l.close()
     // masked server frame → protocol fail (S = literal bytes:
     // fin|text, masked|len1, 4-byte key, 1 masked payload byte)

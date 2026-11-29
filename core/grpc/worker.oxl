@@ -144,6 +144,9 @@ fn grpc_stream_main(call: own GRPCCall, reg: own proto.Registry, md: proto.FMeth
                 }
             }
             timeout(model.STREAM_POLL_MS) => {
+                // bounded per-tick drain — a flooding server must not
+                // starve the send/ctl arms of this select.
+                drained := 0
                 for !done {
                     [msg, re] = call.ReceiveMessage()
                     if re == nil {
@@ -160,6 +163,10 @@ fn grpc_stream_main(call: own GRPCCall, reg: own proto.Registry, md: proto.FMeth
                             call.Cancel()
                             call.status = mkstatus(1, "response truncated at 64.00 MB")
                             done = true
+                            break
+                        }
+                        drained = drained + 1
+                        if drained >= 64 {
                             break
                         }
                         continue

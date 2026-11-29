@@ -8,6 +8,7 @@ package main
 import "std/errors"
 import "std/os"
 import "std/net/tls"
+import "std/encoding/base64"
 import "std/encoding/json"
 import "github.com/oxidean/oxttp/core/capture"
 import "github.com/oxidean/oxttp/core/collection"
@@ -1943,6 +1944,9 @@ fn trunc_cols(s: str, max: int) -> str {
 
 fn msg_preview(ev: model.StreamEvent) -> str {
     body := ws_collapse(ev.body as str)
+    if ev.content_type == "application/octet-stream" {
+        body = base64.encode(ev.body)
+    }
     pick := ev.title
     if len(pick) == 0 {
         pick = body

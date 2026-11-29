@@ -8,6 +8,8 @@ import "std/errors"
 
 import "std/encoding/json"
 
+import "github.com/oxidean/oxttp/core/http"
+
 import "github.com/oxidean/oxttp/core/model"
 
 // StreamOpenResult is StreamOpen's return: the caller handle plus the
@@ -29,7 +31,7 @@ fn StreamOpen(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms:
         return bad, e
     }
     h := model.stream_handle_new()
-    spawn ws_stream_main(new(res.conn), res.header, res.protocol, timeout_ms, h.send_ch, h.ctl_ch, h.evt_ch, h.resp_ch, h.state, h.code)
+    spawn ws_stream_main(new(res.conn), res.header, h.send_ch, h.ctl_ch, h.evt_ch, h.resp_ch, h.state, h.code)
     return StreamOpenResult{handle: h, header: res.header, protocol: res.protocol}, nil
 }
 
@@ -141,7 +143,7 @@ fn ParseHeadHeaders(header: str) -> []model.Header {
 // the send arm, ctl drives END (bounded 1000 close) / CANCEL (abort),
 // and the tick drains inbound frames via poll_message until the
 // PollWire sentinel. Terminal rows are the upstream verbatim titles.
-fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, send_ch: chan own model.StreamItem, ctl_ch: chan, evt_ch: chan own model.StreamEvent, resp_ch: chan own model.Resp, state: shared, code: shared) {
+fn ws_stream_main(conn: own Conn, header: str, send_ch: chan own model.StreamItem, ctl_ch: chan, evt_ch: chan own model.StreamEvent, resp_ch: chan own model.Resp, state: shared, code: shared) {
     log := model.stream_log(evt_ch)
     sset(state, model.STREAM_OPEN)
     log.record(2, "WebSocket connected", nil, "", "", true)
@@ -160,17 +162,19 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
                     if e != nil {
                         stream_error = errors.msg(e)
                         interrupted = true
+                        conn.abort()
                         done = true
                     } else {
                         re := log.record(0, "", body, ws_ctype(body, bin), ws_frame_type(bin), true)
                         if re != nil {
                             stream_error = errors.msg(re)
                             interrupted = true
+                            conn.abort()
                             done = true
                         } else if it.last {
                             // send_last: the payload is on the wire — now
                             // take the same bounded 1000 close as ctl END.
-                            conn.set_deadline(now_ms() + 250)
+                            conn.set_deadline(250)
                             conn.close(1000, "")
                             ws_code = 1000
                             done = true
@@ -183,7 +187,7 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
                     // upstream escape path: normal 1000 close bounded by
                     // a 250ms deadline; the close status stays 1000
                     // however the handshake ends.
-                    conn.set_deadline(now_ms() + 250)
+                    conn.set_deadline(250)
                     conn.close(1000, "")
                     ws_code = 1000
                     done = true
@@ -222,8 +226,11 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
                     if http.IsPollErr(e) {
                         break
                     }
+                    // W7: abnormal closure without a close frame is 1006.
                     stream_error = errors.msg(e)
                     interrupted = true
+                    ws_code = 1006
+                    conn.abort()
                     done = true
                     break
                 }
@@ -245,7 +252,11 @@ fn ws_stream_main(conn: own Conn, header: str, protocol: str, budget_ms: int, se
         }
     }
     log.push_event(model.StreamEvent{at_ms: now_ms(), kind: kind, title: title, body: nil, content_type: "", event: "", id: ""})
-    sset(state, model.STREAM_ENDED)
+    if interrupted || len(stream_error) > 0 {
+        sset(state, model.STREAM_INTERRUPTED)
+    } else {
+        sset(state, model.STREAM_ENDED)
+    }
     resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: stream_error, trailers: nil, grpc_code: 0}
     hs := ParseHeadStatus(header)
     // W7: the exchange's status line is the close code/reason — the

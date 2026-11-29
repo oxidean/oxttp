@@ -311,6 +311,26 @@ fn g2_conn(c: net.Conn, script: str, cap: ref []str) {
             }
         }
     }
+    // trailing drain — the client still flushes WINDOW_UPDATE / RST /
+    // GOAWAY frames after END_STREAM, and close() with unread inbound
+    // bytes sends a TCP RST that can fail the client's final ack write
+    // mid-receive (observed as CANCELLED statuses on loaded runners).
+    // Drain to EOF, bounded at 1s.
+    set_rcvtimo(c.rawfd(), 1)
+    w2 := 0
+    for w2 < 64 {
+        w2 = w2 + 1
+        f := g2_next_frame(rw)
+        if f.header.kind < 0 {
+            break
+        }
+        if f.header.kind == 3 {
+            dump = dump + "rst\n"
+        }
+        if f.header.kind == 0 {
+            dump = dump + "D " + g2_hexstr(f.payload) + "\n"
+        }
+    }
     cap[0] = cap[0] + dump
 }
 

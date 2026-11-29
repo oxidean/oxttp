@@ -1626,7 +1626,11 @@ fn resp_json(req: ref model.Req, resp: model.Resp, rts: int) -> str {
     // contentType, receivedAt (unix ms — deviation 14).
     extra := ",\"reason\":" + jesc(resp.reason)
     if len(resp.version) > 0 {
-        extra = extra + ",\"proto\":" + jesc("HTTP/" + resp.version)
+        v := resp.version
+        if v != "WebSocket" {
+            v = "HTTP/" + v
+        }
+        extra = extra + ",\"proto\":" + jesc(v)
     }
     if len(ct) > 0 {
         extra = extra + ",\"contentType\":" + jesc(ct)
@@ -1696,8 +1700,9 @@ fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: re
                 ppaths = preq.grpc.proto.import_paths
             }
         }
-        if len(msg) > 0 && preq.options != nil && preq.options.substitute_body_variables {
-            [m2, me] = env.substitute(msg, es, false)
+        if len(msg) > 0 && (preq.options == nil || preq.options.substitute_body_variables) {
+            se := collection.scoped_env(preq, es)
+            [m2, me] = env.substitute(msg, se, false)
             if me == nil {
                 msg = m2
             }
@@ -1733,8 +1738,9 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
         msg = preq.websocket.message
         bin = preq.websocket.binary
     }
-    if len(msg) > 0 && preq.options != nil && preq.options.substitute_body_variables {
-        [m2, me] = env.substitute(msg, es, false)
+    if len(msg) > 0 && (preq.options == nil || preq.options.substitute_body_variables) {
+        se := collection.scoped_env(preq, es)
+        [m2, me] = env.substitute(msg, se, false)
         if me == nil {
             msg = m2
         }
@@ -1751,16 +1757,14 @@ fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet)
                 model.stream_cancel(r.handle)
                 return bad, errors.new("websocket: binary message is not valid base64")
             }
-            sent = model.stream_send_last(r.handle, bb, true)
+            sent = model.stream_send(r.handle, bb, true)
         } else {
-            sent = model.stream_send_last(r.handle, msg as []byte, false)
+            sent = model.stream_send(r.handle, msg as []byte, false)
         }
         if !sent {
             model.stream_cancel(r.handle)
             return bad, errors.new("websocket: send queue rejected the message")
         }
-    } else {
-        model.stream_end(r.handle)
     }
     rch := r.handle.resp_ch
     out := new(model.Resp)

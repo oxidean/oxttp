@@ -20,7 +20,7 @@ struct Stream {
 }
 
 fn stream_new(open: bool) -> own Stream {
-    return new(Stream{queue: nil, refusal: "", open: open, ended: false, wake: mkchan()})
+    return new(Stream{queue: nil, refusal: "", open: open, ended: false, wake: mkchan(1)})
 }
 
 // send_text parses protojson into the send queue. The first refusal

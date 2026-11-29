@@ -688,8 +688,13 @@ fn enc_field(r: ref Registry, m: FMessage, ff: FField, j: ref json.Json) -> [[]b
                 return nil, errors.new("protojson: expected object for map " + ff.name)
             }
             em := r.messages[ei]
-            kf := em.fields[em.find_field_by_number(1)]
-            vf := em.fields[em.find_field_by_number(2)]
+            ki1 := em.find_field_by_number(1)
+            vi1 := em.find_field_by_number(2)
+            if ki1 < 0 || vi1 < 0 {
+                return nil, errors.new("protojson: malformed map_entry " + ff.type_name)
+            }
+            kf := em.fields[ki1]
+            vf := em.fields[vi1]
             mem := j.child
             for mem != nil {
                 // entry: key field 1, value field 2
@@ -1075,6 +1080,29 @@ fn enc_wkt_any(r: ref Registry, j: ref json.Json) -> [[]byte, err] {
     }
     // encode the remaining members against the embedded message
     m := r.messages[mi]
+    wk := wkt_kind(m.name)
+    if len(wk) > 0 {
+        // WKT embedding: {"@type": u, "value": <wkt json>}
+        mem = j.child
+        for mem != nil {
+            if mem.key == "value" {
+                [eb, be] = enc_wkt(r, wk, mem)
+                if be != nil {
+                    return nil, be
+                }
+                let out2: []byte = nil
+                out2 = catbytes(out2, varint_bytes(10))
+                out2 = catbytes(out2, varint_bytes(len(typeurl)))
+                out2 = catbytes(out2, typeurl as []byte)
+                out2 = catbytes(out2, varint_bytes(18))
+                out2 = catbytes(out2, varint_bytes(len(eb)))
+                out2 = catbytes(out2, eb)
+                return out2, nil
+            }
+            mem = mem.next
+        }
+        return nil, errors.new("protojson: Any of " + m.name + " missing \"value\"")
+    }
     let emb: []byte = nil
     mem = j.child
     for mem != nil {
@@ -1278,8 +1306,13 @@ fn dec_message_json(r: ref Registry, m: FMessage, data: []byte) -> [own json.Jso
             mei := r.find_message_index(ff.type_name)
             if ff.ftype == TYPE_MESSAGE && mei >= 0 && r.messages[mei].map_entry {
                 em := r.messages[mei]
-                kf := em.fields[em.find_field_by_number(1)]
-                vf := em.fields[em.find_field_by_number(2)]
+                ki2 := em.find_field_by_number(1)
+                vi2 := em.find_field_by_number(2)
+                if ki2 < 0 || vi2 < 0 {
+                    return json.jnull(), errors.new("protojson: malformed map_entry " + ff.type_name)
+                }
+                kf := em.fields[ki2]
+                vf := em.fields[vi2]
                 mo := json.jobj()
                 h := 0
                 for h < len(hits) {
@@ -1349,7 +1382,8 @@ fn dec_message_json(r: ref Registry, m: FMessage, data: []byte) -> [own json.Jso
             }
             json.jadd(obj, ff.json_name, json.jarrb_arr(arr))
         } else {
-            [vj, ve] = dec_value_json(r, ff, hits[0])
+            // singular fields are last-one-wins on the wire.
+            [vj, ve] = dec_value_json(r, ff, hits[len(hits) - 1])
             if ve != nil {
                 return json.jnull(), ve
             }
@@ -1595,6 +1629,11 @@ fn dec_wkt_any(r: ref Registry, data: []byte) -> [own json.Json, err] {
     [emb, ee] = dec_message_json(r, r.messages[mi], vf.data)
     if ee != nil {
         return json.jnull(), ee
+    }
+    if len(wkt_kind(r.messages[mi].name)) > 0 {
+        // WKT embedding carries its custom shape under "value".
+        json.jadd(obj, "value", emb)
+        return obj, nil
     }
     // merge the embedded members beside @type
     mem := emb.child

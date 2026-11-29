@@ -286,6 +286,9 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.proto_files = copy_kv(d.proto_files)
     a.proto_paths = copy_kv(d.proto_paths)
     a.ws_binary = d.ws_binary
+    if a.stream != nil && a.stream != d.stream {
+        model.stream_cancel(a.stream)
+    }
     a.stream = d.stream
     a.stream_kind = d.stream_kind
     a.proto_sel = 0

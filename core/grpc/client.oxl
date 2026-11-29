@@ -631,7 +631,7 @@ fn details_json(call: ref GRPCCall, r: ref proto.Registry) -> own json.Json {
                     m := emb.child
                     for m != nil {
                         nx := m.next
-                        json.jadd(obj, m.key, m)
+                        json.jadd(obj, m.key, json.jclone(m))
                         m = nx
                     }
                 }
