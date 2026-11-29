@@ -1279,7 +1279,7 @@ fn code_name(c: int) -> str {
         return "pgup"
     }
     if c == term.KeyPgDown {
-        return "pgdn"
+        return "pgdown"
     }
     if c >= term.KeyF1 {
         return "f" + itoa(c - term.KeyF1 + 1)

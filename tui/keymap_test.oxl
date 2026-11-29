@@ -9,17 +9,6 @@ import "std/testing"
 import "github.com/oxidean/oxttp/core/term"
 
 
-fn kev(ch: str, ctrl: bool, alt: bool, shift: bool) -> term.KeyEvent {
-    return term.KeyEvent{key: term.Key.Rune{ch: ch}, ctrl: ctrl, alt: alt, shift: shift, meta: false, sup: false}
-}
-
-fn knamed(code: int) -> term.KeyEvent {
-    return term.KeyEvent{key: term.Key.Named{code: code}, ctrl: false, alt: false, shift: false, meta: false, sup: false}
-}
-
-fn knamed_mod(code: int, ctrl: bool, alt: bool, shift: bool) -> term.KeyEvent {
-    return term.KeyEvent{key: term.Key.Named{code: code}, ctrl: ctrl, alt: alt, shift: shift, meta: false, sup: false}
-}
 
 fn test_parse_key() {
     [p, e] = parse_key("ctrl+j")

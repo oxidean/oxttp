@@ -717,7 +717,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0
@@ -1127,7 +1127,20 @@ fn test_curlx_scroll_bound_and_hscroll() {
     scr := term.new_ansi(80, 12)
     render(a, scr, "v")
     testing.expect_eq(a.curlx_vis, 4, "vis tracks the shrunken dialog")
+    testing.expect_eq(count_lines(a.curlx_text), 21, "fixture line count")
+    testing.expect_eq(top_modal(a), MCurlX, "curlx modal still on top")
+    bs := modal_bindings(a, MCurlX)
+    hit := ""
+    i = 0
+    for i < len(bs) {
+        if pat_match(bs[i].pat, knamed(term.KeyPgDown)) {
+            hit = bs[i].action
+        }
+        i = i + 1
+    }
+    testing.expect_streq(hit, "cxurl-pgdn", "pgdn resolves to cxurl-pgdn")
     dispatch(a, knamed(term.KeyPgDown))
+    testing.expect_eq(a.curlx_top, 10, "first pgdn scrolls one page")
     dispatch(a, knamed(term.KeyPgDown))
     testing.expect_eq(a.curlx_top, count_lines(a.curlx_text) - 4, "top bound uses real vis not 10")
 }
