@@ -3,7 +3,7 @@
 Definition: IN-0006 option A. Status values: `done` | `next` |
 `post` | `oxl-blocked` (cite issue).
 
-Updated: 2026-11-27 · pin oxl 0.26.0
+Updated: 2026-11-29 · pin oxl 0.26.0
 
 ## xh (`docs/corpus/corpus-xh.md`)
 
@@ -37,19 +37,25 @@ Updated: 2026-11-27 · pin oxl 0.26.0
 
 | Section | Status | Notes |
 |---|---|---|
-| §1 CLI flags / locate/version | `next` | S11 |
-| §1 import / run / remote | `post` | M4 |
-| §2 Config 40 keys | `next` | S11 |
+| §1 CLI flags / locate/version | `done` | WI-0015 S11: all 13 flags + 5 subcommands + launch env vars; `POSTING_INSTANCE` intentionally inert |
+| §1 import / run | `done` | WI-0019 M4c: import engines (Posting/Postman+env/Bruno/OpenAPI/curl), headless `run` w/ env layering, captures, `--json` |
+| §1/§8.3 remote | `oxl-blocked` | ADR-0066: flag grammar + `skill` + `list` surfaces work; UDS transport degrades — [oxidean/oxl#236](https://github.com/oxidean/oxl/issues/236), tracking [oxttp#36](https://github.com/oxidean/oxttp/issues/36) |
+| §2 Config 40 keys | `done` | WI-0015 S11: 40 leaf fields env-layered; honest degrades `watch_*`, `use_host_environment` ([oxidean/oxl#238](https://github.com/oxidean/oxl/issues/238)), `remote_control` |
 | §3 Keymap ~114 | `done` | S9: 164 bound actions / 277 rows, layered dispatch; degrades toasted |
-| §4 Screens / panels | `next`/`partial` | S9 shell+panes+modals render; widget depths land S10 |
+| §4 Screens / panels | `partial` | S9/S10 shell+panes+modals deep-implemented; residuals: image preview, JSON tree, multipart/form editors, autocompletion — [oxttp#30](https://github.com/oxidean/oxttp/issues/30); ctrl+z suspend — [oxttp#31](https://github.com/oxidean/oxttp/issues/31) |
+| §4.7 body content-type selector | `done` | WI-0023: JSON/Text/XML/HTML menu on raw-body editor; sets `a.body_ct` + outgoing Content-Type |
+| §4.9 sidebar open/preview styling | `done` | WI-0023: focused-open bold, other opens dotted, preview italic |
+| §4.14 response body search | `done` | WI-0023: `ctrl+f`/`/` input, Enter commits, `n`/`N` wrap, escape clears |
 | §5 `.posting.yaml` collections | `done` | S10: yaml subset + decode/encode/scan; TUI browse/open/dup/delete/save |
-| §6 Environments / captures | `done`/`partial` | S10: env files+layers+switching+substitution; environments.json S11; captures M4 |
+| §5.2/§7.1 digest auth | `done` | WI-0023: shared RFC-2617 helper + `SendPlan.digest` + `send_authed` 401-retry (once, same-origin, Cookie-verbatim) in TUI + run; MD5/`qop=auth` only, others reject verbatim |
+| §6 Environments / captures | `done` | S10 env files+layers+substitution; WI-0015 environments.json load/recall/save under lock; WI-0018 JSONPath captures |
 | §7.1 HTTP(+TLS) send | `done` | S10 TUI send via existing H1+TLS path (HTTPS included); WI-0017: `options.proxy_url`→`all:`-scoped proxies + env HTTP(S)_PROXY/NO_PROXY capture under Go httpproxy semantics (CGI guard) in plan_req, both interactive and `run`; DevD — only `http` proxy URLs transport-implemented, `https`/`socks5` proxy schemes error unsupported |
 | §7.1 client certs | `done` | WI-0017: `ssl.certificate_path`/`key_file`/`ca_bundle` fold at send time (interactive + run); DevDs — `ssl.password` undecryptable in oxl 0.26.0 (explicit warning), client certs TLS1.3-only (TLS1.2 negotiation warns, empty cert list) |
 | §7.2 GraphQL | `done` | M4d: kind lowering + TUI editors; ADR-0054/0055 |
 | §7.3 gRPC | `done`/`oxl-blocked` | WI-0021 M4e: owned h2 conn + proto/protojson + reflection + 4 stream shapes, TUI + run + grpcurl export; D1 .proto source → protoc workaround; D2 unix/IPv6 targets rejected — [oxidean/oxl#236](https://github.com/oxidean/oxl/issues/236); D3 ~60 KiB outbound/call — [oxidean/oxl#237](https://github.com/oxidean/oxl/issues/237); D6 compression/gRPC-Web/proxies/reuse = corpus exclusions |
 | §7.4 WebSocket | `done` | WI-0021 M4e: handshake+frame+conn + interactive worker, draft send (1 MiB bound pre-decode), proxy per W2, W9 transcript JSON; non-101 → HTTP-flavored resp |
 | §7.5 SSE | `done` | M4d: buffered receive + Messages tab; ADR-0054/0055 |
-| §7.6 OAuth2 | `post` | M4 |
-| §8 Themes / import / remote / tools | `post` | M4 |
+| §7.6 OAuth2 | `done` | WI-0022 M4f: authorization-code flow, PKCE, token store, TUI + run paths |
+| §7.7 curl export | `done` | WI-0023: palette `export-curl` on http kinds — `curl_export_extra_args`, `--data-binary @abs` file bodies; clipboard half degraded ([oxidean/oxl#239](https://github.com/oxidean/oxl/issues/239)) |
+| §8.1/8.2/8.4 themes / import / tools | `done` | WI-0019 M4c: 37 builtin themes, pickers, f3/f4 externals; import covered under §1 |
 | S8 terminal driver | `done` | ADR-0027 AnsiScreen Session |
