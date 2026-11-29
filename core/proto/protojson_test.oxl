@@ -1,0 +1,246 @@
+package proto
+
+// protojson golden tests (WI-0021 P1, acceptance A2): wire vectors and
+// protojson reference output captured at author time from python
+// protobuf 7.x against the kitchen-sink schema — the committed fixture
+// diff the spec's gate calls for.
+import "std/testing"
+
+import "std/encoding/json"
+
+// golden_wire is the python-protobuf serialization of the fixture
+// message (scalars, repeated, maps, oneof, nested, enums, WKTs).
+fn golden_wire() -> str {
+    return "08d6ffffffffffffffff0110818080808080808080011880d0acf30e20ffffffffffffffffff01280d30103d" +
+        "b257870241efbeadde000000004dfdffffff51fcffffffffffffff5d0000c03f610000000000000a406801" +
+        "720668c3a96c6c6f7a040001feff8001028a010d01feffffffffffffffff01ac0292010161920101629a01" +
+        "050a017810059a010f0a02797910faffffffffffffffff01a2010908071205736576656eaa01080a046465" +
+        "65701002b201050a036f6e65ba01067069636b6564d00163da010c08a8c6d0af061080cab5ee01e2010808" +
+        "011081cab5ee01ea0102081ff201340a0e0a0161120911000000000000f03f0a110a0163120c2a0a0a080a" +
+        "016412031a01780a0f0a0162120a32080a0220010a020800fa01400a34747970652e676f6f676c65617069" +
+        "732e636f6d2f6f787474702e746573742e76312e4b69746368656e53696e6b2e4e657374656412080a0464" +
+        "6565701002"
+}
+
+fn jhas(j: ref json.Json, key: str) -> bool {
+    m := j.child
+    for m != nil {
+        if m.key == key {
+            return true
+        }
+        m = m.next
+    }
+    return false
+}
+
+fn test_unmarshal_scalars_exact() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"i32\":150,\"text\":\"hi\"}")
+    testing.expect(e == nil, "unmarshal err")
+    testing.expect_streq(hexenc(b), "08960172026869", "scalar wire hex")
+}
+
+fn test_unmarshal_lanes() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    // bool field 13: tag 68 01; enum by name field 16: tag 80 01 val 02
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"flag\":true,\"colour\":\"GREEN\"}")
+    testing.expect(e == nil, "unmarshal err")
+    testing.expect_streq(hexenc(b), "6801800102", "bool+enum hex")
+    // enum by number lands the same
+    [b2, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"flag\":true,\"colour\":2}")
+    testing.expect(e2 == nil, "unmarshal err2")
+    testing.expect_streq(hexenc(b2), "6801800102", "enum number hex")
+    // sint32 zigzag: -7 → 13; field5 tag 28 → 280d
+    [b3, e3] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"s32\":-7}")
+    testing.expect(e3 == nil, "zz err")
+    testing.expect_streq(hexenc(b3), "280d", "zigzag hex")
+    // bytes base64: AAH+/w== → 00 01 fe ff; field15 tag 7a len 4
+    [b4, e4] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"blob\":\"AAH+/w==\"}")
+    testing.expect(e4 == nil, "b64 err")
+    testing.expect_streq(hexenc(b4), "7a040001feff", "bytes hex")
+    // int64 as string accepted (protojson rule)
+    [b5, e5] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"i64\":\"-9223372036854775807\"}")
+    testing.expect(e5 == nil, "i64 err")
+    testing.expect_streq(hexenc(b5), "1081808080808080808001", "i64 negative hex")
+}
+
+fn test_unmarshal_repeated_packed() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"nums\":[1,2,300]}")
+    testing.expect(e == nil, "unmarshal err")
+    // field 17 packed: tag 8a 01 len 5 payload 01 02 ac 02
+    testing.expect_streq(hexenc(b), "8a01040102ac02", "packed hex")
+    // strings are never packed
+    [b2, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"words\":[\"a\",\"b\"]}")
+    testing.expect(e2 == nil, "unmarshal err2")
+    testing.expect_streq(hexenc(b2), "9201016192010162", "words hex")
+}
+
+fn test_unmarshal_map() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"counts\":{\"x\":5}}")
+    testing.expect(e == nil, "map err")
+    // field 19 entry: key field1 "x", value field2 5
+    testing.expect_streq(hexenc(b), "9a01050a01781005", "map entry hex")
+    // int-keyed map: key string "7" parses to int32 7
+    [b2, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"labels\":{\"7\":\"seven\"}}")
+    testing.expect(e2 == nil, "map err2")
+    testing.expect_streq(hexenc(b2), "a2010908071205736576656e", "int key map hex")
+}
+
+fn test_unmarshal_wkt() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"ts\":\"2024-03-15T10:30:00.500Z\"}")
+    testing.expect(e == nil, "ts err")
+    testing.expect_streq(hexenc(b), "da010c08a8c6d0af061080cab5ee01", "timestamp hex")
+    [b2, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"dur\":\"1.500000001s\"}")
+    testing.expect(e2 == nil, "dur err")
+    testing.expect_streq(hexenc(b2), "e2010808011081cab5ee01", "duration hex")
+    // wrapper: bare scalar
+    [b3, e3] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"wrapped\":31}")
+    testing.expect(e3 == nil, "wrap err")
+    testing.expect_streq(hexenc(b3), "ea0102081f", "wrapper hex")
+}
+
+fn test_unmarshal_errors() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [_b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"nosuch\":1}")
+    testing.expect(e != nil, "unknown field rejected")
+    [_b2, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{bad json")
+    testing.expect(e2 != nil, "malformed rejected")
+    [_b3, e3] = UnmarshalJson(r, "oxttp.test.v1.Missing", "{}")
+    testing.expect(e3 != nil, "unknown type rejected")
+}
+
+fn test_marshal_blank_defaults() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    let empty: []byte = nil
+    [js, e] = MarshalJson(r, "oxttp.test.v1.KitchenSink", empty)
+    testing.expect(e == nil, "marshal err")
+    j := json.jparse(js)
+    testing.expect(j.kind == 4, "blank is object")
+    // EmitDefaultValues: scalars/repeated/maps present, presence-having absent
+    testing.expect(jhas(j, "i32"), "i32 present")
+    testing.expect(jhas(j, "counts"), "counts present")
+    testing.expect(jhas(j, "nesteds"), "nesteds present")
+    testing.expect(jhas(j, "colour"), "colour present")
+    testing.expect(!jhas(j, "nested"), "nested absent")
+    testing.expect(!jhas(j, "maybe"), "maybe absent (proto3 optional)")
+    testing.expect(!jhas(j, "pickText"), "pickText absent (oneof)")
+    testing.expect(!jhas(j, "ts"), "ts absent (message)")
+    i32v := json.jget(j, "i32")
+    testing.expect(i32v.kind == 2 && i32v.i == 0, "i32 zero")
+    i64v := json.jget(j, "i64")
+    testing.expect(i64v.kind == 3 && i64v.s == "0", "i64 string zero")
+    colv := json.jget(j, "colour")
+    testing.expect(colv.kind == 3, "colour string")
+    testing.expect_streq(colv.s, "COLOUR_UNSPECIFIED", "enum zero name")
+}
+
+fn test_marshal_golden_wire() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [js, e] = MarshalJson(r, "oxttp.test.v1.KitchenSink", hxb(golden_wire()))
+    testing.expect(e == nil, "marshal err")
+    j := json.jparse(js)
+    testing.expect(j.kind == 4, "obj")
+    v := json.jget(j, "i32")
+    testing.expect(v.i == 0 - 42, "i32 value")
+    v64 := json.jget(j, "i64")
+    testing.expect_streq(v64.s, "-9223372036854775807", "i64 quoted")
+    u64v := json.jget(j, "u64")
+    testing.expect_streq(u64v.s, "18446744073709551615", "u64 unsigned quoted")
+    fl := json.jget(j, "flag")
+    testing.expect(fl.kind == 1 && fl.b, "flag true")
+    tx := json.jget(j, "text")
+    testing.expect_streq(tx.s, "héllo", "utf8 text")
+    bl := json.jget(j, "blob")
+    testing.expect_streq(bl.s, "AAH+/w==", "blob base64")
+    co := json.jget(j, "colour")
+    testing.expect_streq(co.s, "GREEN", "enum name")
+    ts := json.jget(j, "ts")
+    testing.expect_streq(ts.s, "2024-03-15T10:30:00.500Z", "timestamp rfc3339")
+    du := json.jget(j, "dur")
+    testing.expect_streq(du.s, "1.500000001s", "duration")
+    wr := json.jget(j, "wrapped")
+    testing.expect(wr.i == 31, "wrapper bare")
+    pt := json.jget(j, "pickText")
+    testing.expect_streq(pt.s, "picked", "oneof present")
+    mb := json.jget(j, "maybe")
+    testing.expect(mb.i == 99, "proto3 optional present")
+    // nested message member
+    nm := json.jget(j, "nested")
+    testing.expect(nm.kind == 4, "nested object")
+    inn := json.jget(nm, "inner")
+    testing.expect_streq(inn.s, "deep", "nested inner")
+    // any carries @type + merged members
+    an := json.jget(j, "anything")
+    at := json.jget(an, "@type")
+    testing.expect_streq(at.s, "type.googleapis.com/oxttp.test.v1.KitchenSink.Nested", "any typeurl")
+    ai := json.jget(an, "inner")
+    testing.expect_streq(ai.s, "deep", "any inner merged")
+    // struct
+    ob := json.jget(j, "obj")
+    oa := json.jget(ob, "a")
+    testing.expect(oa.kind == 2 || oa.kind == 6, "struct number")
+    testing.expect(jhas(ob, "b") && jhas(ob, "c"), "struct keys")
+}
+
+fn test_roundtrip_fixpoint() {
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [js, e] = MarshalJson(r, "oxttp.test.v1.KitchenSink", hxb(golden_wire()))
+    testing.expect(e == nil, "marshal err")
+    [b, e2] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", js)
+    testing.expect(e2 == nil, "re-unmarshal err")
+    [js2, e3] = MarshalJson(r, "oxttp.test.v1.KitchenSink", b)
+    testing.expect(e3 == nil, "re-marshal err")
+    testing.expect_streq(js2, js, "round trip fixpoint")
+}
+
+fn test_ieee_bits() {
+    // 1.5 = 0x3ff8000000000000, 3.25 = 0x400a000000000000
+    testing.expect_eq(f64_to_bits(1.5), 4609434218613702656, "f64 1.5 bits")
+    testing.expect_eq(f64_to_bits(3.25), 4614500768194494464, "f64 3.25 bits")
+    testing.expect(bits_to_f64(4609434218613702656) == 1.5, "f64 roundtrip")
+    testing.expect(bits_to_f64(0) == 0.0, "f64 zero")
+    testing.expect_eq(f32_to_bits(1.5), 1069547520, "f32 1.5 bits")
+    testing.expect(bits_to_f32(1069547520) == 1.5, "f32 roundtrip")
+    // f64 wire lane: double field 12 fixed64 3.25 → 61 0000000000000a40
+    [r, e0] = kitchen_registry()
+    testing.expect(e0 == nil, "registry")
+    [b, e] = UnmarshalJson(r, "oxttp.test.v1.KitchenSink", "{\"dbl\":3.25,\"flt\":1.5}")
+    testing.expect(e == nil, "float unmarshal")
+    testing.expect_streq(hexenc(b), "5d0000c03f610000000000000a40", "float wire hex")
+}
+
+fn test_rfc3339() {
+    [tp, e] = parse_rfc3339("2024-03-15T10:30:00.500Z")
+    testing.expect(e == nil, "parse err")
+    testing.expect_eq(tp.seconds, 1710498600, "epoch seconds")
+    testing.expect_eq(tp.nanos, 500000000, "nanos")
+    testing.expect_streq(format_rfc3339(1710498600, 500000000), "2024-03-15T10:30:00.500Z", "format roundtrip")
+    testing.expect_streq(format_rfc3339(0, 0), "1970-01-01T00:00:00Z", "epoch format")
+    // offset zones convert
+    [tp2, e2] = parse_rfc3339("2024-03-15T12:30:00+02:00")
+    testing.expect(e2 == nil, "offset err")
+    testing.expect_eq(tp2.seconds, 1710498600, "offset normalizes")
+    // pre-epoch dates
+    [tp3, e3] = parse_rfc3339("1900-01-01T00:00:00Z")
+    testing.expect(e3 == nil, "pre-epoch err")
+    testing.expect_eq(tp3.seconds, 0 - 2208988800, "pre-epoch seconds")
+}
+
+fn test_uitoa() {
+    testing.expect_streq(uitoa(0 - 1), "18446744073709551615", "u64 max")
+    testing.expect_streq(uitoa(0 - 9223372036854775807 - 1), "9223372036854775808", "2^63")
+    testing.expect_streq(uitoa(42), "42", "small")
+    testing.expect_streq(uitoa(0), "0", "zero")
+}

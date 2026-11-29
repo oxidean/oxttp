@@ -16,9 +16,9 @@ import "std/os"
 
 import "std/errors"
 
-import "std/time"
-
 import "github.com/oxidean/oxttp/core/config"
+
+import "github.com/oxidean/oxttp/core/model"
 
 import "github.com/oxidean/oxttp/core/term"
 
@@ -34,6 +34,61 @@ fn emit_file(f: os.File, s: str) {
     [n, we] = f.write(b)
     if we != nil || n < len(b) {
         os.quit(1)
+    }
+}
+
+// InChunk is one stdin read handed from the feeder task to the event
+// loop — data empty signals EOF.
+struct InChunk { data: []byte }
+
+// stdin_feed parks on stdin so the event loop can wake for stream
+// worker output between keypresses (WI-0021 S2).
+fn stdin_feed(stdin: os.File, ch: chan own InChunk) {
+    buf := mkslice(byte, 256)
+    for true {
+        [n, re] = stdin.read(buf)
+        if n <= 0 {
+            send(ch, new(InChunk{data: mkslice(byte, 0)}))
+            return
+        }
+        d := mkslice(byte, n)
+        i := 0
+        for i < n {
+            d[i] = buf[i]
+            i = i + 1
+        }
+        send(ch, new(InChunk{data: d}))
+    }
+}
+
+// pump_input feeds one stdin chunk through the decoder and dispatches
+// the decoded events — the ESend/EExt mid-loop effects included.
+fn pump_input(a: mut App, sess: mut term.Session, dec: mut term.Decoder, ver: str, data: []byte) {
+    evs := dec.feed(data)
+    i := 0
+    for i < len(evs) {
+        fx := dispatch(a, evs[i])
+        if fx == EQuit {
+            a.quit = true
+        }
+        if fx == ESend {
+            // paint a "Sending…" frame before the send blocks —
+            // exec_send installs the response or the error text.
+            // A failed present must not swallow the send: the
+            // response still installs (and jars/history record)
+            // for the next successful frame.
+            a.sending = true
+            render(a, sess.scr, ver)
+            sess.scr.present()
+            exec_send(a)
+            a.sending = false
+        }
+        if fx == EExt {
+            // f3/f4 external pager/editor: suspend → sh -c →
+            // resume; run_ext toasts non-zero exits.
+            run_ext(a, sess)
+        }
+        i = i + 1
     }
 }
 
@@ -81,7 +136,8 @@ fn main() {
     load_collection(a)
     dec := term.new_decoder()
     stdin := os.stdin()
-    buf := mkslice(byte, 256)
+    in_ch := mkchan(InChunk, 64)
+    spawn stdin_feed(stdin, in_ch)
     render(a, sess.scr, ver)
     pe := sess.scr.present()
     if pe != nil {
@@ -98,56 +154,69 @@ fn main() {
                 break
             }
         }
-        [n, re] = stdin.read(buf)
-        if n > 0 {
-            evs := dec.feed(buf[0:n])
-            i := 0
-            for i < len(evs) {
-                fx := dispatch(a, evs[i])
-                if fx == EQuit {
-                    a.quit = true
+        if a.stream != nil {
+            // Live stream (S2): tick on the poll cadence — the worker's
+            // events and terminal response drain between keypresses.
+            // Suspend-capable calls stay out of the select arms (arms
+            // are non-suspending closures); the flags drive the work
+            // after the select returns.
+            idata := mkslice(byte, 0)
+            got_in := false
+            select {
+                c := recv(in_ch) => {
+                    if c == nil || len(c.data) == 0 {
+                        a.quit = true
+                    } else {
+                        idata = c.data
+                        got_in = true
+                    }
                 }
-                if fx == ESend {
-                    // paint a "Sending…" frame before the send blocks —
-                    // exec_send installs the response or the error text.
-                    // A failed present must not swallow the send: the
-                    // response still installs (and jars/history record)
-                    // for the next successful frame.
-                    a.sending = true
-                    render(a, sess.scr, ver)
-                    sess.scr.present()
-                    exec_send(a)
-                    a.sending = false
-                }
-                if fx == EExt {
-                    // f3/f4 external pager/editor: suspend → sh -c →
-                    // resume; run_ext toasts non-zero exits.
-                    run_ext(a, sess)
-                }
-                i = i + 1
+                timeout(model.STREAM_POLL_MS) => { }
             }
-            render(a, sess.scr, ver)
-            pe2 := sess.scr.present()
-            if pe2 != nil {
+            if a.quit {
                 break
             }
-            // consume a queued text-screenshot (corpus §1.6): write the
-            // just-presented frame, toast only on the outcome.
-            if a.want_shot {
-                a.want_shot = false
-                we := write_screenshot(sess.scr, "posting-screenshot.txt")
-                if we != nil {
-                    a.toast(2, "screenshot failed: " + errors.msg(we))
-                } else {
-                    a.toast(1, "screenshot → posting-screenshot.txt")
+            if got_in {
+                pump_input(a, sess, dec, ver, idata)
+            }
+            if got_in || drain_stream(a) {
+                render(a, sess.scr, ver)
+                pe3 := sess.scr.present()
+                if pe3 != nil {
+                    break
+                }
+                if a.want_shot {
+                    a.want_shot = false
+                    we := write_screenshot(sess.scr, "posting-screenshot.txt")
+                    if we != nil {
+                        a.toast(2, "screenshot failed: " + errors.msg(we))
+                    } else {
+                        a.toast(1, "screenshot → posting-screenshot.txt")
+                    }
                 }
             }
+            continue
         }
-        if re != nil && n <= 0 {
+        c := recv(in_ch)
+        if c == nil || len(c.data) == 0 {
             break
         }
-        if n <= 0 {
-            time.sleep_ms(10)
+        pump_input(a, sess, dec, ver, c.data)
+        render(a, sess.scr, ver)
+        pe2 := sess.scr.present()
+        if pe2 != nil {
+            break
+        }
+        // consume a queued text-screenshot (corpus §1.6): write the
+        // just-presented frame, toast only on the outcome.
+        if a.want_shot {
+            a.want_shot = false
+            we := write_screenshot(sess.scr, "posting-screenshot.txt")
+            if we != nil {
+                a.toast(2, "screenshot failed: " + errors.msg(we))
+            } else {
+                a.toast(1, "screenshot → posting-screenshot.txt")
+            }
         }
     }
 }

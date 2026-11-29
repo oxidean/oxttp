@@ -1,0 +1,542 @@
+package main
+
+// Stream exchange plumbing (WI-0021 P7 — corpus §7.3/§7.4, spec
+// G5/W3/W4/T2). Each draft tab can hold one model.StreamHandle; the
+// render loop drains its event channel non-blockingly into the
+// Messages tab, and the worker's terminal Resp installs like any
+// other response.
+import "std/errors"
+
+import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/collection"
+
+import "github.com/oxidean/oxttp/core/env"
+
+import "github.com/oxidean/oxttp/core/grpc"
+
+import "github.com/oxidean/oxttp/core/http"
+
+import "github.com/oxidean/oxttp/core/model"
+
+import "github.com/oxidean/oxttp/core/oauth"
+
+import "github.com/oxidean/oxttp/core/websocket"
+
+fn stream_kind(k: int) -> bool {
+    return k == KGrpc || k == KWs
+}
+
+fn stream_live(a: ref App) -> bool {
+    return a.stream != nil && sget(a.stream.state) < model.STREAM_ENDED
+}
+
+// stream_title — the pane title while a stream is open or has just
+// ended. Upstream shows stream state chrome; the exact widget isn't
+// pinned in the corpus so the state rides the title (deviation note).
+fn stream_title(a: ref App) -> str {
+    t := "response"
+    if a.stream_kind == KGrpc {
+        t = "response · grpc"
+    } else {
+        t = "response · websocket"
+    }
+    if stream_live(a) {
+        t = t + " · stream open"
+    }
+    return t
+}
+
+// begin_stream_send — send-request for stream kinds (W3/G5). An open
+// stream returns ESend so exec_stream_send queues the live draft; a
+// closed one plans like an http send (header/auth/cookie/options
+// materialization + the gRPC field rejection ride plan_stream).
+fn begin_stream_send(a: mut App) -> int {
+    if stream_live(a) {
+        return ESend
+    }
+    a.pending_preq = draft_to_request(a)
+    a.pending_name = a.tabs[a.cur_tab].title
+    es := a.env
+    if es == nil {
+        es = new(env.EnvSet)
+    }
+    let jar: []str = nil
+    if a.kind == KWs {
+        // jar cookies scope to the resolved origin (W2 attach_cookies).
+        [u0, ue0] = collection.subst_url(a.pending_preq.url, es)
+        if ue0 == nil {
+            u2 := u0
+            if find(u2, "://") < 0 {
+                u2 = "ws://" + u2
+            }
+            jar = jar_for(a, jar_origin(u2))
+        }
+    }
+    sp := collection.plan_stream(a.pending_preq, es, jar, a.coll_dir)
+    wi := 0
+    for wi < len(sp.warns) {
+        a.toast(0, sp.warns[wi])
+        wi = wi + 1
+    }
+    if len(sp.err) > 0 {
+        a.toast(2, "send: " + sp.err)
+        a.pending_preq = nil
+        return ENone
+    }
+    a.pending = sp.req
+    a.pending_oauth = sp.oauth
+    if !fold_ssl(a) {
+        return ENone
+    }
+    return ESend
+}
+
+// exec_stream_send runs the staged stream send after the Sending
+// frame — the dial/handshake blocks but the exchange itself lives on
+// the worker; a.live stream skips straight to queueing the draft.
+fn exec_stream_send(a: mut App) {
+    if stream_live(a) {
+        stream_queue_draft(a)
+        return
+    }
+    if a.pending == nil {
+        return
+    }
+    if a.kind == KWs {
+        ws_open(a)
+    } else if a.kind == KGrpc {
+        grpc_open(a)
+    }
+}
+
+// oauth_preflight runs a staged OAuth authorization (shared by http
+// and stream sends): succeeds → "" with the Bearer header swapped in;
+// fails → the sanitized error text.
+fn oauth_preflight(a: mut App, t: http.Transport) -> str {
+    if a.pending_oauth == nil {
+        return ""
+    }
+    a.oauth_status = "authorizing OAuth…"
+    flow := oauth.production_browser_flow()
+    ar := oauth.authorize(a.oauth_mgr, a.pending_oauth.cfg, a.pending_oauth.identity, a.pending, true, flow, t)
+    if len(ar.err) > 0 {
+        a.oauth_status = ar.err
+        a.pending_oauth = nil
+        return ar.err
+    }
+    ni := 0
+    for ni < len(ar.notes) {
+        a.oauth_status = ar.notes[ni]
+        a.toast(0, ar.notes[ni])
+        ni = ni + 1
+    }
+    let ohs: []model.Header = nil
+    hi := 0
+    for hi < len(a.pending.headers) {
+        if !ascii_eq(a.pending.headers[hi].name, "Authorization") {
+            ohs = push(ohs, a.pending.headers[hi])
+        }
+        hi = hi + 1
+    }
+    ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
+    a.pending.headers = ohs
+    a.pending_oauth = nil
+    return ""
+}
+
+// WsExtra is the handshake header block + subprotocol offer list.
+struct WsExtra { extra: str, subs: []str }
+
+// ws_extra builds the handshake's verbatim header block + subprotocol
+// offer list from the planned request (W1/W2). Enabled rows pass
+// through except Sec-WebSocket-Protocol, which becomes the offer list.
+fn ws_extra(req: ref model.Req) -> WsExtra {
+    extra := ""
+    let subs: []str = nil
+    i := 0
+    for i < len(req.headers) {
+        h := req.headers[i]
+        if ascii_eq(h.name, "sec-websocket-protocol") {
+            v := h.value
+            for len(v) > 0 {
+                c := find(v, ",")
+                if c < 0 {
+                    subs = push(subs, trim_space(v))
+                    v = ""
+                } else {
+                    subs = push(subs, trim_space(substr(v, 0, c)))
+                    v = trim_space(substr(v, c + 1, len(v)))
+                }
+            }
+        } else {
+            extra = extra + h.name + ": " + h.value + "\r\n"
+        }
+        i = i + 1
+    }
+    i = 0
+    for i < len(req.synth) {
+        extra = extra + req.synth[i].name + ": " + req.synth[i].value + "\r\n"
+        i = i + 1
+    }
+    return WsExtra{extra: extra, subs: subs}
+}
+
+
+// ws_open connects the WebSocket and sends the draft (W3). A rejected
+// upgrade still renders an HTTP-flavored response (W8).
+fn ws_open(a: mut App) {
+    oe := oauth_preflight(a, http.H1{})
+    if len(oe) > 0 {
+        a.pending = nil
+        send_failed(a, oe)
+        return
+    }
+    req := a.pending
+    a.pending = nil
+    [u, pe] = websocket.ParseWsUrl(req.url)
+    if pe != nil {
+        send_failed(a, errors.msg(pe))
+        return
+    }
+    wx := ws_extra(req)
+    [r, e] = websocket.StreamOpen(u, req, wx.extra, wx.subs, req.timeout_ms, 0, 0)
+    if e != nil {
+        if len(r.header) > 0 {
+            install_ws_reject(a, r.header, errors.msg(e))
+        } else {
+            a.pending_preq = nil
+            send_failed(a, errors.msg(e))
+        }
+        return
+    }
+    a.stream = r.handle
+    a.stream_kind = a.kind
+    stream_pane_reset(a)
+    // connect → send the draft as one message (W3)
+    stream_queue_draft(a)
+    drain_stream(a)
+}
+
+// grpc_open starts the interactive call — the draft's protojson is the
+// upfront send (G5); sends continue through the handle afterwards.
+fn grpc_open(a: mut App) {
+    oe := oauth_preflight(a, http.H1{})
+    if len(oe) > 0 {
+        a.pending = nil
+        send_failed(a, oe)
+        return
+    }
+    req := a.pending
+    a.pending = nil
+    msg := ""
+    if a.pending_preq != nil && a.pending_preq.grpc != nil {
+        msg = a.pending_preq.grpc.message
+        if a.pending_preq.options == nil || a.pending_preq.options.substitute_body_variables {
+            es := collection.scoped_env(a.pending_preq, a.env)
+            [m2, me] = env.substitute(msg, es, false)
+            if me == nil {
+                msg = m2
+            }
+        }
+    }
+    let pfiles: []str = nil
+    let ppaths: []str = nil
+    if a.pending_preq != nil && a.pending_preq.grpc != nil && a.pending_preq.grpc.proto != nil {
+        pfiles = a.pending_preq.grpc.proto.files
+        ppaths = a.pending_preq.grpc.proto.import_paths
+    }
+    auth := ""
+    if a.pending_preq != nil && a.pending_preq.grpc != nil {
+        auth = a.pending_preq.grpc.authority
+    }
+    meth := ""
+    if a.pending_preq != nil && a.pending_preq.grpc != nil {
+        meth = a.pending_preq.grpc.method
+    }
+    rurl := req.url
+    o := new(grpc.GRPCSend{url: rurl, req: req, method: meth, message: msg, authority: auth, proto_files: pfiles, proto_paths: ppaths, root: a.coll_dir, interactive: true})
+    [h, e] = grpc.StreamOpen(o)
+    if e != nil {
+        a.pending_preq = nil
+        send_failed(a, errors.msg(e))
+        return
+    }
+    a.stream = h
+    a.stream_kind = a.kind
+    stream_pane_reset(a)
+    drain_stream(a)
+}
+
+// stream_pane_reset clears the response pane for a live stream —
+// events land in the Messages log as the worker reports them.
+fn stream_pane_reset(a: mut App) {
+    a.resp_view = new_text_view("")
+    a.resp_body = ""
+    a.resp_hdr_rows = nil
+    a.resp_ck_rows = nil
+    a.resp_tlr_rows = nil
+    a.resp_tr_rows = nil
+    a.resp_events = nil
+    a.resp_is_sse = false
+    a.resp_is_grpc = a.stream_kind == KGrpc
+    a.msg_rows = mkslice(str, 0)
+    a.msg_detail = -1
+    a.msg_following = true
+    a.resp_title = stream_title(a)
+    a.resp_class = -1
+    a.resp_rows = new_list(0)
+    a.resp_tab = 0
+    a.resp_size = 0
+    a.elapsed_ms = 0.0
+}
+
+// stream_queue_draft pushes the live message editor into the open
+// stream (W3 — sends transmit the current draft, empty included;
+// G4 — late substitution; W3 — binary is base64 → binary frame).
+fn stream_queue_draft(a: mut App) {
+    if a.stream == nil {
+        return
+    }
+    text := join_lines(a.body.lines)
+    sub := true
+    if a.preq != nil && a.preq.options != nil {
+        sub = a.preq.options.substitute_body_variables
+    }
+    if sub {
+        es := a.env
+        if es == nil {
+            es = new(env.EnvSet)
+        }
+        [t2, te] = env.substitute(text, es, false)
+        if te == nil {
+            text = t2
+        }
+    }
+    if a.stream_kind == KWs {
+        if len(text) > 1048576 {
+            a.toast(2, "websocket: message exceeds the 1 MiB send cap")
+            return
+        }
+        if a.ws_binary {
+            [b, be] = base64.decode(text)
+            if be != nil {
+                a.toast(2, "websocket: binary message is not valid base64")
+                return
+            }
+            if !model.stream_send(a.stream, b, true) {
+                a.toast(2, "websocket: send queue full — message dropped")
+            }
+            return
+        }
+        if !model.stream_send(a.stream, text as []byte, false) {
+            a.toast(2, "websocket: send queue full — message dropped")
+        }
+        return
+    }
+    if !model.stream_send(a.stream, text as []byte, false) {
+        a.toast(2, "grpc: send queue full — message dropped")
+    }
+}
+
+// stream_toggle — the `stream` action (alt+j / palette rows): gRPC
+// opens or ends the send side; WebSocket disconnects (G5/W4).
+fn stream_toggle(a: mut App) -> int {
+    if stream_live(a) {
+        model.stream_end(a.stream)
+        return ENone
+    }
+    if !stream_kind(a.kind) {
+        a.degrade("stream applies to gRPC/WebSocket kinds")
+        return ENone
+    }
+    if a.kind == KWs {
+        a.toast(0, "websocket: not connected — send-request connects")
+        return ENone
+    }
+    return begin_send(a)
+}
+
+// stream_escape — escape on an open stream: gRPC cancels (RST_STREAM),
+// WebSocket takes the normal-close path (G5/W4). true = consumed.
+fn stream_escape(a: mut App) -> bool {
+    if !stream_live(a) {
+        return false
+    }
+    if a.stream_kind == KGrpc {
+        model.stream_cancel(a.stream)
+    } else {
+        model.stream_end(a.stream)
+    }
+    return true
+}
+
+// drain_stream collects live worker output each render tick: events
+// append to the Messages log; the terminal Resp installs like any
+// other response and releases the handle. true = the pane changed.
+fn drain_stream(a: mut App) -> bool {
+    if a.stream == nil {
+        return false
+    }
+    changed := false
+    evch := a.stream.evt_ch
+    rch := a.stream.resp_ch
+    draining := true
+    for draining {
+        select {
+            ev := recv(evch) => {
+                // nil = worker closed the channel at exit
+                if ev != nil {
+                    a.resp_events = push(a.resp_events, model.StreamEvent{at_ms: ev.at_ms, kind: ev.kind, title: ev.title, body: ev.body, content_type: ev.content_type, event: ev.event, id: ev.id})
+                    changed = true
+                } else {
+                    draining = false
+                }
+            }
+            else => { draining = false }
+        }
+    }
+    if changed {
+        a.msg_rows = build_msg_rows(a.resp_events)
+        a.resp_rows = new_list(resp_row_count(a))
+        if a.msg_following && len(a.msg_rows) > 0 {
+            a.resp_rows.sel = len(a.msg_rows) - 1
+            a.resp_rows.top = a.resp_rows.sel
+        }
+        a.resp_title = stream_title(a)
+    }
+    select {
+        r := recv(rch) => {
+            if r != nil {
+                install_stream_resp(a, r)
+                a.stream = nil
+                changed = true
+            }
+        }
+        else => { }
+    }
+    return changed
+}
+
+// install_stream_resp installs the worker's terminal Resp — same
+// render as a synchronous response plus kind-specific status text:
+// gRPC status by name (G8), WebSocket close code/reason (W7).
+fn install_stream_resp(a: mut App, r: own model.Resp) {
+    resp := model.Resp{status: r.status, reason: r.reason, headers: r.headers, body: r.body, elapsed_ms: r.elapsed_ms, remote: r.remote, version: r.version, req_head: r.req_head, hops: r.hops, trace: r.trace, tls_ver: r.tls_ver, events: r.events, stream_error: r.stream_error, trailers: r.trailers, grpc_code: r.grpc_code}
+    install_resp(a, resp, a.url.text)
+    if a.stream_kind == KGrpc {
+        // reason carries the status name (OK/NOT_FOUND); status is the
+        // class-mapped code — only OK is success (corpus §4.15).
+        a.resp_title = "response · " + resp.reason
+        a.resp_class = 2
+        if resp.grpc_code == 0 {
+            a.resp_class = 0
+        }
+        if len(resp.stream_error) > 0 && a.resp_class != 2 {
+            a.resp_class = 3
+        }
+        let trs: []str = nil
+        i := 0
+        for i < len(resp.trailers) {
+            trs = push(trs, resp.trailers[i].name + ": " + resp.trailers[i].value)
+            i = i + 1
+        }
+        a.resp_tlr_rows = trs
+        a.resp_is_grpc = true
+        if len(resp.stream_error) > 0 {
+            a.resp_title = a.resp_title + " · Stream interrupted"
+        }
+        if a.msg_following && len(a.msg_rows) > 0 {
+            a.resp_rows.sel = len(a.msg_rows) - 1
+            a.resp_rows.top = a.resp_rows.sel
+        }
+        return
+    }
+    // WebSocket — W7: the status line is the close code/reason.
+    code := sget(a.stream.code)
+    reason := ""
+    if len(resp.events) > 0 {
+        t := resp.events[len(resp.events) - 1].title
+        p := find(t, " · ")
+        if p >= 0 {
+            reason = substr(t, p + len(" · "), len(t))
+        }
+    }
+    a.resp_title = "response · " + itoa(code)
+    if len(reason) > 0 {
+        a.resp_title = a.resp_title + " · " + reason
+    }
+    a.resp_class = 2
+    if code == 1000 || code == 1001 {
+        a.resp_class = 0
+    }
+    if len(resp.stream_error) > 0 {
+        if a.resp_class != 2 {
+            a.resp_class = 3
+        }
+        a.resp_title = a.resp_title + " · Stream interrupted"
+    }
+    if a.msg_following && len(a.msg_rows) > 0 {
+        a.resp_rows.sel = len(a.msg_rows) - 1
+        a.resp_rows.top = a.resp_rows.sel
+    }
+}
+
+// install_ws_reject renders a failed upgrade (non-101) as a normal
+// HTTP-flavored response — status + headers + the captured head (W8).
+fn install_ws_reject(a: mut App, header: str, errmsg: str) {
+    hs := websocket.ParseHeadStatus(header)
+    resp := model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errmsg, trailers: nil, grpc_code: 0}
+    install_resp(a, resp, a.url.text)
+}
+
+// grpcurl_export — "Export as grpcurl" (corpus §7.7 / T2): shows the
+// assembled command in a dialog (upstream also copies to clipboard —
+// no clipboard API in std, degrade noted in the dialog).
+fn grpcurl_export(a: mut App) {
+    if a.kind != KGrpc {
+        a.toast(0, "Export as grpcurl applies to gRPC requests")
+        return
+    }
+    pr := draft_to_request(a)
+    let hdrs: []model.Header = nil
+    i := 0
+    for i < len(pr.headers) {
+        h := pr.headers[i]
+        if h.enabled && len(h.name) > 0 {
+            hdrs = push(hdrs, model.Header{name: h.name, value: h.value})
+        }
+        i = i + 1
+    }
+    msg := ""
+    auth := ""
+    meth := ""
+    let pfiles: []str = nil
+    let ppaths: []str = nil
+    if pr.grpc != nil {
+        msg = pr.grpc.message
+        auth = pr.grpc.authority
+        meth = pr.grpc.method
+        if pr.grpc.proto != nil {
+            pfiles = pr.grpc.proto.files
+            ppaths = pr.grpc.proto.import_paths
+        }
+    }
+    timeout := 5000
+    verify := ""
+    if pr.options != nil {
+        if !pr.options.verify_ssl {
+            verify = "no"
+        }
+        if pr.options.timeout > 0.0 {
+            timeout = ftoi(pr.options.timeout * 1000.0)
+        }
+    }
+    r := grpc.Export(pr.url, meth, msg, auth, hdrs, timeout, verify, a.ssl_ca, a.ssl_cert, a.ssl_key, pfiles, ppaths, a.coll_dir)
+    a.grpcurl_text = r.text
+    a.grpcurl_top = 0
+    if r.unix {
+        a.grpcurl_text = a.grpcurl_text + "\n\n(note: oxttp can't dial unix sockets — the command still works for grpcurl)"
+    }
+    push_modal(a, MGrpcurl)
+}

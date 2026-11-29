@@ -1,0 +1,140 @@
+package model
+
+// Interactive streaming runtime types (WI-0021 P6, ADR-0058 S1/S3).
+// A StreamHandle is the caller's end of a spawned exchange worker:
+// a bounded send queue, a control channel, a live event channel, and
+// a one-shot response channel. One worker task owns the conn; the UI
+// never touches the wire — upstream posting's socket/grpc shape.
+import "std/errors"
+
+// StreamItem is one queued outgoing message. data carries the wire
+// payload — protojson text for gRPC (the worker marshals against the
+// schema), the frame payload for WebSocket; binary marks a ws binary
+// message. last half-closes the send side behind this item — the
+// in-order close keeps send-then-END deterministic (channel order,
+// not select's random arm pick) while ctl_ch END keeps its
+// queued-drop semantics for interactive disconnect (W4).
+struct StreamItem { data: []byte, binary: bool, last: bool }
+
+// Control values on StreamHandle.ctl_ch: END half-closes the send side
+// (gRPC CloseSend) or asks a ws worker for a bounded normal close
+// (1000); CANCEL aborts (gRPC RST_STREAM, ws abort without handshake).
+let STREAM_CTL_END = 1
+
+let STREAM_CTL_CANCEL = 2
+
+// Stream state values on StreamHandle.state (shared cell).
+let STREAM_CONNECTING = 0
+
+let STREAM_OPEN = 1
+
+let STREAM_ENDED = 2
+
+let STREAM_INTERRUPTED = 3
+
+// Log caps — corpus §4.15 / upstream maxLogEvents=10_000 and
+// maxBodyBytes=64 MiB; the ws send queue mirrors upstream's 32-deep
+// buffered channel.
+let STREAM_MAX_EVENTS = 10000
+
+let STREAM_MAX_BYTES = 67108864
+
+let STREAM_QUEUE_SIZE = 32
+
+// Worker poll cadence — how often the worker drains the wire for new
+// frames between sends. Upstream ws ticks at 100ms; 40ms keeps the
+// event view snappy without pegging a core.
+let STREAM_POLL_MS = 40
+
+// StreamHandle is the caller's handle on a running exchange worker.
+// Close protocol: never close send_ch from the caller — ctl_ch drives
+// shutdown; the worker closes evt_ch and delivers the final Resp on
+// resp_ch when it exits.
+struct StreamHandle {
+    send_ch: chan own StreamItem,
+    ctl_ch: chan,
+    evt_ch: chan own StreamEvent,
+    resp_ch: chan own Resp,
+    state: shared,
+    code: shared,
+}
+
+// stream_handle_new builds the four channels + shared cells.
+fn stream_handle_new() -> own StreamHandle {
+    return new(StreamHandle{send_ch: mkchan(StreamItem, STREAM_QUEUE_SIZE), ctl_ch: mkchan(4), evt_ch: mkchan(StreamEvent, 256), resp_ch: mkchan(Resp, 1), state: mkshared(STREAM_CONNECTING), code: mkshared(0)})
+}
+
+// stream_send queues one outgoing message; false when the queue is
+// full — the caller drops it (upstream drops unsent messages on a
+// full/disconnected queue).
+fn stream_send(h: ref StreamHandle, data: []byte, binary: bool) -> bool {
+    return try_send(h.send_ch, new(StreamItem{data: data, binary: binary, last: false}))
+}
+
+// stream_send_last queues one outgoing message that half-closes the
+// send side behind it (grpc CloseSend / ws bounded 1000 close after
+// the payload is on the wire) — run mode's send-then-close. Unlike
+// ctl_ch END it can't win the select coin flip ahead of the payload.
+fn stream_send_last(h: ref StreamHandle, data: []byte, binary: bool) -> bool {
+    return try_send(h.send_ch, new(StreamItem{data: data, binary: binary, last: true}))
+}
+
+// stream_end asks the worker for the normal half-close (grpc
+// CloseSend / ws bounded 1000 close).
+fn stream_end(h: ref StreamHandle) {
+    try_send(h.ctl_ch, STREAM_CTL_END)
+}
+
+// stream_cancel asks the worker to abort (grpc RST_STREAM / ws abort).
+fn stream_cancel(h: ref StreamHandle) {
+    try_send(h.ctl_ch, STREAM_CTL_CANCEL)
+}
+
+// StreamLog is the worker-side event recorder (upstream's progress):
+// every recorded event lands on evt_ch live AND accumulates for the
+// final Resp. At the cap, hard_limit=true callers get the verbatim ws
+// error and the exchange ends; grpc calls keep running and just stop
+// recording (upstream progress semantics, verbatim titles).
+struct StreamLog {
+    evt_ch: chan own StreamEvent,
+    events: []StreamEvent,
+    log_bytes: int,
+    limited: bool,
+}
+
+fn stream_log(evt_ch: chan own StreamEvent) -> StreamLog {
+    return StreamLog{evt_ch: evt_ch, events: mkslice(StreamEvent, 0), log_bytes: 0, limited: false}
+}
+
+extern fn now_ms() -> int
+
+fn stream_now() -> int {
+    return now_ms()
+}
+
+fn (l mut StreamLog) push_event(ev: StreamEvent) {
+    l.events = push(l.events, ev)
+    try_send(l.evt_ch, new(ev))
+}
+
+// record adds one event; returns the ws log-limit error when
+// hard_limit is set and the cap trips — nil otherwise.
+fn (l mut StreamLog) record(kind: int, title: str, body: []byte, ctype: str, ftype: str, hard_limit: bool) -> err {
+    if l.limited {
+        if hard_limit {
+            return errors.new("WebSocket log limit reached (10,000 messages or 64 MiB)")
+        }
+        return nil
+    }
+    if len(l.events) >= STREAM_MAX_EVENTS || l.log_bytes + len(body) > STREAM_MAX_BYTES {
+        l.limited = true
+        if hard_limit {
+            return errors.new("WebSocket log limit reached (10,000 messages or 64 MiB)")
+        }
+        l.push_event(StreamEvent{at_ms: now_ms(), kind: 2, title: "Log limit reached; further messages are not recorded", body: nil, content_type: "", event: "", id: ""})
+        return nil
+    }
+    l.log_bytes = l.log_bytes + len(body)
+    l.push_event(StreamEvent{at_ms: now_ms(), kind: kind, title: title, body: body, content_type: ctype, event: ftype, id: ""})
+    return nil
+}

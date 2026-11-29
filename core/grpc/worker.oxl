@@ -1,0 +1,209 @@
+package grpc
+
+// gRPC streaming exchange worker (WI-0021 P6, ADR-0058 S1/S2/S3,
+// spec G5/G8). One spawned task owns the call and runs the upstream
+// invoke() shape: queued sends marshal+write on one arm, ctl END does
+// CloseSend ("Sending finished"), CANCEL does RST_STREAM, and the poll
+// tick drains inbound frames via ReceiveMessage until the PollRW
+// sentinel. The caller only ever holds a StreamHandle.
+import "std/errors"
+
+import "github.com/oxidean/oxttp/core/model"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+import "github.com/oxidean/oxttp/core/http"
+
+// StreamOpen runs the interactive exchange end-to-end in a worker
+// task — the send-request path (upstream grpcStreaming invoke). Same
+// preamble as send_grpc; the call is Begin'd interactive (no
+// grpc-timeout, PollRW-wrapped reads) and handed to the worker.
+fn StreamOpen(o: ref GRPCSend) -> [own model.StreamHandle, err] {
+    [target, te] = ParseGRPCTarget(o.url)
+    if te != nil {
+        return nil, te
+    }
+    timeout := o.req.timeout_ms
+    if timeout <= 0 {
+        timeout = 5000
+    }
+    req_headers := o.req.headers
+    [client, ce] = NewGRPCClient(target, o.req, timeout, o.authority)
+    if ce != nil {
+        return nil, ce
+    }
+    [ref, me] = method_ref(o.method)
+    if me != nil {
+        return nil, me
+    }
+    [reg, se] = send_registry(o, client)
+    if se != nil {
+        return nil, se
+    }
+    [md, le] = lookup(reg, ref)
+    if le != nil {
+        return nil, le
+    }
+    [ins, pe] = parse_messages(reg, md, o.message)
+    if pe != nil {
+        return nil, pe
+    }
+    [md_out, oe] = outgoing_metadata(req_headers)
+    if oe != nil {
+        return nil, oe
+    }
+    path := "/" + ref.service + "/" + ref.name
+    [call, be] = client.Begin(path, md_out, true)
+    if be != nil {
+        return nil, be
+    }
+    // all-or-nothing polling wrapper — the worker's select tick drains
+    // frames without losing partial reads (P6). Installed here, not in
+    // Begin, so the sequential interactive path keeps blocking reads.
+    prw := new(http.PollRW{inner: call.conn.rw, fd: call.conn.timeout_fd, poll_ms: model.STREAM_POLL_MS, stash: mkslice(byte, 0)})
+    call.conn.rw = prw.asreadwriter()
+    h := model.stream_handle_new()
+    spawn grpc_stream_main(call, reg, md, new(ins), h.send_ch, h.ctl_ch, h.evt_ch, h.resp_ch, h.state, h.code)
+    return h, nil
+}
+
+// grpc_stream_main owns the call for the session: upfront messages
+// first (sendAll's `in` phase), then the select loop — queued protojson
+// items marshal+send, ctl END half-closes, CANCEL cancels, and the
+// tick drains ReceiveMessage until the poll sentinel.
+fn grpc_stream_main(call: own GRPCCall, reg: own proto.Registry, md: proto.FMethod, ins: own [][]byte, send_ch: chan own model.StreamItem, ctl_ch: chan, evt_ch: chan own model.StreamEvent, resp_ch: chan own model.Resp, state: shared, code: shared) {
+    log := model.stream_log(evt_ch)
+    sset(state, model.STREAM_OPEN)
+    log.record(2, "Call started", nil, "", "", false)
+    send_err := ""
+    send_closed := false
+    let sent_wire: [][]byte = nil
+    i := 0
+    for i < len(ins) && len(send_err) == 0 {
+        e := call.SendMessage(ins[i])
+        if e != nil {
+            send_err = errors.msg(e)
+        } else {
+            sent_wire = push(sent_wire, ins[i])
+            [jt, _je] = proto.MarshalJson(reg, md.input_type, ins[i])
+            log.record(0, "", jt as []byte, "application/json", "", false)
+        }
+        i = i + 1
+    }
+    let raws: [][]byte = nil
+    recv_err := ""
+    received := 0
+    done := false
+    for !done && !call.finished {
+        select {
+            it := recv(send_ch) => {
+                if it != nil && len(send_err) == 0 && !send_closed {
+                    text := it.data as str
+                    [wire, ue] = proto.UnmarshalJson(reg, md.input_type, text)
+                    if ue != nil {
+                        // producer-side refusal — sends end, receives continue
+                        send_err = errors.msg(ue)
+                        ce := call.CloseSend()
+                        if ce == nil {
+                            send_closed = true
+                            log.record(2, "Sending finished", nil, "", "", false)
+                        }
+                    } else {
+                        e2 := call.SendMessage(wire)
+                        if e2 != nil {
+                            send_err = errors.msg(e2)
+                        } else {
+                            sent_wire = push(sent_wire, wire)
+                            [jt2, _je2] = proto.MarshalJson(reg, md.input_type, wire)
+                            log.record(0, "", jt2 as []byte, "application/json", "", false)
+                            if it.last {
+                                ce2 := call.CloseSend()
+                                if ce2 != nil {
+                                    send_err = errors.msg(ce2)
+                                } else {
+                                    send_closed = true
+                                    log.record(2, "Sending finished", nil, "", "", false)
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+            c := recv(ctl_ch) => {
+                if c == model.STREAM_CTL_END && !send_closed && len(send_err) == 0 {
+                    ce := call.CloseSend()
+                    if ce != nil {
+                        send_err = errors.msg(ce)
+                    } else {
+                        send_closed = true
+                        log.record(2, "Sending finished", nil, "", "", false)
+                    }
+                }
+                if c == model.STREAM_CTL_CANCEL {
+                    call.Cancel()
+                }
+            }
+            timeout(model.STREAM_POLL_MS) => {
+                // bounded per-tick drain — a flooding server must not
+                // starve the send/ctl arms of this select.
+                drained := 0
+                for !done {
+                    [msg, re] = call.ReceiveMessage()
+                    if re == nil {
+                        raws = push(raws, msg)
+                        [jt3, je3] = proto.MarshalJson(reg, md.output_type, msg)
+                        if je3 != nil {
+                            jt3 = "grpc: reply didn't decode: " + errors.msg(je3)
+                        }
+                        received = received + len(jt3) + 4
+                        log.record(1, "", jt3 as []byte, "application/json", "", false)
+                        // 64MiB body cap — upstream cancels with
+                        // "response truncated at 64.00 MB" (S3).
+                        if received > model.STREAM_MAX_BYTES {
+                            call.Cancel()
+                            call.status = mkstatus(1, "response truncated at 64.00 MB")
+                            done = true
+                            break
+                        }
+                        drained = drained + 1
+                        if drained >= 64 {
+                            break
+                        }
+                        continue
+                    }
+                    if http.IsPollErr(re) {
+                        break
+                    }
+                    if errors.msg(re) != "EOF" {
+                        recv_err = errors.msg(re)
+                    }
+                    done = true
+                    break
+                }
+            }
+        }
+    }
+    // terminal row: "Call ended: <CODENAME>[ · message]" — error kind
+    // for a non-OK status (upstream finish()).
+    st := call.GetStatus()
+    sset(code, st.raw_code)
+    title := "Call ended: " + GRPCCodeName(st.raw_code)
+    if len(st.message) > 0 {
+        title = title + " · " + st.message
+    }
+    kind := 2
+    if st.code != 0 {
+        kind = 3
+    }
+    log.push_event(model.StreamEvent{at_ms: model.stream_now(), kind: kind, title: title, body: nil, content_type: "", event: "", id: ""})
+    call.Close()
+    if st.code != 0 || len(send_err) > 0 || len(recv_err) > 0 {
+        sset(state, model.STREAM_INTERRUPTED)
+    } else {
+        sset(state, model.STREAM_ENDED)
+    }
+    resp := response_of(call, reg, md, sent_wire, raws, send_err, recv_err, true)
+    resp.events = new(log.events)
+    send(resp_ch, new(resp))
+    close(evt_ch)
+}

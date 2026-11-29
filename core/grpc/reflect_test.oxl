@@ -1,0 +1,274 @@
+package grpc
+
+// Reflection client tests (WI-0021 P3, acceptance A3). The h2
+// fixture's W op waits for each client DATA frame, so reflection's
+// interleaved request/response exchanges script like upstream's
+// ask(): list-services, file-containing-symbol, file-by-filename
+// dependency chasing, error_response tolerance, and the v1 -> v1alpha
+// fallback over a second conn ("=NEXT=").
+import "std/testing"
+
+import "std/errors"
+
+import "github.com/oxidean/oxttp/core/proto"
+
+fn rerr(e: err) -> str {
+    if e == nil {
+        return ""
+    }
+    return errors.msg(e)
+}
+
+// r_hexframe wraps a message in the grpc 5-byte prefix, hexed for the
+// fixture's B op.
+fn r_hexframe(payload: []byte) -> str {
+    fr := mkslice(byte, len(payload) + 5)
+    fr[1] = len(payload) / 16777216 % 256
+    fr[2] = len(payload) / 65536 % 256
+    fr[3] = len(payload) / 256 % 256
+    fr[4] = len(payload) % 256
+    i := 0
+    for i < len(payload) {
+        fr[i + 5] = payload[i]
+        i = i + 1
+    }
+    return g2_hexstr(fr)
+}
+
+fn rf_l(num: int, s: str) -> proto.Field {
+    return proto.LenField(num, s as []byte)
+}
+
+fn rf_m(num: int, inner: []proto.Field) -> proto.Field {
+    return proto.LenField(num, proto.EncodeMessage(inner))
+}
+
+// rf_list_resp builds a list_services_response: field 6 wrapping
+// repeated ServiceResponse{1: name}.
+fn rf_list_resp(names: []str) -> []byte {
+    let inner: []proto.Field = nil
+    i := 0
+    for i < len(names) {
+        let svc: []proto.Field = nil
+        svc = push(svc, rf_l(1, names[i]))
+        inner = push(inner, rf_m(1, svc))
+        i = i + 1
+    }
+    let top: []proto.Field = nil
+    top = push(top, rf_m(6, inner))
+    return proto.EncodeMessage(top)
+}
+
+// rf_files_resp builds a file_descriptor_response: field 4 wrapping
+// repeated raw FileDescriptorProtos.
+fn rf_files_resp(raws: [][]byte) -> []byte {
+    let inner: []proto.Field = nil
+    i := 0
+    for i < len(raws) {
+        inner = push(inner, proto.LenField(1, raws[i]))
+        i = i + 1
+    }
+    let top: []proto.Field = nil
+    top = push(top, rf_m(4, inner))
+    return proto.EncodeMessage(top)
+}
+
+// rf_error_resp builds an error_response: field 7 {1: code, 2: msg}.
+fn rf_error_resp(code: int, msg: str) -> []byte {
+    let inner: []proto.Field = nil
+    inner = push(inner, proto.VarintField(1, code))
+    inner = push(inner, rf_l(2, msg))
+    let top: []proto.Field = nil
+    top = push(top, rf_m(7, inner))
+    return proto.EncodeMessage(top)
+}
+
+// rf_fd_base is a minimal FileDescriptorProto carrying pkg.Req/pkg.Resp.
+fn rf_fd_base(name: str, pkg: str, dep: str) -> []proto.Field {
+    let req: []proto.Field = nil
+    req = push(req, rf_l(1, "Req"))
+    let resp: []proto.Field = nil
+    resp = push(resp, rf_l(1, "Resp"))
+    let f: []proto.Field = nil
+    f = push(f, rf_l(1, name))
+    f = push(f, rf_l(2, pkg))
+    if len(dep) > 0 {
+        f = push(f, rf_l(3, dep))
+    }
+    f = push(f, rf_m(4, req))
+    f = push(f, rf_m(4, resp))
+    f = push(f, rf_l(12, "proto3"))
+    return f
+}
+
+// rf_fd_svc adds a one-method service to the base file.
+fn rf_fd_svc(name: str, pkg: str, dep: str, svc: str, meth: str) -> []byte {
+    let m: []proto.Field = nil
+    m = push(m, rf_l(1, meth))
+    m = push(m, rf_l(2, "." + pkg + ".Req"))
+    m = push(m, rf_l(3, "." + pkg + ".Resp"))
+    let s: []proto.Field = nil
+    s = push(s, rf_l(1, svc))
+    s = push(s, rf_m(2, m))
+    f := rf_fd_base(name, pkg, dep)
+    f = push(f, rf_m(6, s))
+    return proto.EncodeMessage(f)
+}
+
+fn rf_fd_plain(name: str, pkg: str, dep: str) -> []byte {
+    return proto.EncodeMessage(rf_fd_base(name, pkg, dep))
+}
+
+fn r_client(port: int) -> own GRPCClient {
+    [c, e] = NewGRPCClient(g2_target(port), new(g2_req()), 30000, "")
+    testing.expect(e == nil, "client")
+    return c
+}
+
+fn test_reflect_list_and_files() {
+    fda := rf_fd_svc("a.proto", "pkg", "b.proto", "SvcA", "Unary")
+    fdb := rf_fd_plain("b.proto", "pkg", "")
+    svc_names := push(mkslice(str, 0), "pkg.SvcA")
+    svc_names = push(svc_names, "grpc.reflection.v1.ServerReflection")
+    file_a := push(mkslice(byte, 0), 0)
+    let raws_a: [][]byte = nil
+    raws_a = push(raws_a, fda)
+    let raws_b: [][]byte = nil
+    raws_b = push(raws_b, fdb)
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_list_resp(svc_names)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_a)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_b)) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    [res, e] = Reflect(client, nil)
+    testing.expect(e == nil, "reflect: " + rerr(e))
+    testing.expect_eq(len(res.services), 1, "reflection svc filtered")
+    testing.expect_streq(res.services[0], "pkg.SvcA", "service name")
+    testing.expect(str_contains(res.files, "a.proto"), "a.proto collected")
+    testing.expect(str_contains(res.files, "b.proto"), "dependency chased")
+    testing.expect(res.registry != nil, "registry built")
+    testing.expect(res.registry.find_service_index("pkg.SvcA") >= 0, "service in registry")
+    dump := wait_cap(f)
+    // hand-wired requests, byte-exact on the wire:
+    // list_services = field 7, empty string: tag 3a len 00
+    testing.expect(find(dump, "00000000023a00") >= 0, "list req bytes: " + dump)
+    // file_containing_symbol = field 4, "pkg.SvcA" (8 bytes)
+    testing.expect(find(dump, "2208706b672e53766341") >= 0, "symbol req bytes")
+    // file_by_filename = field 3, "b.proto" (7 bytes)
+    testing.expect(find(dump, "1a07622e70726f746f") >= 0, "filename req bytes")
+    f.l.close()
+}
+
+fn test_reflect_explicit_symbol() {
+    fda := rf_fd_svc("a.proto", "pkg", "b.proto", "SvcA", "Unary")
+    fdb := rf_fd_plain("b.proto", "pkg", "")
+    let raws_a: [][]byte = nil
+    raws_a = push(raws_a, fda)
+    let raws_b: [][]byte = nil
+    raws_b = push(raws_b, fdb)
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_files_resp(raws_a)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_b)) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    syms := push(mkslice(str, 0), "pkg.SvcA")
+    [res, e] = Reflect(client, syms)
+    testing.expect(e == nil, "reflect: " + rerr(e))
+    testing.expect_eq(len(res.services), 0, "no list for explicit symbols")
+    testing.expect(str_contains(res.files, "b.proto"), "dep chased")
+    f.l.close()
+}
+
+fn test_reflect_listed_notfound_tolerance() {
+    // a listed service the server can't describe drops out; the
+    // resolvable ones still load.
+    fda := rf_fd_svc("a.proto", "pkg", "", "SvcA", "Unary")
+    svc_names := push(mkslice(str, 0), "pkg.SvcA")
+    svc_names = push(svc_names, "pkg.Gone")
+    let raws_a: [][]byte = nil
+    raws_a = push(raws_a, fda)
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_list_resp(svc_names)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_a)) + "\nW\nB " + r_hexframe(rf_error_resp(5, "no symbol")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    [res, e] = Reflect(client, nil)
+    testing.expect(e == nil, "tolerance: " + rerr(e))
+    testing.expect_eq(len(res.services), 2, "both listed")
+    testing.expect(str_contains(res.files, "a.proto"), "resolved file kept")
+    f.l.close()
+}
+
+fn test_reflect_all_unknown_error() {
+    svc_names := push(mkslice(str, 0), "pkg.Gone")
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_list_resp(svc_names)) + "\nW\nB " + r_hexframe(rf_error_resp(5, "no symbol")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    [_res, e] = Reflect(client, nil)
+    testing.expect(e != nil, "all-unknown errors")
+    testing.expect(find(rerr(e), "can't describe any of its services") >= 0, "all-unknown text: " + rerr(e))
+    f.l.close()
+}
+
+fn test_reflect_explicit_notfound() {
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_error_resp(5, "no symbol")) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    syms := push(mkslice(str, 0), "pkg.Nope")
+    [_res, e] = Reflect(client, syms)
+    testing.expect(e != nil, "explicit notfound errors")
+    testing.expect(find(rerr(e), "the server doesn't know pkg.Nope") >= 0, "upstream text: " + rerr(e))
+    f.l.close()
+}
+
+fn test_reflect_missing_dep_error() {
+    // server answers file_by_filename with an empty response — the
+    // file never lands, upstream's "didn't send" error.
+    fda := rf_fd_svc("a.proto", "pkg", "b.proto", "SvcA", "Unary")
+    let raws_a: [][]byte = nil
+    raws_a = push(raws_a, fda)
+    let raws_none: [][]byte = nil
+    script := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_files_resp(raws_a)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_none)) + "\nT grpc-status:0"
+    f := g2_start(script)
+    client := r_client(f.port)
+    syms := push(mkslice(str, 0), "pkg.SvcA")
+    [_res, e] = Reflect(client, syms)
+    testing.expect(e != nil, "missing dep errors")
+    testing.expect(find(rerr(e), "didn't send b.proto") >= 0, "missing dep text: " + rerr(e))
+    f.l.close()
+}
+
+fn test_reflect_v1alpha_fallback() {
+    fda := rf_fd_svc("a.proto", "pkg", "", "SvcA", "Unary")
+    svc_names := push(mkslice(str, 0), "pkg.SvcA")
+    let raws_a: [][]byte = nil
+    raws_a = push(raws_a, fda)
+    part1 := "H :status:200|content-type:application/grpc\nW\nT grpc-status:12"
+    part2 := "H :status:200|content-type:application/grpc\nW\nB " + r_hexframe(rf_list_resp(svc_names)) + "\nW\nB " + r_hexframe(rf_files_resp(raws_a)) + "\nT grpc-status:0"
+    f := g2_start(part1 + "\n=NEXT=\n" + part2)
+    client := r_client(f.port)
+    [res, e] = Reflect(client, nil)
+    testing.expect(e == nil, "fallback succeeds: " + rerr(e))
+    testing.expect(str_contains(res.files, "a.proto"), "v1alpha schema loaded")
+    dump := wait_done(f)
+    testing.expect(find(dump, "v1alpha") >= 0, "v1alpha method dialed: " + dump)
+    f.l.close()
+}
+
+fn test_reflect_no_reflection() {
+    part := "H :status:200|content-type:application/grpc\nW\nT grpc-status:12"
+    f := g2_start(part + "\n=NEXT=\n" + part)
+    client := r_client(f.port)
+    [_res, e] = Reflect(client, nil)
+    testing.expect(e != nil, "no reflection errors")
+    testing.expect(find(rerr(e), "no reflection service") >= 0, "ErrNoReflection text: " + rerr(e))
+    f.l.close()
+}
+
+fn test_reflect_cap() {
+    // C4: >32 MiB of descriptor bytes is a fetch error.
+    set := new(FileSet{names: nil, raws: nil, total: 0})
+    big := mkslice(byte, 33554433)
+    let inner: []proto.Field = nil
+    inner = push(inner, proto.LenField(1, big))
+    let top: []proto.Field = nil
+    top = push(top, rf_m(4, inner))
+    rep := ReflectReply{fields: top, err_code: 0 - 1, err_msg: ""}
+    e := file_add(set, rep)
+    testing.expect(e != nil, "cap errors")
+    testing.expect(find(rerr(e), "32MiB") >= 0, "cap named: " + rerr(e))
+}

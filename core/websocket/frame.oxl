@@ -1,0 +1,136 @@
+package websocket
+
+// RFC 6455 frame codec — a port of std/net/websocket's frame/read
+// machinery over the owned transport (WI-0021 P5, ADR-0056). Client
+// writes are masked; control frames enforce the 125-byte/fin rules;
+// fragmentation reassembles with the configured caps; invalid UTF-8 in
+// text is a protocol error (1007 path lives in conn.oxl).
+import "std/errors"
+
+import "std/crypto/rand"
+
+// Wire is the transport the conn reads/writes — the owned dial's
+// TCP or TLS socket behind one interface (std/net/websocket shape).
+interface Wire {
+    read(b: []byte) -> [int, err],
+    write(b: []byte) -> [int, err],
+    close() -> err,
+    rawfd() -> int,
+}
+
+fn fail(msg: str) -> err {
+    return errors.new("websocket: " + msg)
+}
+
+// randbytes4 reads the 4-byte masking key, copying out of the rng's
+// own lane.
+fn randbytes4() -> [[]byte, err] {
+    [b, e] = rand.bytes(4)
+    if e != nil {
+        return nil, e
+    }
+    out := mkslice(byte, 4)
+    i := 0
+    for i < 4 {
+        out[i] = b[i]
+        i = i + 1
+    }
+    return out, nil
+}
+
+// Frame is one decoded wire frame.
+struct Frame { fin: bool, opcode: int, data: []byte }
+
+extern fn set_rcvtimo_ms(fd: int, ms: int)
+
+extern fn set_sndtimo(fd: int, sec: int)
+
+extern fn now_ms() -> int
+
+fn pow256(n: int) -> int {
+    p := 1
+    i := 0
+    for i < n {
+        p = p * 256
+        i = i + 1
+    }
+    return p
+}
+
+// append_bytes concatenates b onto a.
+fn append_bytes(a: []byte, b: []byte) -> []byte {
+    i := 0
+    for i < len(b) {
+        a = push(a, b[i])
+        i = i + 1
+    }
+    return a
+}
+
+// valid_close_code — RFC 6455 §7.4: excludes 1004/1005/1006/1015 and
+// the 1016-2999 reserved band.
+fn valid_close_code(code: int) -> bool {
+    if code < 1000 || code >= 5000 {
+        return false
+    }
+    if code == 1004 || code == 1005 || code == 1006 || code == 1015 {
+        return false
+    }
+    if code >= 1016 && code < 3000 {
+        return false
+    }
+    return true
+}
+
+// encode_frame serializes one masked client frame — header plus the
+// payload xor-masked in place. Exposed for the fixture server too:
+// tests drive both directions through the same bytes.
+fn encode_frame(randbytes: []byte, op: int, fin: bool, payload: []byte) -> []byte {
+    h := mkslice(byte, 0)
+    first := op
+    if fin {
+        first = first | 128
+    }
+    h = push(h, first)
+    n := len(payload)
+    if n < 126 {
+        h = push(h, 128 | n)
+    } else {
+        if n <= 65535 {
+            h = push(h, 254)
+            h = push(h, n / 256)
+            h = push(h, n % 256)
+        } else {
+            h = push(h, 255)
+            i := 7
+            for i >= 0 {
+                h = push(h, n / pow256(i) % 256)
+                i = i - 1
+            }
+        }
+    }
+    i := 0
+    for i < 4 {
+        h = push(h, randbytes[i])
+        i = i + 1
+    }
+    frame := h
+    i = 0
+    for i < n {
+        frame = push(frame, payload[i] ^ randbytes[i % 4])
+        i = i + 1
+    }
+    return frame
+}
+
+// mask_off repeats a 4-byte mask key across n — helper for fixture
+// servers writing unmasked frames byte-compatibly.
+fn xor_mask(payload: []byte, mask: []byte) -> []byte {
+    out := mkslice(byte, len(payload))
+    i := 0
+    for i < len(payload) {
+        out[i] = payload[i] ^ mask[i % 4]
+        i = i + 1
+    }
+    return out
+}

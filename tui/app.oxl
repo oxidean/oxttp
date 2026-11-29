@@ -55,9 +55,20 @@ fn new_app() -> own App {
     a.resp_rows = new_list(0)
     a.resp_events = nil
     a.resp_is_sse = false
+    a.resp_is_grpc = false
     a.msg_detail = -1
     a.msg_following = true
     a.msg_rows = nil
+    a.resp_tlr_rows = nil
+    a.grpc_method = new_line_edit("")
+    a.grpc_authority = new_line_edit("")
+    a.proto_files = new_kv()
+    a.proto_paths = new_kv()
+    a.ws_binary = false
+    a.stream = nil
+    a.stream_kind = 0
+    a.proto_sel = 0
+    a.grpcurl_text = ""
     a.resp_title = "response"
     a.resp_class = -1
     a.env = nil
@@ -135,7 +146,11 @@ fn new_draft() -> RDraft {
         gql_op: new_line_edit(""), gql_op_on: false,
         resp_view: new_text_view("(no response yet — ctrl+j sends)"),
         resp_rows: new_list(0),
-        resp_events: nil, resp_is_sse: false, msg_detail: -1, msg_following: true, msg_rows: nil,
+        resp_events: nil, resp_is_sse: false, resp_is_grpc: false,
+        msg_detail: -1, msg_following: true, msg_rows: nil, resp_tlr_rows: nil,
+        grpc_method: new_line_edit(""), grpc_authority: new_line_edit(""),
+        proto_files: new_kv(), proto_paths: new_kv(), ws_binary: false,
+        stream: nil, stream_kind: 0,
         resp_body: "",
         resp_hdr_rows: nil, resp_ck_rows: nil, resp_tr_rows: nil,
         resp_title: "response", resp_class: -1,
@@ -165,6 +180,16 @@ fn copy_strs(xs: []str) -> []str {
 
 fn copy_ints(xs: []int) -> []int {
     out := mkslice(int, len(xs))
+    i := 0
+    for i < len(xs) {
+        out[i] = xs[i]
+        i = i + 1
+    }
+    return out
+}
+
+fn copy_evs(xs: []model.StreamEvent) -> []model.StreamEvent {
+    out := mkslice(model.StreamEvent, len(xs))
     i := 0
     for i < len(xs) {
         out[i] = xs[i]
@@ -203,8 +228,13 @@ fn draft_capture(a: ref App) -> RDraft {
         gql_query: copy_tv(a.gql_query), gql_vars: copy_tv(a.gql_vars),
         gql_op: a.gql_op, gql_op_on: a.gql_op_on,
         resp_view: copy_tv(a.resp_view), resp_rows: a.resp_rows,
-        resp_events: a.resp_events, resp_is_sse: a.resp_is_sse,
+        resp_events: copy_evs(a.resp_events), resp_is_sse: a.resp_is_sse,
+        resp_is_grpc: a.resp_is_grpc,
         msg_detail: a.msg_detail, msg_following: a.msg_following, msg_rows: a.msg_rows,
+        resp_tlr_rows: copy_strs(a.resp_tlr_rows),
+        grpc_method: a.grpc_method, grpc_authority: a.grpc_authority,
+        proto_files: copy_kv(a.proto_files), proto_paths: copy_kv(a.proto_paths),
+        ws_binary: a.ws_binary, stream: a.stream, stream_kind: a.stream_kind,
         resp_body: a.resp_body,
         resp_hdr_rows: copy_strs(a.resp_hdr_rows),
         resp_ck_rows: copy_strs(a.resp_ck_rows),
@@ -244,11 +274,24 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.gql_op_on = d.gql_op_on
     a.resp_view = copy_tv(d.resp_view)
     a.resp_rows = d.resp_rows
-    a.resp_events = d.resp_events
+    a.resp_events = copy_evs(d.resp_events)
     a.resp_is_sse = d.resp_is_sse
+    a.resp_is_grpc = d.resp_is_grpc
     a.msg_detail = d.msg_detail
     a.msg_following = d.msg_following
     a.msg_rows = d.msg_rows
+    a.resp_tlr_rows = copy_strs(d.resp_tlr_rows)
+    a.grpc_method = d.grpc_method
+    a.grpc_authority = d.grpc_authority
+    a.proto_files = copy_kv(d.proto_files)
+    a.proto_paths = copy_kv(d.proto_paths)
+    a.ws_binary = d.ws_binary
+    if a.stream != nil && a.stream != d.stream {
+        model.stream_cancel(a.stream)
+    }
+    a.stream = d.stream
+    a.stream_kind = d.stream_kind
+    a.proto_sel = 0
     a.resp_body = d.resp_body
     a.resp_hdr_rows = copy_strs(d.resp_hdr_rows)
     a.resp_ck_rows = copy_strs(d.resp_ck_rows)
@@ -603,9 +646,75 @@ fn req_pane_bindings(a: ref App) -> []Binding {
             bs = push(bs, bind("j", "tv-down"))
         }
     } else {
-        // gRPC/WS panes: all degrade targets except nav
-        bs = push(bs, bind("up", "tv-up"))
-        bs = push(bs, bind("down", "tv-down"))
+        // stream kinds (corpus §4.1/T1): grpc Metadata/Message/Proto,
+        // ws Message/Headers — same widget conventions as http tabs.
+        if name == "Metadata" || name == "Headers" {
+            bs = push(bs, bind("up", "kv-up"))
+            bs = push(bs, bind("down", "kv-down"))
+            if !kv_editing(a) {
+                bs = push(bs, bind("k", "kv-up"))
+                bs = push(bs, bind("j", "kv-down"))
+            }
+            bs = push(bs, bind("ctrl+r", "kv-toggle"))
+            bs = push(bs, bind("ctrl+x", "kv-delete"))
+            bs = push(bs, bind("left", "kv-left"))
+            bs = push(bs, bind("right", "kv-right"))
+            if !kv_editing(a) {
+                bs = push(bs, bind("h", "kv-left"))
+                bs = push(bs, bind("l", "kv-right"))
+            }
+            bs = push(bs, bind("enter", "kv-edit"))
+            bs = push(bs, bind("backspace", "edit-backspace"))
+            bs = push(bs, bind("delete", "edit-del-right"))
+            if kv_editing(a) {
+                bs = push(bs, bind("ctrl+z", "edit-undo"))
+                bs = push(bs, bind("ctrl+shift+z", "edit-redo"))
+            }
+        } else if name == "Message" {
+            bs = push(bs, bind("f3", "body-pager"))
+            bs = push(bs, bind("f4", "body-editor"))
+            bs = push(bs, bind("up", "tv-up"))
+            bs = push(bs, bind("down", "tv-down"))
+            bs = push(bs, bind("left", "tv-left"))
+            bs = push(bs, bind("right", "tv-right"))
+            bs = push(bs, bind("enter", "body-newline"))
+            bs = push(bs, bind("backspace", "body-backspace"))
+            if a.kind == KWs {
+                bs = push(bs, bind("ctrl+b", "ws-binary-toggle"))
+            }
+        } else if name == "Proto" {
+            // §4.8 method field + files/import_paths lists
+            if a.proto_sel < 2 {
+                bs = push(bs, bind("up", "proto-prev"))
+                bs = push(bs, bind("down", "proto-next"))
+                bs = push(bs, bind("left", "proto-left"))
+                bs = push(bs, bind("right", "proto-right"))
+                bs = push(bs, bind("home", "proto-home"))
+                bs = push(bs, bind("end", "proto-end"))
+                bs = push(bs, bind("ctrl+a", "proto-home"))
+                bs = push(bs, bind("backspace", "proto-backspace"))
+                bs = push(bs, bind("delete", "proto-del"))
+            } else {
+                bs = push(bs, bind("up", "kv-up"))
+                bs = push(bs, bind("down", "kv-down"))
+                if !kv_editing(a) {
+                    bs = push(bs, bind("k", "kv-up"))
+                    bs = push(bs, bind("j", "kv-down"))
+                }
+                bs = push(bs, bind("ctrl+x", "kv-delete"))
+                bs = push(bs, bind("enter", "kv-edit"))
+                bs = push(bs, bind("backspace", "edit-backspace"))
+                bs = push(bs, bind("delete", "edit-del-right"))
+            }
+            bs = push(bs, bind("ctrl+down", "proto-next"))
+            bs = push(bs, bind("ctrl+up", "proto-prev"))
+        } else {
+            // Info/Options: read-only text, up/down scrolls
+            bs = push(bs, bind("up", "tv-up"))
+            bs = push(bs, bind("down", "tv-down"))
+            bs = push(bs, bind("k", "tv-up"))
+            bs = push(bs, bind("j", "tv-down"))
+        }
     }
     return bs
 }
@@ -615,7 +724,7 @@ fn resp_pane_bindings(a: ref App) -> []Binding {
     bs = push(bs, bind("alt+z", "expand-section"))
     ts := resp_tabs()
     name := ts[a.resp_tab]
-    if name == "Body" && a.resp_events != nil && len(a.resp_events) > 0 {
+    if name == "Body" && len(a.resp_events) > 0 {
         if a.msg_detail < 0 {
             // Messages/Events log (corpus §4.15): cursor rows + follow +
             // inspect; f re-pins to latest, enter opens the event body.
@@ -901,6 +1010,19 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("end", "mline-end"))
         return bs
     }
+    if m == MGrpcurl {
+        // read-only export dialog — upstream copies to clipboard; no
+        // clipboard API in std, so the text is shown for manual copy.
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("enter", "modal-close"))
+        bs = push(bs, bind("up", "gurl-up"))
+        bs = push(bs, bind("down", "gurl-down"))
+        bs = push(bs, bind("k", "gurl-up"))
+        bs = push(bs, bind("j", "gurl-down"))
+        bs = push(bs, bind("pgup", "gurl-pgup"))
+        bs = push(bs, bind("pgdn", "gurl-pgdn"))
+        return bs
+    }
     return bs
 }
 
@@ -1054,6 +1176,10 @@ fn fixed_action(a: mut App, act: str) -> int {
             pop_modal(a)
             return ENone
         }
+        // an open stream consumes escape first (G5 cancel / W4 close)
+        if stream_escape(a) {
+            return ENone
+        }
         if a.focus == FSidebar {
             if a.coll.anchor >= 0 {
                 a.coll.anchor = -1
@@ -1076,7 +1202,7 @@ fn global_action(a: mut App, act: str) -> int {
     if act == "send-request" {
         return begin_send(a)
     } else if act == "stream" {
-        a.degrade("streams land M4 (gRPC/WS oxl-blocked)")
+        return stream_toggle(a)
     } else if act == "jump" {
         push_modal(a, MJump)
     } else if act == "commands" {
@@ -1347,6 +1473,61 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         a.gql_op.del_right()
     } else if act == "gql-op-enter" || act == "gql-op-exit" {
         a.gql_op_on = false
+    } else if act == "proto-prev" {
+        if a.proto_sel >= 2 {
+            kv_commit(a)
+        }
+        if a.proto_sel == 0 {
+            a.focus = FReqTabs
+        } else {
+            a.proto_sel = a.proto_sel - 1
+        }
+    } else if act == "proto-next" {
+        if a.proto_sel >= 2 {
+            kv_commit(a)
+        }
+        if a.proto_sel < 3 {
+            a.proto_sel = a.proto_sel + 1
+        }
+    } else if act == "proto-left" || act == "proto-right" {
+        d := 1
+        if act == "proto-left" {
+            d = -1
+        }
+        if a.proto_sel == 0 {
+            a.grpc_method.move(a.grpc_method.cur + d, false)
+        } else {
+            a.grpc_authority.move(a.grpc_authority.cur + d, false)
+        }
+    } else if act == "proto-home" {
+        if a.proto_sel == 0 {
+            a.grpc_method.move(0, false)
+        } else {
+            a.grpc_authority.move(0, false)
+        }
+    } else if act == "proto-end" {
+        if a.proto_sel == 0 {
+            a.grpc_method.move(len(a.grpc_method.text), false)
+        } else {
+            a.grpc_authority.move(len(a.grpc_authority.text), false)
+        }
+    } else if act == "proto-backspace" {
+        if a.proto_sel == 0 {
+            a.grpc_method.backspace()
+        } else {
+            a.grpc_authority.backspace()
+        }
+    } else if act == "proto-del" {
+        if a.proto_sel == 0 {
+            a.grpc_method.del_right()
+        } else {
+            a.grpc_authority.del_right()
+        }
+    } else if act == "ws-binary-toggle" {
+        a.ws_binary = !a.ws_binary
+        pin_tab(a)
+    } else if act == "export-grpcurl" {
+        grpcurl_export(a)
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -1525,6 +1706,14 @@ fn active_kv(a: ref App) -> int {
     if n == "Auth" {
         return 3
     }
+    if n == "Proto" {
+        if a.proto_sel == 2 {
+            return 4
+        }
+        if a.proto_sel == 3 {
+            return 5
+        }
+    }
     return -1
 }
 
@@ -1544,6 +1733,10 @@ fn kv_move(a: mut App, d: int) {
         a.path_kv.move(d)
     } else if w == 3 {
         a.oauth_kv.move(d)
+    } else if w == 4 {
+        a.proto_files.move(d)
+    } else if w == 5 {
+        a.proto_paths.move(d)
     }
 }
 
@@ -1557,6 +1750,7 @@ fn kv_col(a: mut App, c: int) {
     } else if w == 3 {
         a.oauth_kv.col = 1
     }
+    // proto lists are single-column — col stays 0
 }
 
 fn kv_toggle(a: mut App) {
@@ -1576,6 +1770,10 @@ fn kv_del(a: mut App) {
         a.headers.del_row()
     } else if w == 1 {
         a.query_kv.del_row()
+    } else if w == 4 {
+        a.proto_files.del_row()
+    } else if w == 5 {
+        a.proto_paths.del_row()
     }
 }
 
@@ -1597,6 +1795,14 @@ fn kv_begin_edit(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.col = 1
         a.oauth_kv.begin_edit()
+    } else if w == 4 || w == 5 {
+        // proto file/path lists edit the single name column
+        kv_col(a, 0)
+        if w == 4 {
+            a.proto_files.begin_edit()
+        } else {
+            a.proto_paths.begin_edit()
+        }
     }
 }
 
@@ -1613,6 +1819,10 @@ fn kv_commit(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.commit_edit()
         oauth_rebuild(a)
+    } else if w == 4 {
+        a.proto_files.commit_edit()
+    } else if w == 5 {
+        a.proto_paths.commit_edit()
     }
 }
 
@@ -1629,6 +1839,12 @@ fn kv_editing(a: ref App) -> bool {
     }
     if w == 3 {
         return a.oauth_kv.editing
+    }
+    if w == 4 {
+        return a.proto_files.editing
+    }
+    if w == 5 {
+        return a.proto_paths.editing
     }
     return false
 }
@@ -1759,7 +1975,7 @@ fn rows_cur(a: mut App) -> int {
 }
 
 fn msg_log_active(a: ref App) -> bool {
-    return a.focus == FRespPane && a.resp_tab == 0 && a.resp_events != nil && len(a.resp_events) > 0 && a.msg_detail < 0
+    return a.focus == FRespPane && a.resp_tab == 0 && len(a.resp_events) > 0 && a.msg_detail < 0
 }
 
 fn rows_move(a: mut App, d: int, shift: bool) {
@@ -1835,6 +2051,11 @@ fn widget_wants_text(a: ref App) -> bool {
         if a.kind == KGraphql && (n == "Query" || n == "Variables") {
             return true
         }
+        // Proto tab: method/authority LineEdits take text; the list
+        // sections edit through their KV cell (kv path above).
+        if n == "Proto" && a.proto_sel < 2 {
+            return true
+        }
     }
     return false
 }
@@ -1872,6 +2093,15 @@ fn widget_text_char(a: mut App, ch: str) -> int {
             }
             return ENone
         }
+        if n == "Proto" && a.proto_sel < 2 {
+            pin_tab(a)
+            if a.proto_sel == 0 {
+                a.grpc_method.insert(ch)
+            } else {
+                a.grpc_authority.insert(ch)
+            }
+            return ENone
+        }
     }
     return ENone
 }
@@ -1893,6 +2123,12 @@ fn kv_type_char(a: mut App, ch: str) {
     } else if w == 3 {
         a.oauth_kv.col = 1
         a.oauth_kv.type_char(ch)
+    } else if w == 4 {
+        a.proto_files.col = 0
+        a.proto_files.type_char(ch)
+    } else if w == 5 {
+        a.proto_paths.col = 0
+        a.proto_paths.type_char(ch)
     }
 }
 
@@ -2352,6 +2588,29 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         return ENone
     }
+    if m == MGrpcurl {
+        n := count_lines(a.grpcurl_text)
+        if act == "gurl-up" {
+            a.grpcurl_top = a.grpcurl_top - 1
+        } else if act == "gurl-down" {
+            a.grpcurl_top = a.grpcurl_top + 1
+        } else if act == "gurl-pgup" {
+            a.grpcurl_top = a.grpcurl_top - 10
+        } else if act == "gurl-pgdn" {
+            a.grpcurl_top = a.grpcurl_top + 10
+        }
+        mt := n - 10
+        if mt < 0 {
+            mt = 0
+        }
+        if a.grpcurl_top < 0 {
+            a.grpcurl_top = 0
+        }
+        if a.grpcurl_top > mt {
+            a.grpcurl_top = mt
+        }
+        return ENone
+    }
     return ENone
 }
 
@@ -2477,14 +2736,12 @@ fn method_action(a: mut App, act: str) -> int {
         a.kind = KGrpc
         a.req_tab = 0
         pop_modal(a)
-        a.degrade("gRPC is oxl-blocked (oxidean/oxl#223) — shell only")
         return ENone
     }
     if act == "kind-ws" {
         a.kind = KWs
         a.req_tab = 0
         pop_modal(a)
-        a.degrade("WebSocket is oxl-blocked (oxidean/oxl#220) — shell only")
         return ENone
     }
     return ENone
@@ -2499,10 +2756,8 @@ fn apply_method_idx(a: mut App, i: int) {
         a.method = "POST"
     } else if i == 8 {
         a.kind = KGrpc
-        a.degrade("gRPC is oxl-blocked (oxidean/oxl#223) — shell only")
     } else {
         a.kind = KWs
-        a.degrade("WebSocket is oxl-blocked (oxidean/oxl#220) — shell only")
     }
     if a.req_tab >= req_tab_count(a) {
         a.req_tab = 0
@@ -2527,12 +2782,12 @@ fn palette_items() -> []PItem {
     t = push(t, PItem{name: "Variables", action: "variables", degrade: ""})
     t = push(t, PItem{name: "Reload collection", action: "reload-collection", degrade: ""})
     t = push(t, PItem{name: "Forget OAuth token", action: "forget-oauth", degrade: ""})
-    t = push(t, PItem{name: "gRPC stream open/end", action: "stream", degrade: "gRPC oxl-blocked (#223)"})
-    t = push(t, PItem{name: "WebSocket disconnect", action: "", degrade: "WS oxl-blocked (#220)"})
+    t = push(t, PItem{name: "gRPC stream open/end", action: "stream", degrade: ""})
+    t = push(t, PItem{name: "Disconnect WebSocket", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Import curl command…", action: "import-curl", degrade: ""})
     t = push(t, PItem{name: "Import curl from clipboard", action: "", degrade: "no clipboard API in std"})
     t = push(t, PItem{name: "Export as curl", action: "", degrade: "export lands S10"})
-    t = push(t, PItem{name: "Export as grpcurl", action: "", degrade: "gRPC oxl-blocked (#223)"})
+    t = push(t, PItem{name: "Export as grpcurl", action: "export-grpcurl", degrade: ""})
     t = push(t, PItem{name: "Export as YAML", action: "", degrade: "no clipboard API in std"})
     t = push(t, PItem{name: "Toggle collection sidebar", action: "toggle-collection", degrade: ""})
     t = push(t, PItem{name: "Toggle layout vertical/horizontal", action: "toggle-layout", degrade: ""})

@@ -1,0 +1,90 @@
+package grpc
+
+// grpcurl export flag matrix (WI-0021 P8, corpus §7.7, spec G10):
+// golden command lines per scheme/TLS/metadata/message/proto option,
+// shell quoting, -max-time rounding, root-joined proto paths, and the
+// unix deviation (flag emitted + unix flag set for the caller's note).
+import "std/testing"
+import "github.com/oxidean/oxttp/core/model"
+
+fn test_export_plaintext_schemes() {
+    r := Export("grpc://localhost:50051", "pkg.Svc/Call", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r.text, "grpcurl -plaintext localhost:50051 pkg.Svc/Call", "grpc:// plaintext")
+    testing.expect(!r.unix, "not unix")
+    r2 := Export("http://localhost:50051", "pkg.Svc/Call", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r2.text, "grpcurl -plaintext localhost:50051 pkg.Svc/Call", "http:// plaintext")
+}
+
+fn test_export_tls_schemes() {
+    r := Export("grpcs://api.example.com:443", "pkg.Svc/Call", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r.text, "grpcurl api.example.com:443 pkg.Svc/Call", "grpcs:// bare")
+    r2 := Export("grpcs://api.example.com:443", "pkg.Svc/Call", "", "", nil, 0, "no", "", "", "", nil, nil, "")
+    testing.expect_streq(r2.text, "grpcurl -insecure api.example.com:443 pkg.Svc/Call", "verify no → -insecure")
+    // TLS flags only attach to TLS targets — a plaintext url ignores
+    // verify_ssl: false (grpcurl -plaintext already implies it).
+    r3 := Export("grpc://x:1", "M", "", "", nil, 0, "no", "", "", "", nil, nil, "")
+    testing.expect_streq(r3.text, "grpcurl -plaintext x:1 M", "plaintext ignores verify")
+}
+
+fn test_export_schemeless_tls_guess() {
+    // upstream rule: loopback/unspecified plaintext, else TLS.
+    r := Export("localhost:50051", "M", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r.text, "grpcurl -plaintext localhost:50051 M", "localhost plaintext")
+    r2 := Export("127.0.0.1:50051", "M", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r2.text, "grpcurl -plaintext 127.0.0.1:50051 M", "loopback plaintext")
+    r3 := Export("api.example.com:443", "M", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r3.text, "grpcurl api.example.com:443 M", "remote assumes TLS")
+}
+
+fn test_export_cert_flags() {
+    r := Export("grpcs://x:443", "M", "", "", nil, 0, "", "/ca.pem", "/c.pem", "/k.pem", nil, nil, "")
+    testing.expect_streq(r.text, "grpcurl -cacert /ca.pem -cert /c.pem -key /k.pem x:443 M", "cert flags")
+}
+
+fn test_export_authority_headers_message() {
+    hs := mkslice(model.Header, 0)
+    hs = push(hs, model.Header{name: "authorization", value: "Bearer t o k"})
+    hs = push(hs, model.Header{name: "x-tenant", value: "a"})
+    r := Export("grpc://x:1", "svc/M", "{\"id\": 1}", "auth.example.com", hs, 1500, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r.text, "grpcurl -plaintext -authority auth.example.com -H 'authorization: Bearer t o k' -H 'x-tenant: a' -d '{\"id\": 1}' -max-time 2 x:1 svc/M", "full flag order")
+}
+
+fn test_export_max_time_rounding() {
+    r := Export("grpc://x:1", "M", "", "", nil, 4999, "", "", "", "", nil, nil, "")
+    testing.expect(find(r.text, "-max-time 5") >= 0, "4999ms rounds to 5s")
+    r2 := Export("grpc://x:1", "M", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect(find(r2.text, "-max-time") < 0, "no timeout → no flag")
+}
+
+fn test_export_proto_flags() {
+    let files: []str = nil
+    files = push(files, "schema.protoset")
+    files = push(files, "extra.pb")
+    files = push(files, "hand.proto")
+    let paths: []str = nil
+    paths = push(paths, "protos")
+    r := Export("grpc://x:1", "M", "", "", nil, 0, "", "", "", "", files, paths, "/coll")
+    testing.expect_streq(r.text, "grpcurl -plaintext -import-path /coll/protos -protoset /coll/schema.protoset -protoset /coll/extra.pb -proto /coll/hand.proto x:1 M", "proto flags root-joined")
+    // absolute proto paths pass through unrooted
+    let f2: []str = nil
+    f2 = push(f2, "/abs/s.protoset")
+    r2 := Export("grpc://x:1", "M", "", "", nil, 0, "", "", "", "", f2, nil, "/coll")
+    testing.expect(find(r2.text, "-protoset /abs/s.protoset") >= 0, "absolute keeps absolute")
+}
+
+fn test_export_quoting() {
+    // single quotes inside values escape as '\''; empty method drops
+    // the trailing arg entirely.
+    hs := mkslice(model.Header, 0)
+    hs = push(hs, model.Header{name: "x", value: "it's"})
+    r := Export("grpc://x:1", "M", "", "", hs, 0, "", "", "", "", nil, nil, "")
+    testing.expect(find(r.text, "-H 'x: it'\\''s'") >= 0, "quote escape")
+    r2 := Export("grpc://x:1", "", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect_streq(r2.text, "grpcurl -plaintext x:1", "empty method omitted")
+}
+
+fn test_export_unix_deviation() {
+    r := Export("unix:///tmp/greeter.sock", "pkg.Svc/Call", "", "", nil, 0, "", "", "", "", nil, nil, "")
+    testing.expect(r.unix, "unix flag set for caller note")
+    testing.expect_streq(r.text, "grpcurl -unix /tmp/greeter.sock /tmp/greeter.sock pkg.Svc/Call", "unix emits -unix + socket addr")
+}

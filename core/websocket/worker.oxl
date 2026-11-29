@@ -1,0 +1,277 @@
+package websocket
+
+// WebSocket exchange worker (WI-0021 P6, ADR-0058 S1, corpus W4–W8).
+// One spawned task owns the conn and runs the upstream select shape:
+// send queue + control channel + a poll tick draining PollWire reads.
+// The caller holds a StreamHandle — never the wire.
+import "std/errors"
+
+import "std/encoding/json"
+
+import "github.com/oxidean/oxttp/core/http"
+
+import "github.com/oxidean/oxttp/core/model"
+
+// StreamOpenResult is StreamOpen's return: the caller handle plus the
+// handshake head (W8 — a rejected upgrade still renders an
+// HTTP-flavored response) and negotiated subprotocol.
+struct StreamOpenResult {
+    handle: own model.StreamHandle,
+    header: str,
+    protocol: str,
+}
+
+// StreamOpen dials and spawns the exchange worker. Interactive ws
+// traffic — send while receiving — goes through the handle.
+fn StreamOpen(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [StreamOpenResult, err] {
+    bad := StreamOpenResult{handle: nil, header: "", protocol: ""}
+    [res, e] = DialInteractive(u, req, extra, subs, timeout_ms, max_frame, max_message)
+    if e != nil {
+        bad.header = res.header
+        return bad, e
+    }
+    h := model.stream_handle_new()
+    spawn ws_stream_main(new(res.conn), res.header, h.send_ch, h.ctl_ch, h.evt_ch, h.resp_ch, h.state, h.code)
+    return StreamOpenResult{handle: h, header: res.header, protocol: res.protocol}, nil
+}
+
+// ws_ctype mirrors upstream socketEvent content types: octet-stream
+// for binary, application/json when a text payload parses, else
+// text/plain. The first-char gate keeps jparse's lenient atom parsing
+// from misclassifying bare words.
+fn ws_ctype(data: []byte, binary: bool) -> str {
+    if binary {
+        return "application/octet-stream"
+    }
+    s := data as str
+    if len(s) > 0 {
+        c := byteat(s, 0)
+        if c == 123 || c == 91 || c == 34 || c == 45 || (c >= 48 && c <= 57) || c == 116 || c == 102 || c == 110 {
+            if json.jparse(s) != nil {
+                return "application/json"
+            }
+        }
+    }
+    return "text/plain"
+}
+
+fn ws_frame_type(binary: bool) -> str {
+    if binary {
+        return "binary"
+    }
+    return "text"
+}
+
+// HeadStatus is the parsed status line of the upgrade response head —
+// "HTTP/1.1 101 Switching Protocols".
+struct HeadStatus { code: int, reason: str }
+
+// ParseHeadStatus is exported for the TUI's W8 rejected-upgrade render.
+fn ParseHeadStatus(header: str) -> HeadStatus {
+    e := find(header, "\r\n")
+    if e < 0 {
+        e = len(header)
+    }
+    line := substr(header, 0, e)
+    sp1 := find(line, " ")
+    if sp1 < 0 {
+        return HeadStatus{code: 0, reason: ""}
+    }
+    rest := substr(line, sp1 + 1, len(line))
+    sp2 := find(rest, " ")
+    hs := HeadStatus{code: 0, reason: ""}
+    if sp2 < 0 {
+        hs.code = atoi_or(rest, 0)
+    } else {
+        hs.code = atoi_or(substr(rest, 0, sp2), 0)
+        hs.reason = substr(rest, sp2 + 1, len(rest))
+    }
+    return hs
+}
+
+fn atoi_or(s: str, d: int) -> int {
+    if len(s) == 0 {
+        return d
+    }
+    v := 0
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c < 48 || c > 57 {
+            return d
+        }
+        v = v * 10 + c - 48
+        i = i + 1
+    }
+    return v
+}
+
+// ParseHeadHeaders splits the upgrade head's header lines into rows —
+// exported for the TUI's W8 rejected-upgrade render.
+fn ParseHeadHeaders(header: str) -> []model.Header {
+    let out: []model.Header = nil
+    start := find(header, "\r\n")
+    if start < 0 {
+        return out
+    }
+    start = start + 2
+    for start < len(header) {
+        e := find(substr(header, start, len(header)), "\r\n")
+        if e < 0 {
+            e = len(header)
+        } else {
+            e = start + e
+        }
+        line := substr(header, start, e)
+        start = e + 2
+        if len(line) == 0 {
+            break
+        }
+        colon := find(line, ":")
+        if colon > 0 {
+            value := substr(line, colon + 1, len(line))
+            if len(value) > 0 && byteat(value, 0) == 32 {
+                value = substr(value, 1, len(value))
+            }
+            out = push(out, model.Header{name: substr(line, 0, colon), value: value})
+        }
+    }
+    return out
+}
+
+// ws_stream_main owns the conn for the session's life: sends go out on
+// the send arm, ctl drives END (bounded 1000 close) / CANCEL (abort),
+// and the tick drains inbound frames via poll_message until the
+// PollWire sentinel. Terminal rows are the upstream verbatim titles.
+fn ws_stream_main(conn: own Conn, header: str, send_ch: chan own model.StreamItem, ctl_ch: chan, evt_ch: chan own model.StreamEvent, resp_ch: chan own model.Resp, state: shared, code: shared) {
+    log := model.stream_log(evt_ch)
+    sset(state, model.STREAM_OPEN)
+    log.record(2, "WebSocket connected", nil, "", "", true)
+    stream_error := ""
+    ws_code := 0
+    ws_reason := ""
+    interrupted := false
+    done := false
+    for !done {
+        select {
+            it := recv(send_ch) => {
+                if it != nil && !done {
+                    bin := it.binary
+                    body := it.data
+                    e := conn.write_message(ws_op(bin), body)
+                    if e != nil {
+                        stream_error = errors.msg(e)
+                        interrupted = true
+                        conn.abort()
+                        done = true
+                    } else {
+                        re := log.record(0, "", body, ws_ctype(body, bin), ws_frame_type(bin), true)
+                        if re != nil {
+                            stream_error = errors.msg(re)
+                            interrupted = true
+                            conn.abort()
+                            done = true
+                        } else if it.last {
+                            // send_last: the payload is on the wire — now
+                            // take the same bounded 1000 close as ctl END.
+                            conn.set_deadline(250)
+                            conn.close(1000, "")
+                            ws_code = 1000
+                            done = true
+                        }
+                    }
+                }
+            }
+            c := recv(ctl_ch) => {
+                if c == model.STREAM_CTL_END && !done {
+                    // upstream escape path: normal 1000 close bounded by
+                    // a 250ms deadline; the close status stays 1000
+                    // however the handshake ends.
+                    conn.set_deadline(250)
+                    conn.close(1000, "")
+                    ws_code = 1000
+                    done = true
+                }
+                if c == model.STREAM_CTL_CANCEL && !done {
+                    conn.abort()
+                    ws_code = 1006
+                    done = true
+                }
+            }
+            timeout(model.STREAM_POLL_MS) => {
+                for !done {
+                    [m, e] = conn.poll_message()
+                    if e == nil {
+                        if m.kind == 0 {
+                            ws_code = 1005
+                            if len(m.data) >= 2 {
+                                s := m.data as str
+                                ws_code = byteat(s, 0) * 256 + byteat(s, 1)
+                                ws_reason = substr(s, 2, len(s))
+                            }
+                            done = true
+                            break
+                        }
+                        bin := m.kind == 2
+                        re := log.record(1, "", m.data, ws_ctype(m.data, bin), ws_frame_type(bin), true)
+                        if re != nil {
+                            stream_error = errors.msg(re)
+                            interrupted = true
+                            conn.abort()
+                            done = true
+                            break
+                        }
+                        continue
+                    }
+                    if http.IsPollErr(e) {
+                        break
+                    }
+                    // W7: abnormal closure without a close frame is 1006.
+                    stream_error = errors.msg(e)
+                    interrupted = true
+                    ws_code = 1006
+                    conn.abort()
+                    done = true
+                    break
+                }
+            }
+        }
+    }
+    // terminal row — upstream appends it unconditionally (past the log
+    // cap), so push_event bypasses the limiter.
+    sset(code, ws_code)
+    title := "WebSocket disconnected: " + itoa(ws_code)
+    if len(ws_reason) > 0 {
+        title = title + " · " + ws_reason
+    }
+    kind := 2
+    if len(stream_error) > 0 || interrupted {
+        kind = 3
+        if len(stream_error) > 0 {
+            title = "WebSocket interrupted: " + stream_error
+        }
+    }
+    log.push_event(model.StreamEvent{at_ms: now_ms(), kind: kind, title: title, body: nil, content_type: "", event: "", id: ""})
+    if interrupted || len(stream_error) > 0 {
+        sset(state, model.STREAM_INTERRUPTED)
+    } else {
+        sset(state, model.STREAM_ENDED)
+    }
+    resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: stream_error, trailers: nil, grpc_code: 0}
+    hs := ParseHeadStatus(header)
+    // W7: the exchange's status line is the close code/reason — the
+    // upgrade head's 101 stays visible through the headers rows.
+    resp.status = ws_code
+    resp.reason = ws_reason
+    resp.headers = ParseHeadHeaders(header)
+    resp.events = new(log.events)
+    send(resp_ch, new(resp))
+    close(evt_ch)
+}
+
+fn ws_op(binary: bool) -> int {
+    if binary {
+        return 2
+    }
+    return 1
+}

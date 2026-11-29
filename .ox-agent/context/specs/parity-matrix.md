@@ -3,7 +3,7 @@
 Definition: IN-0006 option A. Status values: `done` | `next` |
 `post` | `oxl-blocked` (cite issue).
 
-Updated: 2026-11-26 · pin oxl 0.26.0
+Updated: 2026-11-27 · pin oxl 0.26.0
 
 ## xh (`docs/corpus/corpus-xh.md`)
 
@@ -47,8 +47,8 @@ Updated: 2026-11-26 · pin oxl 0.26.0
 | §7.1 HTTP(+TLS) send | `done` | S10 TUI send via existing H1+TLS path (HTTPS included); WI-0017: `options.proxy_url`→`all:`-scoped proxies + env HTTP(S)_PROXY/NO_PROXY capture under Go httpproxy semantics (CGI guard) in plan_req, both interactive and `run`; DevD — only `http` proxy URLs transport-implemented, `https`/`socks5` proxy schemes error unsupported |
 | §7.1 client certs | `done` | WI-0017: `ssl.certificate_path`/`key_file`/`ca_bundle` fold at send time (interactive + run); DevDs — `ssl.password` undecryptable in oxl 0.26.0 (explicit warning), client certs TLS1.3-only (TLS1.2 negotiation warns, empty cert list) |
 | §7.2 GraphQL | `done` | M4d: kind lowering + TUI editors; ADR-0054/0055 |
-| §7.3 gRPC | `post` | oxl 0.26.0 `net/grpc` shipped → M4 |
-| §7.4 WebSocket | `post` | oxl 0.26.0 `net/websocket` shipped → M4 |
+| §7.3 gRPC | `done`/`oxl-blocked` | WI-0021 M4e: owned h2 conn + proto/protojson + reflection + 4 stream shapes, TUI + run + grpcurl export; D1 .proto source → protoc workaround; D2 unix/IPv6 targets rejected — [oxidean/oxl#236](https://github.com/oxidean/oxl/issues/236); D3 ~60 KiB outbound/call — [oxidean/oxl#237](https://github.com/oxidean/oxl/issues/237); D6 compression/gRPC-Web/proxies/reuse = corpus exclusions |
+| §7.4 WebSocket | `done` | WI-0021 M4e: handshake+frame+conn + interactive worker, draft send (1 MiB bound pre-decode), proxy per W2, W9 transcript JSON; non-101 → HTTP-flavored resp |
 | §7.5 SSE | `done` | M4d: buffered receive + Messages tab; ADR-0054/0055 |
 | §7.6 OAuth2 | `post` | M4 |
 | §8 Themes / import / remote / tools | `post` | M4 |

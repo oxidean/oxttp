@@ -390,8 +390,20 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
     render_tabstrip(scr, x, y + 1, w, names, a.req_tab, a.focus == FReqTabs)
     cy := y + 2
     ch := h - 3
-    if cur == "Headers" {
+    if cur == "Headers" || cur == "Metadata" {
+        // grpc Metadata is the same header KV table (corpus §4.1)
         render_kv(scr, a.headers, x, cy, w, ch, a.focus == FReqPane)
+    } else if cur == "Message" {
+        render_body(a, scr, x, cy, w, ch)
+        if a.kind == KWs {
+            btxt := "text message (ctrl+b toggles binary — base64)"
+            if a.ws_binary {
+                btxt = "binary message (ctrl+b toggles text)"
+            }
+            put_str_max(scr, x + 1, y + h - 2, btxt, w - 2, 7, term.AttrDim)
+        }
+    } else if cur == "Proto" {
+        render_proto(a, scr, x, cy, w, ch)
     } else if cur == "Query" && a.kind == KGraphql {
         render_gql_query(a, scr, x, cy, w, ch)
     } else if cur == "Variables" && a.kind == KGraphql {
@@ -430,6 +442,31 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
     }
 }
 
+// count_lines returns the number of \n-separated lines in txt.
+fn count_lines(txt: str) -> int {
+    n := 1
+    i := 0
+    for i < len(txt) {
+        if byteat(txt, i) == 10 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+// drop_lines returns txt with the first n lines removed.
+fn drop_lines(txt: str, n: int) -> str {
+    i := 0
+    for n > 0 && i < len(txt) {
+        if byteat(txt, i) == 10 {
+            n = n - 1
+        }
+        i = i + 1
+    }
+    return substr(txt, i, len(txt))
+}
+
 // put_text_lines draws a \n-separated text block inside a pane.
 fn put_text_lines(scr: mut term.AnsiScreen, txt: str, x: int, y: int, w: int, h: int) {
     row := 0
@@ -465,6 +502,39 @@ fn render_numbered_tv(v: TextView, scr: mut term.AnsiScreen, x: int, y: int, w: 
         pre := itoa(v.cy + 1) + " "
         scr.cursor(x + 1 + len(pre) + str_cols(substr(ln, 0, c0)), y + v.cy - v.top, true)
     }
+}
+
+// render_proto — the gRPC Proto tab (corpus §4.1/§4.8): method and
+// authority line fields, then the proto files and import paths
+// single-column lists. a.proto_sel picks the focused section.
+fn render_proto(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    foc := a.focus == FReqPane
+    msel := foc && a.proto_sel == 0
+    asel := foc && a.proto_sel == 1
+    put_str_max(scr, x + 1, y, "method: " + a.grpc_method.text, w - 2, 7, rev_if(msel))
+    if msel {
+        scr.cursor(x + 1 + len("method: ") + a.grpc_method.cur, y, true)
+    }
+    put_str_max(scr, x + 1, y + 1, "authority: " + a.grpc_authority.text, w - 2, 7, rev_if(asel))
+    if asel {
+        scr.cursor(x + 1 + len("authority: ") + a.grpc_authority.cur, y + 1, true)
+    }
+    put_str_max(scr, x + 1, y + 2, "ctrl+r re-lists methods (degrade: server reflection)", w - 2, 7, term.AttrDim)
+    fh := (h - 5) / 2
+    if fh < 2 {
+        fh = 2
+    }
+    put_str_max(scr, x + 1, y + 3, "proto files:", w - 2, 7, rev_if(foc && a.proto_sel == 2))
+    render_kv(scr, a.proto_files, x, y + 4, w, fh, foc && a.proto_sel == 2)
+    put_str_max(scr, x + 1, y + 4 + fh, "import paths:", w - 2, 7, rev_if(foc && a.proto_sel == 3))
+    render_kv(scr, a.proto_paths, x, y + 5 + fh, w, h - 5 - fh, foc && a.proto_sel == 3)
+}
+
+fn rev_if(on: bool) -> int {
+    if on {
+        return term.AttrReverse
+    }
+    return 0
 }
 
 fn render_gql_query(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
@@ -654,6 +724,12 @@ fn draw_modal(scr: mut term.AnsiScreen, cols: int, rows: int, w: int, h: int, ti
 fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
     m := top_modal(a)
     if m == MNone {
+        return
+    }
+    if m == MGrpcurl {
+        r := draw_modal(scr, cols, rows, 72, 14, "export as grpcurl")
+        put_text_lines(scr, drop_lines(a.grpcurl_text, a.grpcurl_top), r[0] + 1, r[1] + 1, r[2] - 2, r[3] - 4)
+        put_str_max(scr, r[0] + 2, r[1] + r[3] - 2, "escape closes · ↑↓ scroll · clipboard copy unavailable (no clipboard API)", r[2] - 4, 7, term.AttrDim)
         return
     }
     if m == MHelp {

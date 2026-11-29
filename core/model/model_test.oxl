@@ -3,6 +3,7 @@ package model
 // Domain type surface tests — construction + the one behavioral fn
 // (status_class boundaries, corpus §4.15 + xh exit-code table §8).
 import "std/testing"
+import "std/errors"
 
 import "std/encoding/json"
 
@@ -27,7 +28,7 @@ fn test_req_resp_surface() {
     b := r.body as Body.Raw
     testing.expect_streq(b.ctype, "application/json", "raw ctype")
 
-    rp := Resp{status: 200, reason: "OK", headers: h, body: nil, elapsed_ms: 1.5, remote: "127.0.0.1:8080", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: ""}
+    rp := Resp{status: 200, reason: "OK", headers: h, body: nil, elapsed_ms: 1.5, remote: "127.0.0.1:8080", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
     testing.expect_eq(rp.status, 200, "resp status")
     testing.expect(rp.trace == nil, "trace optional")
 
@@ -53,4 +54,37 @@ fn test_kv_part() {
     testing.expect(!kv.enabled, "disabled row saved-not-sent")
     p := Part{name: "f", value: "", file: "/tmp/x", filename: "x.txt", content_type: "text/plain", enabled: true, is_file: true}
     testing.expect(p.is_file, "file part")
+}
+
+// StreamLog caps (S3/A9): grpc calls stop recording but keep running;
+// ws hard-limits end the exchange with the verbatim upstream error.
+fn test_stream_log_caps() {
+    // byte cap — grpc path records a final info event then goes quiet.
+    l := stream_log(mkchan(StreamEvent, 8))
+    l.log_bytes = STREAM_MAX_BYTES - 10
+    e := l.record(1, "m", mkslice(byte, 20), "", "", false)
+    testing.expect(e == nil, "grpc cap is non-fatal")
+    testing.expect(l.limited, "cap marks limited")
+    testing.expect_eq(len(l.events), 1, "info event recorded")
+    testing.expect_streq(l.events[0].title, "Log limit reached; further messages are not recorded", "grpc cap title verbatim")
+    e2 := l.record(1, "m2", mkslice(byte, 5), "", "", false)
+    testing.expect(e2 == nil, "limited grpc stays non-fatal")
+    testing.expect_eq(len(l.events), 1, "limited grpc records nothing more")
+    // byte cap — ws hard limit returns the upstream error verbatim.
+    l2 := stream_log(mkchan(StreamEvent, 8))
+    l2.log_bytes = STREAM_MAX_BYTES - 10
+    e3 := l2.record(1, "m", mkslice(byte, 20), "", "", true)
+    testing.expect(e3 != nil, "ws cap errors")
+    testing.expect_streq(errors.msg(e3), "WebSocket log limit reached (10,000 messages or 64 MiB)", "ws cap error verbatim")
+    e4 := l2.record(1, "again", nil, "", "", true)
+    testing.expect(e4 != nil, "ws cap keeps erroring")
+    // event-count cap — same limited branch via the 10k bound.
+    l3 := stream_log(mkchan(StreamEvent, 8))
+    i := 0
+    for i < STREAM_MAX_EVENTS {
+        l3.events = push(l3.events, StreamEvent{at_ms: 0, kind: 1, title: "", body: nil, content_type: "", event: "", id: ""})
+        i = i + 1
+    }
+    e5 := l3.record(1, "over", nil, "", "", true)
+    testing.expect(e5 != nil, "10k event cap errors")
 }

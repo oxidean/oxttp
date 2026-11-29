@@ -1,0 +1,269 @@
+package main
+
+// WI-0021 P7 stream wiring: kind routing through plan_stream (grpc
+// scheme table / ws rewrite / field rejection verbatim), toggle and
+// escape semantics, draft queueing incl. binary + caps, the grpcurl
+// export dialog, and drain_stream's live-event + terminal-resp install.
+import "std/testing"
+import "github.com/oxidean/oxttp/core/collection"
+import "github.com/oxidean/oxttp/core/env"
+import "github.com/oxidean/oxttp/core/model"
+
+fn test_stream_kind_routing() {
+    a := new_app()
+    testing.expect(!stream_kind(a.kind), "http is not a stream kind")
+    a.kind = KGraphql
+    testing.expect(!stream_kind(a.kind), "graphql lowers to http")
+    a.kind = KGrpc
+    testing.expect(stream_kind(a.kind), "grpc is a stream kind")
+    a.kind = KWs
+    testing.expect(stream_kind(a.kind), "ws is a stream kind")
+}
+
+fn test_begin_send_grpc_plans_stream() {
+    a := new_app()
+    a.kind = KGrpc
+    a.url.text = "api.example.com:443"
+    a.grpc_method = new_line_edit("pkg.Svc/Call")
+    a.body = new_text_view("{\"id\": 1}")
+    fx := begin_send(a)
+    testing.expect_eq(fx, ESend, "grpc draft plans a stream send")
+    testing.expect(a.pending != nil, "pending staged")
+    // scheme-less grpc targets stay unprefixed — ParseGRPCTarget
+    // applies the G1 scheme table (loopback plaintext, else TLS).
+    testing.expect_streq(a.pending.url, "api.example.com:443", "grpc url keeps target form")
+    // upstream rejects `method` on grpc requests; the draft omits it.
+    testing.expect_streq(a.pending_preq.method, "", "grpc file carries no method")
+}
+
+fn test_begin_send_ws_scheme_rewrite() {
+    a := new_app()
+    a.kind = KWs
+    a.url.text = "echo.local/socket"
+    fx := begin_send(a)
+    testing.expect_eq(fx, ESend, "ws draft plans")
+    testing.expect_streq(a.pending.url, "ws://echo.local/socket", "scheme-less → ws://")
+    a2 := new_app()
+    a2.kind = KWs
+    a2.url.text = "https://echo.local/socket"
+    fx2 := begin_send(a2)
+    testing.expect_eq(fx2, ESend, "secure ws plans")
+    testing.expect_streq(a2.pending.url, "wss://echo.local/socket", "https → wss")
+}
+
+fn test_plan_stream_grpc_field_rejection() {
+    // file-level grpc requests reject HTTP-only fields verbatim
+    // (spec §7 / upstream validate).
+    es := new(env.EnvSet)
+    r := new(collection.PRequest)
+    r.kind = "grpc"
+    r.method = "GET"
+    r.url = "x:1"
+    sp := collection.plan_stream(r, es, nil, "")
+    testing.expect_streq(sp.err, "gRPC requests can't have method, body, params, or path_params", "grpc field rejection verbatim")
+    r2 := new(collection.PRequest)
+    r2.kind = "grpc"
+    r2.url = "x:1"
+    o := new(collection.POptions)
+    o.follow_redirects = false
+    o.set_mask = 1
+    r2.options = o
+    sp2 := collection.plan_stream(r2, es, nil, "")
+    testing.expect_streq(sp2.err, "gRPC requests can't have follow_redirects, attach_cookies, or proxy_url options", "grpc option rejection verbatim")
+    // non-stream kinds can't route through plan_stream at all
+    r3 := new(collection.PRequest)
+    r3.kind = "graphql"
+    r3.url = "x"
+    sp3 := collection.plan_stream(r3, es, nil, "")
+    testing.expect(find(sp3.err, "is not a stream kind") >= 0, "non-stream kind rejected")
+}
+
+fn test_stream_toggle_semantics() {
+    // http kind: no stream concept upstream → degrade toast.
+    a := new_app()
+    n := len(a.toasts)
+    fx := stream_toggle(a)
+    testing.expect_eq(fx, ENone, "http stream toggle consumed")
+    testing.expect_eq(len(a.toasts), n + 1, "degrade toast raised")
+    testing.expect_eq(a.toasts[n].level, 2, "degrade is error level")
+    // ws without a live stream: informational only.
+    a2 := new_app()
+    a2.kind = KWs
+    fx2 := stream_toggle(a2)
+    testing.expect_eq(fx2, ENone, "ws toggle consumed")
+    testing.expect(find(a2.toasts[len(a2.toasts) - 1].msg, "not connected") >= 0, "ws not-connected toast")
+    // grpc without a stream opens the call (G5).
+    a3 := new_app()
+    a3.kind = KGrpc
+    a3.url.text = "api:443"
+    fx3 := stream_toggle(a3)
+    testing.expect_eq(fx3, ESend, "grpc toggle opens the call")
+}
+
+fn test_stream_escape_semantics() {
+    a := new_app()
+    testing.expect(!stream_escape(a), "no stream → escape unconsumed")
+    // grpc escape cancels the call (RST_STREAM → CANCELLED).
+    h := model.stream_handle_new()
+    sset(h.state, model.STREAM_OPEN)
+    a.kind = KGrpc
+    a.stream = h
+    a.stream_kind = KGrpc
+    testing.expect(stream_escape(a), "live grpc stream consumes escape")
+    c := recv(a.stream.ctl_ch)
+    testing.expect_eq(c, model.STREAM_CTL_CANCEL, "grpc escape sends CANCEL")
+    // ws escape takes the bounded normal-close path.
+    a2 := new_app()
+    a2.kind = KWs
+    h2 := model.stream_handle_new()
+    sset(h2.state, model.STREAM_OPEN)
+    a2.stream = h2
+    a2.stream_kind = KWs
+    testing.expect(stream_escape(a2), "live ws stream consumes escape")
+    c2 := recv(a2.stream.ctl_ch)
+    testing.expect_eq(c2, model.STREAM_CTL_END, "ws escape sends END")
+}
+
+fn test_stream_queue_draft() {
+    a := new_app()
+    a.kind = KWs
+    a.stream_kind = KWs
+    h := model.stream_handle_new()
+    sset(h.state, model.STREAM_OPEN)
+    a.stream = h
+    a.body = new_text_view("hello")
+    stream_queue_draft(a)
+    it := recv(a.stream.send_ch)
+    testing.expect_streq(it.data as str, "hello", "draft queued verbatim")
+    testing.expect(!it.binary, "text frame")
+    // binary toggle: base64 text decodes into a binary frame.
+    a.ws_binary = true
+    a.body = new_text_view("aGk=")
+    stream_queue_draft(a)
+    it2 := recv(a.stream.send_ch)
+    testing.expect(it2.binary, "binary frame marked")
+    testing.expect_streq(it2.data as str, "hi", "base64 decoded")
+    // invalid base64 → error toast, nothing queued.
+    a.body = new_text_view("!!!")
+    nt := len(a.toasts)
+    stream_queue_draft(a)
+    testing.expect_eq(len(a.toasts), nt + 1, "bad base64 toasts")
+    got := false
+    select {
+        it3 := recv(a.stream.send_ch) => { got = true }
+        else => { }
+    }
+    testing.expect(!got, "bad base64 not queued")
+}
+
+fn test_stream_queue_draft_caps() {
+    a := new_app()
+    a.kind = KWs
+    a.stream_kind = KWs
+    h := model.stream_handle_new()
+    sset(h.state, model.STREAM_OPEN)
+    a.stream = h
+    // over the 1 MiB send cap → toast, nothing queued (W3).
+    big := mkslice(byte, 1048577)
+    a.body = new_text_view(big as str)
+    nt := len(a.toasts)
+    stream_queue_draft(a)
+    testing.expect_eq(len(a.toasts), nt + 1, "cap toast raised")
+    testing.expect(find(a.toasts[nt].msg, "1 MiB") >= 0, "cap toast names the cap")
+    got := false
+    select {
+        it := recv(a.stream.send_ch) => { got = true }
+        else => { }
+    }
+    testing.expect(!got, "capped draft not queued")
+    // full send queue drops the draft with a toast (upstream drops
+    // unsent messages on a full/disconnected queue).
+    a.body = new_text_view("x")
+    i := 0
+    for i < model.STREAM_QUEUE_SIZE {
+        model.stream_send(a.stream, "f" as []byte, false)
+        i = i + 1
+    }
+    nt2 := len(a.toasts)
+    stream_queue_draft(a)
+    testing.expect_eq(len(a.toasts), nt2 + 1, "full queue toasts")
+}
+
+fn test_drain_stream_installs_grpc() {
+    a := new_app()
+    a.kind = KGrpc
+    a.stream_kind = KGrpc
+    h := model.stream_handle_new()
+    sset(h.state, model.STREAM_OPEN)
+    send(h.evt_ch, new(model.StreamEvent{at_ms: 10, kind: 1, title: "pkg.Svc/Call", body: "resp" as []byte, content_type: "application/json", event: "", id: ""}))
+    tl := mkslice(model.Header, 0)
+    tl = push(tl, model.Header{name: "grpc-status", value: "0"})
+    // the worker's terminal Resp carries the accumulated event log —
+    // install replaces the live-drained pane copy with it.
+    evs := mkslice(model.StreamEvent, 0)
+    evs = push(evs, model.StreamEvent{at_ms: 10, kind: 1, title: "pkg.Svc/Call", body: "resp" as []byte, content_type: "application/json", event: "", id: ""})
+    send(h.resp_ch, new(model.Resp{status: 0, reason: "OK", headers: nil, body: nil, elapsed_ms: 5.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: tl, grpc_code: 0}))
+    a.stream = h
+    changed := drain_stream(a)
+    testing.expect(changed, "drain reports pane change")
+    testing.expect(a.stream == nil, "terminal resp releases the handle")
+    testing.expect_eq(len(a.resp_events), 1, "live event recorded")
+    testing.expect_streq(a.resp_title, "response · OK", "grpc title carries status name")
+    testing.expect_eq(a.resp_class, 0, "grpc OK is success")
+    testing.expect_eq(len(a.resp_tlr_rows), 1, "trailers tab populated")
+    testing.expect(a.resp_is_grpc, "cookies slot relabels to Trailers")
+}
+
+fn test_drain_stream_installs_ws() {
+    a := new_app()
+    a.kind = KWs
+    a.stream_kind = KWs
+    h := model.stream_handle_new()
+    sset(h.state, model.STREAM_OPEN)
+    sset(h.code, 1000)
+    evs := mkslice(model.StreamEvent, 0)
+    evs = push(evs, model.StreamEvent{at_ms: 1, kind: 2, title: "WebSocket disconnected: 1000", body: nil, content_type: "", event: "", id: ""})
+    send(h.resp_ch, new(model.Resp{status: 1000, reason: "", headers: nil, body: nil, elapsed_ms: 1.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: nil, grpc_code: 0}))
+    a.stream = h
+    drain_stream(a)
+    testing.expect_streq(a.resp_title, "response · 1000", "ws title carries close code")
+    testing.expect_eq(a.resp_class, 0, "normal close is success")
+}
+
+fn test_ws_binary_toggle_dispatch() {
+    a := new_app()
+    a.kind = KWs
+    a.focus = FReqPane
+    a.req_tab = 0
+    dispatch(a, kev("b", true, false, false))
+    testing.expect(a.ws_binary, "ctrl+b toggles binary")
+}
+
+fn test_grpcurl_export_dialog() {
+    a := new_app()
+    a.kind = KGrpc
+    a.url.text = "grpc://localhost:50051"
+    a.grpc_method = new_line_edit("pkg.Svc/Call")
+    a.body = new_text_view("{\"id\": 1}")
+    grpcurl_export(a)
+    testing.expect(find(a.grpcurl_text, "grpcurl -plaintext") >= 0, "plaintext flag emitted")
+    testing.expect(find(a.grpcurl_text, "localhost:50051 pkg.Svc/Call") >= 0, "addr + method tail")
+    testing.expect(find(a.grpcurl_text, "-d '{\"id\": 1}'") >= 0, "message quoted")
+    testing.expect_eq(len(a.modals), 1, "export modal pushed")
+    testing.expect_eq(a.modals[0], MGrpcurl, "grpcurl modal")
+    // unix targets still emit a working grpcurl line plus the D2
+    // degrade note (oxl#236).
+    a2 := new_app()
+    a2.kind = KGrpc
+    a2.url.text = "unix:///tmp/x.sock"
+    a2.grpc_method = new_line_edit("M")
+    grpcurl_export(a2)
+    testing.expect(find(a2.grpcurl_text, "-unix") >= 0, "unix flag emitted")
+    testing.expect(find(a2.grpcurl_text, "can't dial unix") >= 0, "unix degrade note appended")
+    // non-grpc kinds toast instead of opening the dialog.
+    a3 := new_app()
+    n3 := len(a3.toasts)
+    grpcurl_export(a3)
+    testing.expect_eq(len(a3.toasts), n3 + 1, "non-grpc kind toasts")
+    testing.expect_eq(len(a3.modals), 0, "no modal for non-grpc")
+}

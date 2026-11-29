@@ -140,7 +140,7 @@ fn test_finish_roundtrip_sse_direct() {
     dl := mkshared(0)
     cap := new(model.Hop)
     tr := new(model.Trace)
-    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: ""}
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
     [resp, e] = finish_roundtrip(sse_rq("GET", "http://x/sse"), br, dl, cap, "x", 0, 0, tr, bad, 0)
     testing.expect(e == nil, "finish ok")
     if e == nil {

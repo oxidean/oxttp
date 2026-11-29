@@ -1,0 +1,385 @@
+package proto
+
+// FileDescriptorSet parsing and symbol registry (WI-0021 P1, spec §2).
+// FileDescriptorProto is itself protobuf wire — this bootstraps on
+// wire.oxl. Field numbers follow google/protobuf/descriptor.proto.
+//
+// Registry holds fully-qualified symbols ("pkg.Msg", "pkg.Msg.Nested",
+// "pkg.Enum", "pkg.Service") with type references resolved by exact
+// name after stripping the leading "." protobuf writes them with.
+import "std/errors"
+
+// Field type enum (descriptor.proto Type).
+let TYPE_DOUBLE = 1
+let TYPE_FLOAT = 2
+let TYPE_INT64 = 3
+let TYPE_UINT64 = 4
+let TYPE_INT32 = 5
+let TYPE_FIXED64 = 6
+let TYPE_FIXED32 = 7
+let TYPE_BOOL = 8
+let TYPE_STRING = 9
+let TYPE_GROUP = 10
+let TYPE_MESSAGE = 11
+let TYPE_BYTES = 12
+let TYPE_UINT32 = 13
+let TYPE_ENUM = 14
+let TYPE_SFIXED32 = 15
+let TYPE_SFIXED64 = 16
+let TYPE_SINT32 = 17
+let TYPE_SINT64 = 18
+
+// Field label enum (descriptor.proto Label).
+let LABEL_OPTIONAL = 1
+let LABEL_REQUIRED = 2
+let LABEL_REPEATED = 3
+
+// FField is one message field descriptor.
+struct FField {
+    name: str,
+    json_name: str,
+    number: int,
+    label: int,
+    ftype: int,
+    type_name: str, // fully-qualified, leading "." stripped; "" for scalars
+    oneof_index: int, // -1 when not in a oneof
+    proto3_optional: bool,
+}
+
+// FMessage is one message descriptor, fully-qualified in name.
+struct FMessage {
+    name: str,
+    fields: []FField,
+    oneofs: []str,
+    map_entry: bool,
+}
+
+// FEnumValue is one enum value name/number pair.
+struct FEnumValue { name: str, number: int }
+
+// FEnum is one enum descriptor, fully-qualified in name.
+struct FEnum { name: str, values: []FEnumValue }
+
+// FMethod is one rpc inside a service.
+struct FMethod {
+    name: str,
+    input_type: str,
+    output_type: str,
+    client_streaming: bool,
+    server_streaming: bool,
+}
+
+// FService is one service descriptor, fully-qualified in name.
+struct FService { name: str, methods: []FMethod }
+
+// Registry is the resolved symbol table of one or more
+// FileDescriptorProtos (a whole FileDescriptorSet).
+struct Registry {
+    messages: []FMessage,
+    enums: []FEnum,
+    services: []FService,
+}
+
+// get_vint returns field num's varint value or def when absent.
+fn get_vint(fs: []Field, num: int, def: int) -> int {
+    f := find_field(fs, num)
+    if f.num == 0 {
+        return def
+    }
+    return f.vint
+}
+
+// get_str returns field num's length-delimited bytes as str.
+fn get_str(fs: []Field, num: int) -> str {
+    f := find_field(fs, num)
+    if f.num == 0 {
+        return ""
+    }
+    return f.data as str
+}
+
+// get_bool returns field num's varint as bool.
+fn get_bool(fs: []Field, num: int) -> bool {
+    f := find_field(fs, num)
+    if f.num == 0 {
+        return false
+    }
+    return f.vint != 0
+}
+
+// strips dot prefix protobuf writes on type references.
+fn undot(s: str) -> str {
+    if len(s) > 0 && byteat(s, 0) == 46 {
+        return substr(s, 1, len(s))
+    }
+    return s
+}
+
+// parse_field parses one FieldDescriptorProto.
+fn parse_field(buf: []byte) -> [FField, err] {
+    bad := FField{name: "", json_name: "", number: 0, label: 0, ftype: 0, type_name: "", oneof_index: 0 - 1, proto3_optional: false}
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return bad, e
+    }
+    f := FField{
+        name: get_str(fs, 1),
+        json_name: get_str(fs, 10),
+        number: get_vint(fs, 3, 0),
+        label: get_vint(fs, 4, 1),
+        ftype: get_vint(fs, 5, 0),
+        type_name: undot(get_str(fs, 6)),
+        oneof_index: get_vint(fs, 9, 0 - 1),
+        proto3_optional: get_bool(fs, 17),
+    }
+    return f, nil
+}
+
+// parse_message parses one DescriptorProto under fq (the parent's
+// fully-qualified scope), appending it and its nested types into r.
+fn parse_message(r: mut Registry, buf: []byte, fq: str) -> err {
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return e
+    }
+    name := get_str(fs, 1)
+    myfq := name
+    if fq != "" {
+        myfq = fq + "." + name
+    }
+    m := FMessage{name: myfq, fields: nil, oneofs: nil, map_entry: false}
+    // options (field 7) → MessageOptions.map_entry (field 7)
+    optsf := find_field(fs, 7)
+    if optsf.num != 0 {
+        [ofs, oe] = decode_message(optsf.data)
+        if oe == nil {
+            m.map_entry = get_bool(ofs, 7)
+        }
+    }
+    i := 0
+    flds := find_fields(fs, 2)
+    for i < len(flds) {
+        [ff, fe] = parse_field(flds[i].data)
+        if fe != nil {
+            return fe
+        }
+        m.fields = push(m.fields, ff)
+        i = i + 1
+    }
+    oneofs := find_fields(fs, 8)
+    i = 0
+    for i < len(oneofs) {
+        [oos, oe2] = decode_message(oneofs[i].data)
+        if oe2 != nil {
+            return oe2
+        }
+        m.oneofs = push(m.oneofs, get_str(oos, 1))
+        i = i + 1
+    }
+    r.messages = push(r.messages, m)
+    // nested types (field 3) recurse under myfq
+    nested := find_fields(fs, 3)
+    i = 0
+    for i < len(nested) {
+        ne := parse_message(r, nested[i].data, myfq)
+        if ne != nil {
+            return ne
+        }
+        i = i + 1
+    }
+    // nested enums (field 4)
+    enums := find_fields(fs, 4)
+    i = 0
+    for i < len(enums) {
+        ee := parse_enum(r, enums[i].data, myfq)
+        if ee != nil {
+            return ee
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+// parse_enum parses one EnumDescriptorProto under scope fq.
+fn parse_enum(r: mut Registry, buf: []byte, fq: str) -> err {
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return e
+    }
+    name := get_str(fs, 1)
+    myfq := name
+    if fq != "" {
+        myfq = fq + "." + name
+    }
+    en := FEnum{name: myfq, values: nil}
+    vals := find_fields(fs, 2)
+    i := 0
+    for i < len(vals) {
+        [vfs, ve] = decode_message(vals[i].data)
+        if ve != nil {
+            return ve
+        }
+        en.values = push(en.values, FEnumValue{name: get_str(vfs, 1), number: get_vint(vfs, 2, 0)})
+        i = i + 1
+    }
+    r.enums = push(r.enums, en)
+    return nil
+}
+
+// parse_service parses one ServiceDescriptorProto under scope fq.
+fn parse_service(r: mut Registry, buf: []byte, fq: str) -> err {
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return e
+    }
+    name := get_str(fs, 1)
+    myfq := name
+    if fq != "" {
+        myfq = fq + "." + name
+    }
+    svc := FService{name: myfq, methods: nil}
+    meths := find_fields(fs, 2)
+    i := 0
+    for i < len(meths) {
+        [mfs, me] = decode_message(meths[i].data)
+        if me != nil {
+            return me
+        }
+        svc.methods = push(svc.methods, FMethod{
+            name: get_str(mfs, 1),
+            input_type: undot(get_str(mfs, 2)),
+            output_type: undot(get_str(mfs, 3)),
+            client_streaming: get_bool(mfs, 5),
+            server_streaming: get_bool(mfs, 6),
+        })
+        i = i + 1
+    }
+    r.services = push(r.services, svc)
+    return nil
+}
+
+// parse_file parses one FileDescriptorProto into r.
+fn parse_file(r: mut Registry, buf: []byte) -> err {
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return e
+    }
+    pkg := get_str(fs, 2)
+    msgs := find_fields(fs, 4)
+    i := 0
+    for i < len(msgs) {
+        me := parse_message(r, msgs[i].data, pkg)
+        if me != nil {
+            return me
+        }
+        i = i + 1
+    }
+    enums := find_fields(fs, 5)
+    i = 0
+    for i < len(enums) {
+        ee := parse_enum(r, enums[i].data, pkg)
+        if ee != nil {
+            return ee
+        }
+        i = i + 1
+    }
+    svcs := find_fields(fs, 6)
+    i = 0
+    for i < len(svcs) {
+        se := parse_service(r, svcs[i].data, pkg)
+        if se != nil {
+            return se
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+// ParseFileDescriptorSet parses a serialized FileDescriptorSet into a
+// Registry with every file's symbols resolved. The registry is owned —
+// construction mutates through the box (new/mut idiom, std/net/mail).
+fn ParseFileDescriptorSet(buf: []byte) -> [own Registry, err] {
+    r := new(Registry)
+    [fs, e] = decode_message(buf)
+    if e != nil {
+        return r, e
+    }
+    files := find_fields(fs, 1)
+    if len(files) == 0 {
+        return r, errors.new("proto: descriptor set has no files")
+    }
+    i := 0
+    for i < len(files) {
+        fe := parse_file(r, files[i].data)
+        if fe != nil {
+            return r, fe
+        }
+        i = i + 1
+    }
+    return r, nil
+}
+
+// find_message_index returns the index of the fully-qualified message
+// or -1. Accepts names with or without the leading dot.
+fn (r ref Registry) find_message_index(name: str) -> int {
+    want := undot(name)
+    i := 0
+    for i < len(r.messages) {
+        if r.messages[i].name == want {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// find_enum_index returns the index of the fully-qualified enum or -1.
+fn (r ref Registry) find_enum_index(name: str) -> int {
+    want := undot(name)
+    i := 0
+    for i < len(r.enums) {
+        if r.enums[i].name == want {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// find_service_index returns the index of the fully-qualified service
+// or -1.
+fn (r ref Registry) find_service_index(name: str) -> int {
+    want := undot(name)
+    i := 0
+    for i < len(r.services) {
+        if r.services[i].name == want {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// find_field_by_name looks up a field by proto or json name.
+fn (m ref FMessage) find_field_by_name(name: str) -> int {
+    i := 0
+    for i < len(m.fields) {
+        if m.fields[i].name == name || m.fields[i].json_name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+// find_field_by_number looks up a field by wire number.
+fn (m ref FMessage) find_field_by_number(num: int) -> int {
+    i := 0
+    for i < len(m.fields) {
+        if m.fields[i].number == num {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}

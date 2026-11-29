@@ -17,10 +17,12 @@ import "github.com/oxidean/oxttp/core/capture"
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/config"
 import "github.com/oxidean/oxttp/core/env"
+import "github.com/oxidean/oxttp/core/grpc"
 import "github.com/oxidean/oxttp/core/http"
 import "github.com/oxidean/oxttp/core/model"
 import "github.com/oxidean/oxttp/core/importing"
 import "github.com/oxidean/oxttp/core/oauth"
+import "github.com/oxidean/oxttp/core/websocket"
 import "github.com/oxidean/oxttp/core/yaml"
 import "github.com/oxidean/oxttp/shared/version"
 
@@ -1286,10 +1288,17 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
         [u0, ue0] = collection.subst_url(n.req.url, es)
         let jlist: []str = nil
         if ue0 == nil {
-            u0 = scheme_norm(u0)
-            jlist = jar_for_list(jar, url_origin(u0))
+            if n.req.kind == "websocket" && find(u0, "://") < 0 {
+                u0 = "ws://" + u0
+            } else {
+                u0 = scheme_norm(u0)
+            }
+            jlist = jar_for_list(jar, jar_origin(u0))
         }
         sp := collection.plan_req(n.req, es, jlist, coll_dir)
+        if n.req.kind == "grpc" || n.req.kind == "websocket" {
+            sp = collection.plan_stream(n.req, es, jlist, coll_dir)
+        }
         if len(sp.err) > 0 {
             rep.lines = push(rep.lines, "FAILED " + nrel + ": " + sp.err + "\n")
             failed = failed + 1
@@ -1366,7 +1375,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
             sp.req.headers = ohs
         }
-        [resp, se] = t.send(sp.req)
+        [resp, se] = run_send(n.req.kind, sp.req, n.req, es, coll_dir, t)
         rts := time.unix_ms()
         if se != nil {
             msg := errors.msg(se)
@@ -1378,7 +1387,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             continue
         }
         // carry cookies for this run only (upstream run.go).
-        jar = jar_collect(jar, url_origin(sp.req.url), resp)
+        jar = jar_collect(jar, jar_origin(sp.req.url), resp)
         // WI-0017 (ADR-0045): client certs are TLS1.3-only — a 1.2
         // negotiation presents an empty certificate_list; warn like
         // the interactive toast (CLI W2 parity).
@@ -1578,6 +1587,20 @@ fn jesc(s: str) -> str {
     return json.tojson(json.jstr(s))
 }
 
+// jar_origin — url_origin keyed on the http-equivalent scheme so
+// ws/wss-set cookies return to http(s) steps of the same run (and
+// vice versa); the jar has no ws scheme of its own.
+fn jar_origin(u: str) -> str {
+    o := url_origin(u)
+    if len(o) >= 5 && substr(o, 0, 5) == "ws://" {
+        return "http://" + substr(o, 5, len(o))
+    }
+    if len(o) >= 6 && substr(o, 0, 6) == "wss://" {
+        return "https://" + substr(o, 6, len(o))
+    }
+    return o
+}
+
 fn jappend(acc: str, first: bool, item: str) -> str {
     if first {
         return acc + item
@@ -1603,7 +1626,11 @@ fn resp_json(req: ref model.Req, resp: model.Resp, rts: int) -> str {
     // contentType, receivedAt (unix ms — deviation 14).
     extra := ",\"reason\":" + jesc(resp.reason)
     if len(resp.version) > 0 {
-        extra = extra + ",\"proto\":" + jesc("HTTP/" + resp.version)
+        v := resp.version
+        if v != "WebSocket" {
+            v = "HTTP/" + v
+        }
+        extra = extra + ",\"proto\":" + jesc(v)
     }
     if len(ct) > 0 {
         extra = extra + ",\"contentType\":" + jesc(ct)
@@ -1632,39 +1659,177 @@ fn run_resp_failed(kind: str, resp: model.Resp) -> bool {
     // Headless runs fail on transport/status/capture outcomes only:
     // corpus §1.4 explicitly keeps GraphQL/gRPC payload "error" states
     // passing unless a declared capture fails.
+    if kind == "grpc" {
+        return resp.grpc_code != 0 || len(resp.stream_error) > 0
+    }
+    if kind == "websocket" {
+        // W7: the close code is the status class — 1000/1001 pass,
+        // everything else (incl. abnormal 1006/interrupted) fails.
+        return !(resp.status == 1000 || resp.status == 1001)
+    }
     return model.status_class(resp.status) == 2
 }
 
+// req_clone copies a planned request into an owned box — GRPCSend
+// stores the Req for the call's life, so the borrowed plan result
+// can't move in directly.
+fn req_clone(req: ref model.Req) -> own model.Req {
+    return new(model.Req{method: req.method, url: req.url, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
+}
+
+// run_send routes the planned request by kind (WI-0021 P8, spec R2):
+// gRPC sends all messages then reads to end-of-stream; WebSocket
+// connects, sends the draft when non-empty, then reads until close
+// or the request timeout — the worker's bounded close handles both.
+fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport) -> [model.Resp, err] {
+    if kind == "websocket" {
+        return run_ws(req, preq, es)
+    }
+    if kind == "grpc" {
+        msg := ""
+        meth := ""
+        auth := ""
+        let pfiles: []str = nil
+        let ppaths: []str = nil
+        if preq.grpc != nil {
+            msg = preq.grpc.message
+            meth = preq.grpc.method
+            auth = preq.grpc.authority
+            if preq.grpc.proto != nil {
+                pfiles = preq.grpc.proto.files
+                ppaths = preq.grpc.proto.import_paths
+            }
+        }
+        if len(msg) > 0 && (preq.options == nil || preq.options.substitute_body_variables) {
+            se := collection.scoped_env(preq, es)
+            [m2, me] = env.substitute(msg, se, false)
+            if me == nil {
+                msg = m2
+            }
+        }
+        o := new(grpc.GRPCSend{url: req.url, req: req_clone(req), method: meth, message: msg, authority: auth, proto_files: pfiles, proto_paths: ppaths, root: coll_dir, interactive: false})
+        return grpc.send_grpc(o, nil)
+    }
+    return t.send(req)
+}
+
+// run_ws is the headless WebSocket exchange: open, send the draft
+// when non-empty, bounded close, read until the terminal response or
+// the request timeout (cancel on timeout — arrived messages keep).
+fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet) -> [model.Resp, err] {
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    [u, pe] = websocket.ParseWsUrl(req.url)
+    if pe != nil {
+        return bad, pe
+    }
+    wx := ws_extra(req)
+    [r, e] = websocket.StreamOpen(u, req, wx.extra, wx.subs, req.timeout_ms, 0, 0)
+    if e != nil {
+        if len(r.header) > 0 {
+            // W8: a rejected upgrade renders the HTTP-flavored head.
+            hs := websocket.ParseHeadStatus(r.header)
+            return model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(r.header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errors.msg(e), trailers: nil, grpc_code: 0}, nil
+        }
+        return bad, e
+    }
+    msg := ""
+    bin := false
+    if preq.websocket != nil {
+        msg = preq.websocket.message
+        bin = preq.websocket.binary
+    }
+    if len(msg) > 0 && (preq.options == nil || preq.options.substitute_body_variables) {
+        se := collection.scoped_env(preq, es)
+        [m2, me] = env.substitute(msg, se, false)
+        if me == nil {
+            msg = m2
+        }
+    }
+    if len(msg) > 0 {
+        if len(msg) > 1048576 {
+            model.stream_cancel(r.handle)
+            return bad, errors.new("websocket: message exceeds the 1 MiB send cap")
+        }
+        sent := true
+        if bin {
+            [bb, bbe] = base64.decode(msg)
+            if bbe != nil {
+                model.stream_cancel(r.handle)
+                return bad, errors.new("websocket: binary message is not valid base64")
+            }
+            sent = model.stream_send(r.handle, bb, true)
+        } else {
+            sent = model.stream_send(r.handle, msg as []byte, false)
+        }
+        if !sent {
+            model.stream_cancel(r.handle)
+            return bad, errors.new("websocket: send queue rejected the message")
+        }
+    }
+    rch := r.handle.resp_ch
+    out := new(model.Resp)
+    got := false
+    select {
+        rr := recv(rch) => {
+            if rr != nil {
+                out = rr
+                got = true
+            }
+        }
+        timeout(req.timeout_ms) => {
+            model.stream_cancel(r.handle)
+        }
+    }
+    if !got {
+        // cancelled — the worker still delivers its terminal Resp.
+        select {
+            rr2 := recv(rch) => {
+                if rr2 != nil {
+                    out = rr2
+                    got = true
+                }
+            }
+            timeout(5000) => { }
+        }
+    }
+    if !got {
+        return bad, errors.new("websocket: worker exited without a response")
+    }
+    return model.Resp{status: out.status, reason: out.reason, headers: out.headers, body: out.body, elapsed_ms: out.elapsed_ms, remote: out.remote, version: out.version, req_head: out.req_head, hops: out.hops, trace: out.trace, tls_ver: out.tls_ver, events: out.events, stream_error: out.stream_error, trailers: out.trailers, grpc_code: out.grpc_code}, nil
+}
+
 fn events_json(evs: own []model.StreamEvent) -> str {
-    out := "["
+    out := mkslice(byte, 0)
+    out = push(out, 91)
     i := 0
     first := true
     for i < len(evs) {
         ev := evs[i]
         if !first {
-            out = out + ","
+            out = push(out, 44)
         }
         first = false
-        out = out + "{\"at\":" + itoa(ev.at_ms) + ",\"kind\":" + itoa(ev.kind)
+        out = bcat(out, "{\"at\":" + itoa(ev.at_ms) + ",\"kind\":" + itoa(ev.kind))
         if len(ev.title) > 0 {
-            out = out + ",\"title\":" + jesc(ev.title)
+            out = bcat(out, ",\"title\":" + jesc(ev.title))
         }
         // upstream []byte marshals base64 — keep that wire shape even
         // for a legal empty event payload.
-        out = out + ",\"body\":" + jesc(base64.encode(ev.body))
+        out = bcat(out, ",\"body\":" + jesc(base64.encode(ev.body)))
         if len(ev.content_type) > 0 {
-            out = out + ",\"contentType\":" + jesc(ev.content_type)
+            out = bcat(out, ",\"contentType\":" + jesc(ev.content_type))
         }
         if len(ev.event) > 0 {
-            out = out + ",\"event\":" + jesc(ev.event)
+            out = bcat(out, ",\"event\":" + jesc(ev.event))
         }
         if len(ev.id) > 0 {
-            out = out + ",\"id\":" + jesc(ev.id)
+            out = bcat(out, ",\"id\":" + jesc(ev.id))
         }
-        out = out + "}"
+        out = push(out, 125)
         i = i + 1
     }
-    return out + "]"
+    out = push(out, 93)
+    return out as str
 }
 
 fn is_utf8(b: []byte) -> bool {

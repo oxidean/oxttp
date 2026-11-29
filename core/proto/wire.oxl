@@ -1,0 +1,361 @@
+package proto
+
+// Protobuf wire codec — varint/zigzag/fixed32/fixed64/length-delimited
+// encode+decode and generic message field parsing with unknown-field
+// passthrough (WI-0021 P1, spec §2 core/proto/wire.oxl). Groups (wire
+// types 3/4) are rejected with a clear error — proto3-era schemas never
+// use them and descriptor-driven encoding never emits them.
+//
+// oxl ints are 64-bit two's complement; multiplication wraps on
+// overflow, so bit patterns assemble by multiply-add exactly like the
+// shift+or of a fixed-width language (same idiom as std/encoding/gob).
+import "std/errors"
+
+// Wire types per the protobuf binary encoding.
+let WIRE_VARINT = 0
+let WIRE_FIXED64 = 1
+let WIRE_LEN = 2
+let WIRE_SGROUP = 3
+let WIRE_EGROUP = 4
+let WIRE_FIXED32 = 5
+
+// Field is one decoded wire field. wire selects which payload member
+// is live: WIRE_VARINT/FIXED32/FIXED64 carry the bit pattern in vint
+// (fixed32 zero-extended, fixed64 the full two's-complement pattern);
+// WIRE_LEN carries the raw bytes in data.
+struct Field { num: int, wire: int, vint: int, data: []byte }
+
+// Decoder is a cursor over a message's bytes — methods advance pos.
+struct Decoder { buf: []byte, pos: int }
+
+// newdecoder builds a Decoder over buf.
+fn newdecoder(buf: []byte) -> Decoder {
+    return Decoder{buf: buf, pos: 0}
+}
+
+// eof reports whether the cursor consumed the whole buffer.
+fn (d ref Decoder) eof() -> bool {
+    return d.pos >= len(d.buf)
+}
+
+// ushr7 is a logical (zero-fill) right shift by 7 treating v as an
+// unsigned 64-bit pattern. Exact division after subtracting the low
+// bits is an arithmetic shift; the mask clears sign-replicated bits.
+fn ushr7(v: int) -> int {
+    lo := v & 127
+    return (v - lo) / 128 & 144115188075855871
+}
+
+// ushr1 is a logical right shift by 1 (zigzag decode).
+fn ushr1(v: int) -> int {
+    lo := v & 1
+    return (v - lo) / 2 & 9223372036854775807
+}
+
+// put_varint appends v's canonical varint encoding to out and returns
+// the extended slice. Negative ints encode as the full 10-byte
+// two's-complement pattern, matching protobuf int64 semantics.
+fn put_varint(out: []byte, v: int) -> []byte {
+    x := v
+    done := false
+    for !done {
+        bits := x & 127
+        x = ushr7(x)
+        if x == 0 {
+            out = push(out, bits)
+            done = true
+        } else {
+            out = push(out, bits | 128)
+        }
+    }
+    return out
+}
+
+// varint_bytes is put_varint onto a fresh slice.
+fn varint_bytes(v: int) -> []byte {
+    let out: []byte = nil
+    return put_varint(out, v)
+}
+
+// tag_bytes encodes a field tag: (num << 3) | wire as a varint.
+fn tag_bytes(num: int, wire: int) -> []byte {
+    return varint_bytes(num * 8 + wire)
+}
+
+// zigzag maps signed -> unsigned for the sint32/sint64 types:
+// 0,-1,1,-2 -> 0,1,2,3.
+fn zigzag(v: int) -> int {
+    if v >= 0 {
+        // *2 wraps at the top bit — the pattern is correct two's
+        // complement for the full int64 range
+        return v * 2
+    }
+    return (0 - v) * 2 - 1
+}
+
+// unzigzag inverts zigzag over the raw unsigned pattern.
+fn unzigzag(u: int) -> int {
+    half := ushr1(u)
+    if (u & 1) == 0 {
+        return half
+    }
+    return 0 - half - 1
+}
+
+// uvarint reads one varint (max 10 bytes); high bits of a 10th group
+// truncate into bit 63 exactly like protowire's shifted assembly.
+fn (d mut Decoder) uvarint() -> [int, err] {
+    v := 0
+    m := 1
+    i := 0
+    for i < 10 {
+        if d.pos >= len(d.buf) {
+            return 0, errors.new("proto: truncated varint")
+        }
+        c := d.buf[d.pos]
+        d.pos = d.pos + 1
+        v = v + (c & 127) * m
+        if c < 128 {
+            return v, nil
+        }
+        m = m * 128
+        i = i + 1
+    }
+    return 0, errors.new("proto: varint exceeds 10 bytes")
+}
+
+// fixed32 reads 4 little-endian bytes zero-extended.
+fn (d mut Decoder) fixed32() -> [int, err] {
+    if len(d.buf) - d.pos < 4 {
+        return 0, errors.new("proto: truncated fixed32")
+    }
+    p := d.pos
+    v := d.buf[p] | d.buf[p + 1] * 256 | d.buf[p + 2] * 65536 | d.buf[p + 3] * 16777216
+    d.pos = d.pos + 4
+    return v, nil
+}
+
+// fixed64 reads 8 little-endian bytes as the raw two's-complement
+// pattern (multiply wraps — the pattern is the value).
+fn (d mut Decoder) fixed64() -> [int, err] {
+    if len(d.buf) - d.pos < 8 {
+        return 0, errors.new("proto: truncated fixed64")
+    }
+    [lo, le] = d.fixed32()
+    if le != nil {
+        return 0, le
+    }
+    [hi, he] = d.fixed32()
+    if he != nil {
+        return 0, he
+    }
+    return lo + hi * 4294967296, nil
+}
+
+// lenbytes reads a varint length then that many bytes.
+fn (d mut Decoder) lenbytes() -> [[]byte, err] {
+    [n, e] = d.uvarint()
+    if e != nil {
+        return nil, e
+    }
+    if n < 0 || n > len(d.buf) - d.pos {
+        return nil, errors.new("proto: length-delimited field overruns message")
+    }
+    out := d.buf[d.pos:d.pos + n]
+    d.pos = d.pos + n
+    return out, nil
+}
+
+// field reads one tag+value pair. Groups are rejected — the codec
+// surfaces them as an explicit error rather than mis-parsing.
+fn (d mut Decoder) field() -> [Field, err] {
+    bad := Field{num: 0, wire: 0, vint: 0, data: nil}
+    [t, e] = d.uvarint()
+    if e != nil {
+        return bad, e
+    }
+    wire := t & 7
+    num := t / 8
+    if num < 1 {
+        return bad, errors.new("proto: field number zero")
+    }
+    if wire == WIRE_SGROUP || wire == WIRE_EGROUP {
+        return bad, errors.new("proto: group fields unsupported")
+    }
+    if wire == WIRE_VARINT {
+        [v, e2] = d.uvarint()
+        if e2 != nil {
+            return bad, e2
+        }
+        return Field{num: num, wire: wire, vint: v, data: nil}, nil
+    }
+    if wire == WIRE_FIXED64 {
+        [v, e2] = d.fixed64()
+        if e2 != nil {
+            return bad, e2
+        }
+        return Field{num: num, wire: wire, vint: v, data: nil}, nil
+    }
+    if wire == WIRE_FIXED32 {
+        [v, e2] = d.fixed32()
+        if e2 != nil {
+            return bad, e2
+        }
+        return Field{num: num, wire: wire, vint: v, data: nil}, nil
+    }
+    if wire == WIRE_LEN {
+        [b, e2] = d.lenbytes()
+        if e2 != nil {
+            return bad, e2
+        }
+        return Field{num: num, wire: wire, vint: 0, data: b}, nil
+    }
+    return bad, errors.new("proto: unknown wire type")
+}
+
+// decode_message parses buf as a complete message — every byte must
+// belong to a field. Unknown fields are preserved verbatim in the
+// returned list (passthrough: re-encoding the list reproduces buf
+// byte-for-byte when fields kept their wire types).
+fn decode_message(buf: []byte) -> [[]Field, err] {
+    let out: []Field = nil
+    d := newdecoder(buf)
+    for !d.eof() {
+        [f, e] = d.field()
+        if e != nil {
+            return nil, e
+        }
+        out = push(out, f)
+    }
+    return out, nil
+}
+
+// put_fixed32 appends v little-endian (low 32 bits).
+fn put_fixed32(out: []byte, v: int) -> []byte {
+    out = push(out, v % 256)
+    out = push(out, v / 256 % 256)
+    out = push(out, v / 65536 % 256)
+    out = push(out, v / 16777216 % 256)
+    return out
+}
+
+// put_fixed64 appends the full 64-bit pattern little-endian. & keeps
+// the two's-complement split exact for negatives (std/encoding/binary
+// idiom).
+fn put_fixed64(out: []byte, v: int) -> []byte {
+    lo := v & 4294967295
+    hi := (v - lo) / 4294967296 & 4294967295
+    out = put_fixed32(out, lo)
+    out = put_fixed32(out, hi)
+    return out
+}
+
+// encode_field re-encodes one field to wire bytes.
+fn encode_field(f: Field) -> []byte {
+    let out: []byte = nil
+    out = put_varint(out, f.num * 8 + f.wire)
+    if f.wire == WIRE_VARINT {
+        out = put_varint(out, f.vint)
+        return out
+    }
+    if f.wire == WIRE_FIXED64 {
+        out = put_fixed64(out, f.vint)
+        return out
+    }
+    if f.wire == WIRE_FIXED32 {
+        out = put_fixed32(out, f.vint)
+        return out
+    }
+    out = put_varint(out, len(f.data))
+    i := 0
+    for i < len(f.data) {
+        out = push(out, f.data[i])
+        i = i + 1
+    }
+    return out
+}
+
+// encode_message concatenates the encoding of every field in order.
+fn encode_message(fs: []Field) -> []byte {
+    let out: []byte = nil
+    i := 0
+    for i < len(fs) {
+        enc := encode_field(fs[i])
+        j := 0
+        for j < len(enc) {
+            out = push(out, enc[j])
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// catbytes appends src onto dst — small-message assembly helper.
+fn catbytes(dst: []byte, src: []byte) -> []byte {
+    i := 0
+    for i < len(src) {
+        dst = push(dst, src[i])
+        i = i + 1
+    }
+    return dst
+}
+
+// find_fields collects every top-level field with the given number.
+fn find_fields(fs: []Field, num: int) -> []Field {
+    let out: []Field = nil
+    i := 0
+    for i < len(fs) {
+        if fs[i].num == num {
+            out = push(out, fs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// find_field returns the first field with num, or a zero field
+// (num 0 — impossible on the wire) when absent.
+fn find_field(fs: []Field, num: int) -> Field {
+    i := 0
+    for i < len(fs) {
+        if fs[i].num == num {
+            return fs[i]
+        }
+        i = i + 1
+    }
+    return Field{num: 0, wire: 0, vint: 0, data: nil}
+}
+
+// --- Public wrappers (WI-0021 P3): sibling packages hand-wire RPC
+// messages (core/grpc's reflection schemas) through these. ---
+
+// DecodeMessage exposes decode_message.
+fn DecodeMessage(buf: []byte) -> [[]Field, err] {
+    return decode_message(buf)
+}
+
+// EncodeMessage exposes encode_message.
+fn EncodeMessage(fs: []Field) -> []byte {
+    return encode_message(fs)
+}
+
+// LenField builds a length-delimited field.
+fn LenField(num: int, data: []byte) -> Field {
+    return Field{num: num, wire: WIRE_LEN, vint: 0, data: data}
+}
+
+// VarintField builds a varint field.
+fn VarintField(num: int, v: int) -> Field {
+    return Field{num: num, wire: WIRE_VARINT, vint: v, data: nil}
+}
+
+// FindFields exposes find_fields.
+fn FindFields(fs: []Field, num: int) -> []Field {
+    return find_fields(fs, num)
+}
+
+// FindField exposes find_field.
+fn FindField(fs: []Field, num: int) -> Field {
+    return find_field(fs, num)
+}

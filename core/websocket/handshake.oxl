@@ -1,0 +1,629 @@
+package websocket
+
+// WebSocket handshake — HTTP/1.1 Upgrade over the owned dial with
+// caller-controlled headers (WI-0021 P5, spec W1/W2/W8, ADR-0056).
+// Unlike std/net/websocket the request head is built by the caller:
+// enabled header rows verbatim, cookies, auth, user-agent, proxy —
+// validate_handshake itself is a verbatim std port (RFC 6455 §4.2.2).
+import "std/strconv"
+
+import "std/net"
+
+import "std/net/tls"
+
+import "std/crypto/sha1"
+
+import "std/crypto/rand"
+
+import "std/encoding/base64"
+
+import "github.com/oxidean/oxttp/core/http"
+
+import "github.com/oxidean/oxttp/core/model"
+
+let MAX_HANDSHAKE = 16384
+
+let WS_GUID = "258EAFA5-E914-47DA-95CA-C5AB0DC85B11"
+
+// WsUrl is a parsed ws://wss:// target.
+struct WsUrl { host: str, port: int, path: str, secure: bool }
+
+fn starts(s: str, prefix: str) -> bool {
+    return len(s) >= len(prefix) && substr(s, 0, len(prefix)) == prefix
+}
+
+fn lwr(s: str) -> str {
+    b := s as []byte
+    out := mkslice(byte, len(s))
+    i := 0
+    for i < len(s) {
+        c := b[i]
+        if c >= 65 && c <= 90 {
+            c = c + 32
+        }
+        out[i] = c
+        i = i + 1
+    }
+    return out as str
+}
+
+fn trim(s: str) -> str {
+    lo := 0
+    hi := len(s)
+    for lo < hi && (byteat(s, lo) == 32 || byteat(s, lo) == 9) {
+        lo = lo + 1
+    }
+    for hi > lo && (byteat(s, hi - 1) == 32 || byteat(s, hi - 1) == 9) {
+        hi = hi - 1
+    }
+    return substr(s, lo, hi)
+}
+
+fn find_from(s: str, needle: str, from: int) -> int {
+    last := len(s) - len(needle)
+    i := from
+    for i <= last {
+        j := 0
+        for j < len(needle) && byteat(s, i + j) == byteat(needle, j) {
+            j = j + 1
+        }
+        if j == len(needle) {
+            return i
+        }
+        i = i + 1
+    }
+    return 0 - 1
+}
+
+fn is_hex(c: int) -> bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 70 || c >= 97 && c <= 102
+}
+
+fn valid_host(host: str) -> bool {
+    if len(host) == 0 {
+        return false
+    }
+    i := 0
+    for i < len(host) {
+        c := byteat(host, i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn valid_request_target(path: str) -> bool {
+    if len(path) == 0 || byteat(path, 0) != 47 {
+        return false
+    }
+    i := 0
+    for i < len(path) {
+        c := byteat(path, i)
+        if c < 33 || c > 126 || c == 35 || c == 92 {
+            return false
+        }
+        if c == 37 {
+            if i + 2 >= len(path) || !is_hex(byteat(path, i + 1)) || !is_hex(byteat(path, i + 2)) {
+                return false
+            }
+            i = i + 2
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn valid_token(s: str) -> bool {
+    if len(s) == 0 {
+        return false
+    }
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if !(c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || find("!#$%&'*+-.^_`|~", substr(s, i, i + 1)) >= 0) {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// ParseWsUrl reads a ws://wss:// URL — spec W1: host required,
+// fragment an error, path/query honoured in the handshake.
+fn ParseWsUrl(raw: str) -> [WsUrl, err] {
+    bad := WsUrl{host: "", port: 0, path: "", secure: false}
+    secure := false
+    rest := raw
+    if starts(raw, "ws://") {
+        rest = substr(raw, 5, len(raw))
+    } else {
+        if starts(raw, "wss://") {
+            rest = substr(raw, 6, len(raw))
+            secure = true
+        } else {
+            return bad, fail("scheme must be ws or wss")
+        }
+    }
+    if len(rest) == 0 || find(rest, "#") >= 0 {
+        return bad, fail("invalid URL authority or fragment")
+    }
+    cut := len(rest)
+    slash := find(rest, "/")
+    query := find(rest, "?")
+    if slash >= 0 && slash < cut {
+        cut = slash
+    }
+    if query >= 0 && query < cut {
+        cut = query
+    }
+    authority := substr(rest, 0, cut)
+    if len(authority) == 0 || find(authority, "@") >= 0 {
+        return bad, fail("empty host or userinfo")
+    }
+    host := authority
+    port := 80
+    if secure {
+        port = 443
+    }
+    colon := find(authority, ":")
+    if colon >= 0 {
+        host = substr(authority, 0, colon)
+        ps := substr(authority, colon + 1, len(authority))
+        if len(ps) == 0 {
+            return bad, fail("empty port")
+        }
+        i := 0
+        for i < len(ps) {
+            if byteat(ps, i) < 48 || byteat(ps, i) > 57 {
+                return bad, fail("invalid port")
+            }
+            i = i + 1
+        }
+        [pv, pe] = strconv.atoi(ps)
+        if pe != nil || pv <= 0 || pv > 65535 {
+            return bad, fail("invalid port")
+        }
+        port = pv
+    }
+    if !valid_host(host) {
+        return bad, fail("invalid host")
+    }
+    path := "/"
+    if cut < len(rest) {
+        if byteat(rest, cut) == 47 {
+            path = substr(rest, cut, len(rest))
+        } else {
+            path = "/" + substr(rest, cut, len(rest))
+        }
+    }
+    if !valid_request_target(path) {
+        return bad, fail("invalid request target")
+    }
+    return WsUrl{host: host, port: port, path: path, secure: secure}, nil
+}
+
+// port_suffix drops the default port from the Host header.
+fn port_suffix(port: int, secure: bool) -> str {
+    if secure && port == 443 || !secure && port == 80 {
+        return ""
+    }
+    return ":" + itoa(port)
+}
+
+// ValidateSubprotocols checks token shape and duplicates — an error
+// fails the send before dialing (upstream validates the same way).
+fn ValidateSubprotocols(subs: []str) -> err {
+    i := 0
+    for i < len(subs) {
+        p := subs[i]
+        if !valid_token(p) {
+            return fail("invalid subprotocol token")
+        }
+        j := 0
+        for j < i {
+            if subs[j] == p {
+                return fail("duplicate offered subprotocol")
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return nil
+}
+
+// BuildRequestHead renders the upgrade request head. Required protocol
+// headers (Host/Upgrade/Connection/Key/Version) come first; extra is
+// the caller's verbatim header block (user headers, cookies, auth,
+// user-agent — each already "\r\n" terminated or bare lines, caller
+// contract) and subprotocols the validated offer list.
+fn BuildRequestHead(u: WsUrl, nonce: str, extra: str, subs: []str) -> str {
+    wire := "GET " + u.path + " HTTP/1.1\r\nHost: " + u.host + port_suffix(u.port, u.secure) + "\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Key: " + nonce + "\r\nSec-WebSocket-Version: 13\r\n"
+    i := 0
+    for i < len(subs) {
+        if i == 0 {
+            wire = wire + "Sec-WebSocket-Protocol: "
+        } else {
+            wire = wire + ", "
+        }
+        wire = wire + subs[i]
+        i = i + 1
+    }
+    if len(subs) > 0 {
+        wire = wire + "\r\n"
+    }
+    wire = wire + extra
+    wire = wire + "\r\n"
+    return wire
+}
+
+// Nonce generates the 16-byte base64 Sec-WebSocket-Key.
+fn Nonce() -> [str, err] {
+    [b, e] = rand.bytes(16)
+    if e != nil {
+        return "", e
+    }
+    out := mkslice(byte, 16)
+    i := 0
+    for i < 16 {
+        out[i] = b[i]
+        i = i + 1
+    }
+    return base64.encode(out), nil
+}
+
+// HandshakeResult is the read-outcome of the upgrade response: the
+// header text plus any bytes already past it (first frames).
+struct HandshakeResult { header: str, tail: []byte }
+
+// read_handshake reads until CRLFCRLF within the 16 KiB cap.
+fn read_handshake(c: Wire, timeout_ms: int) -> [HandshakeResult, err] {
+    out := mkslice(byte, 0)
+    scratch := mkslice(byte, 2048)
+    end := 0 - 1
+    deadline := now_ms() + timeout_ms
+    for end < 0 {
+        if len(out) >= MAX_HANDSHAKE {
+            return HandshakeResult{header: "", tail: nil}, fail("handshake headers too large")
+        }
+        rem := deadline - now_ms()
+        if rem <= 0 {
+            return HandshakeResult{header: "", tail: nil}, fail("handshake deadline exceeded")
+        }
+        set_rcvtimo_ms(c.rawfd(), rem)
+        [n, e] = c.read(scratch)
+        if e != nil {
+            return HandshakeResult{header: "", tail: nil}, e
+        }
+        if n <= 0 {
+            return HandshakeResult{header: "", tail: nil}, fail("truncated handshake")
+        }
+        i := 0
+        for i < n {
+            out = push(out, scratch[i])
+            i = i + 1
+        }
+        end = find(out as str, "\r\n\r\n")
+    }
+    if end + 4 > MAX_HANDSHAKE {
+        return HandshakeResult{header: "", tail: nil}, fail("handshake headers too large")
+    }
+    header := substr(out as str, 0, end + 2)
+    tail := out[end + 4:len(out)]
+    return HandshakeResult{header: header, tail: tail}, nil
+}
+
+// HandshakeHeaders collects the validation-relevant response fields.
+struct HandshakeHeaders {
+    status: int,
+    upgrade: int,
+    upgrade_count: int,
+    connection: int,
+    connection_count: int,
+    accept: str,
+    accept_count: int,
+    protocol: str,
+    protocol_count: int,
+}
+
+// token_has — comma-list case-insensitive membership.
+fn token_has(value: str, wanted: str) -> int {
+    i := 0
+    for i <= len(value) {
+        j := find_from(value, ",", i)
+        if j < 0 {
+            j = len(value)
+        }
+        if lwr(trim(substr(value, i, j))) == wanted {
+            return 1
+        }
+        i = j + 1
+    }
+    return 0
+}
+
+// ValidateHandshake is the verbatim std RFC 6455 §4.2.2 check: 101
+// status, Upgrade/Connection tokens, accept-key, subprotocol from the
+// offered list. Returns the negotiated subprotocol ("" when none).
+fn ValidateHandshake(h: str, nonce: str, offered: []str) -> [str, err] {
+    nl := find(h, "\r\n")
+    if nl < 0 {
+        return "", fail("bad status line")
+    }
+    statusline := substr(h, 0, nl)
+    if statusline != "HTTP/1.1 101" && !starts(statusline, "HTTP/1.1 101 ") {
+        return "", fail("server did not return HTTP/1.1 101")
+    }
+    hs := HandshakeHeaders{status: 101, upgrade: 0, upgrade_count: 0, connection: 0, connection_count: 0, accept: "", accept_count: 0, protocol: "", protocol_count: 0}
+    pos := nl + 2
+    for pos < len(h) - 2 {
+        line_end := find_from(h, "\r\n", pos)
+        if line_end < 0 || line_end == pos {
+            break
+        }
+        line := substr(h, pos, line_end)
+        if byteat(line, 0) == 32 || byteat(line, 0) == 9 {
+            return "", fail("obsolete folded header")
+        }
+        colon := find(line, ":")
+        if colon <= 0 {
+            return "", fail("malformed response header")
+        }
+        name := lwr(substr(line, 0, colon))
+        value := trim(substr(line, colon + 1, len(line)))
+        if name == "upgrade" {
+            hs.upgrade_count = hs.upgrade_count + 1
+            hs.upgrade = token_has(value, "websocket")
+        }
+        if name == "connection" {
+            hs.connection_count = hs.connection_count + 1
+            hs.connection = token_has(value, "upgrade")
+        }
+        if name == "sec-websocket-extensions" {
+            return "", fail("unsolicited extension response")
+        }
+        if name == "sec-websocket-accept" {
+            hs.accept_count = hs.accept_count + 1
+            hs.accept = value
+        }
+        if name == "sec-websocket-protocol" {
+            hs.protocol_count = hs.protocol_count + 1
+            hs.protocol = value
+        }
+        pos = line_end + 2
+    }
+    if hs.upgrade_count != 1 || hs.connection_count != 1 || hs.upgrade != 1 || hs.connection != 1 {
+        return "", fail("missing Upgrade or Connection token")
+    }
+    if hs.accept_count != 1 {
+        return "", fail("missing or duplicate Sec-WebSocket-Accept")
+    }
+    expected := base64.encode(sha1.sum((nonce + WS_GUID) as []byte))
+    if hs.accept != expected {
+        return "", fail("invalid Sec-WebSocket-Accept")
+    }
+    if hs.protocol_count > 1 {
+        return "", fail("duplicate subprotocol response")
+    }
+    if hs.protocol_count == 1 {
+        found := false
+        i := 0
+        for i < len(offered) {
+            if hs.protocol == offered[i] {
+                found = true
+            }
+            i = i + 1
+        }
+        if !found {
+            return "", fail("server selected unoffered subprotocol")
+        }
+    }
+    return hs.protocol, nil
+}
+
+// DialResult is the outcome of Dial: the validated conn, the raw
+// response head (W8 — a failed upgrade still renders an HTTP-flavored
+// response), and the negotiated subprotocol.
+struct DialResult { conn: Conn, header: str, protocol: str }
+
+fn badresult(e: err) -> [DialResult, err] {
+    return DialResult{conn: badconn(), header: "", protocol: ""}, e
+}
+
+fn as_wire(c: net.Conn) -> Wire {
+    return c
+}
+
+fn as_wire_tls(c: tls.Conn) -> Wire {
+    return c
+}
+
+// WsBase is the dialed socket for a ws target — for wss through a
+// proxy the CONNECT tunnel is already established on it.
+struct WsBase { conn: net.Conn, via: bool, pauth: str }
+
+// ws_base_conn resolves the proxy (W2 — proxy_url/env, ADR-0046/0047
+// semantics) and dials the base socket: proxy host:port when one
+// applies, origin otherwise; for wss the CONNECT tunnel is completed
+// here so the caller's TLS/bridge path runs on the tunnel unchanged.
+// pauth is the proxy credential a proxied plaintext handshake must
+// emit as Proxy-Authorization.
+fn ws_base_conn(u: WsUrl, req: ref model.Req, timeout_ms: int) -> [WsBase, err] {
+    bad := WsBase{conn: net.Conn{fd: -1, st: nil, g: 0}, via: false, pauth: ""}
+    [pxy, pxe] = http.ResolveWsProxy(req, u.host, u.port, u.secure)
+    if pxe != nil {
+        return bad, pxe
+    }
+    dhost := u.host
+    dport := u.port
+    if pxy.via {
+        dhost = pxy.host
+        dport = pxy.port
+    }
+    [raw, de] = http.DialOwnedTCP(dhost, dport, timeout_ms)
+    if de != nil {
+        return bad, de
+    }
+    if u.secure && pxy.via {
+        ce := http.ProxyConnect(raw, u.host + ":" + itoa(u.port), pxy.auth, timeout_ms)
+        if ce != nil {
+            raw.close()
+            return bad, ce
+        }
+    }
+    return WsBase{conn: raw, via: pxy.via, pauth: pxy.auth}, nil
+}
+
+// WsForm is a proxied plaintext handshake's request shape: absolute
+// ws:// URI target + the header block with Proxy-Authorization.
+struct WsForm { u: WsUrl, extra: str }
+
+// ws_proxy_form gives the request shape a proxied plaintext handshake
+// sends: the absolute http:// URI (transport reuse — the same shape
+// h1 emits for plaintext http through a proxy; proxies refuse non-http
+// absolute-URIs) and a Proxy-Authorization line when the proxy URL
+// carries creds and the caller didn't already supply one.
+fn ws_proxy_form(u: WsUrl, extra: str, pauth: str) -> WsForm {
+    u2 := WsUrl{host: u.host, port: u.port, path: "http://" + u.host + port_suffix(u.port, u.secure) + u.path, secure: u.secure}
+    lx := lwr(extra)
+    hp := find(lx, "proxy-authorization:")
+    caller_set := hp == 0 || (hp >= 2 && substr(lx, hp - 2, hp) == "\r\n")
+    if len(pauth) > 0 && !caller_set {
+        extra = extra + "Proxy-Authorization: " + pauth + "\r\n"
+    }
+    return WsForm{u: u2, extra: extra}
+}
+
+// Dial connects u over the owned transport (W1/W2/W8): ws:// dials
+// DialOwnedTCP, wss:// WrapOwnedTLS with u.host as SNI/cert identity
+// and req's TLS knobs. extra is the caller's verbatim header block
+// (enabled rows, cookies, auth, user-agent); subs the offer list,
+// validated before dialing. timeout_ms bounds connect + each write —
+// reads are unbounded once connected (W6; the runtime widens the
+// deadline per-op). max_frame/max_message carry the mirror caps
+// (1 MiB / 4 MiB); zeroes take the std defaults.
+fn Dial(u: WsUrl, req: model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    ve := ValidateSubprotocols(subs)
+    if ve != nil {
+        return badresult(ve)
+    }
+    if timeout_ms <= 0 {
+        timeout_ms = 10000
+    }
+    if max_frame <= 0 {
+        max_frame = 1048576
+    }
+    if max_message <= 0 {
+        max_message = 4194304
+    }
+    reqbox := new(req)
+    [b, be2] = ws_base_conn(u, reqbox, timeout_ms)
+    if be2 != nil {
+        return badresult(be2)
+    }
+    raw := b.conn
+    if u.secure {
+        [tv, te] = http.WrapOwnedTLS(raw, u.host, reqbox, timeout_ms)
+        if te != nil {
+            return badresult(te)
+        }
+        return dial_finish(as_wire_tls(tv), u, extra, subs, timeout_ms, max_frame, max_message)
+    }
+    if b.via {
+        f := ws_proxy_form(u, extra, b.pauth)
+        return dial_finish(as_wire(raw), f.u, f.extra, subs, timeout_ms, max_frame, max_message)
+    }
+    return dial_finish(as_wire(raw), u, extra, subs, timeout_ms, max_frame, max_message)
+}
+
+// DialInteractive is Dial for the worker-driven session (WI-0021 P6):
+// after the handshake the conn's wire is swapped for a PollWire so the
+// worker can poll reads without losing partial frames. For wss the
+// real socket is loopback-bridged first — TLS reads can't be polled
+// directly (sock_readn drops partial records on socket timeout), so
+// the bridge's record-atomic pump feeds the TLS inner socket complete
+// records only.
+fn DialInteractive(u: WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    ve := ValidateSubprotocols(subs)
+    if ve != nil {
+        return badresult(ve)
+    }
+    if timeout_ms <= 0 {
+        timeout_ms = 10000
+    }
+    if max_frame <= 0 {
+        max_frame = 1048576
+    }
+    if max_message <= 0 {
+        max_message = 4194304
+    }
+    [b, be2] = ws_base_conn(u, req, timeout_ms)
+    if be2 != nil {
+        return badresult(be2)
+    }
+    raw := b.conn
+    if u.secure {
+        [pair, be] = http.LoopbackPair(timeout_ms)
+        if be != nil {
+            raw.close()
+            return badresult(be)
+        }
+        dead := mkshared(0)
+        spawnBlocking http.BridgeIn(pair.relay, raw, dead)
+        spawnBlocking http.BridgeOut(pair.relay, raw, dead)
+        [tv, te] = http.WrapOwnedTLS(pair.inner, u.host, req, timeout_ms)
+        if te != nil {
+            pair.inner.close()
+            raw.close()
+            return badresult(te)
+        }
+        [res, e2] = dial_finish(as_wire_tls(tv), u, extra, subs, timeout_ms, max_frame, max_message)
+        if e2 != nil {
+            return res, e2
+        }
+        pw := new(PollWire{inner: res.conn.wire, poll_ms: model.STREAM_POLL_MS, stash: mkslice(byte, 0)})
+        res.conn.wire = pw.aswire()
+        return res, nil
+    }
+    fu := u
+    fx := extra
+    if b.via {
+        f := ws_proxy_form(u, extra, b.pauth)
+        fu = f.u
+        fx = f.extra
+    }
+    [res2, e3] = dial_finish(as_wire(raw), fu, fx, subs, timeout_ms, max_frame, max_message)
+    if e3 != nil {
+        return res2, e3
+    }
+    pw2 := new(PollWire{inner: res2.conn.wire, poll_ms: model.STREAM_POLL_MS, stash: mkslice(byte, 0)})
+    res2.conn.wire = pw2.aswire()
+    return res2, nil
+}
+
+fn dial_finish(c: Wire, u: WsUrl, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [DialResult, err] {
+    [nonce, ne] = Nonce()
+    if ne != nil {
+        c.close()
+        return badresult(ne)
+    }
+    head := BuildRequestHead(u, nonce, extra, subs)
+    we := write_all_deadline(c, head, now_ms() + timeout_ms)
+    if we != nil {
+        c.close()
+        return badresult(we)
+    }
+    [hs, re] = read_handshake(c, timeout_ms)
+    if re != nil {
+        c.close()
+        return badresult(re)
+    }
+    [protocol, ve] = ValidateHandshake(hs.header, nonce, subs)
+    if ve != nil {
+        c.close()
+        return DialResult{conn: badconn(), header: hs.header, protocol: ""}, ve
+    }
+    conn := newconn(c, hs.tail, protocol, timeout_ms, max_frame, max_message)
+    return DialResult{conn: conn, header: hs.header, protocol: protocol}, nil
+}

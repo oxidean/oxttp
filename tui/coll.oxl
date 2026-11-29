@@ -8,6 +8,7 @@ package main
 import "std/errors"
 import "std/os"
 import "std/net/tls"
+import "std/encoding/base64"
 import "std/encoding/json"
 import "github.com/oxidean/oxttp/core/capture"
 import "github.com/oxidean/oxttp/core/collection"
@@ -419,6 +420,34 @@ fn ct_str(i: int) -> str {
     return "application/json"
 }
 
+// kv_from_names builds a single-column table from a string list —
+// gRPC proto files/import_paths render this way (name column only).
+fn kv_from_names(xs: []str) -> KVTable {
+    t := new_kv()
+    t.rows = mkslice(KVRow, 0)
+    i := 0
+    for i < len(xs) {
+        t.rows = push(t.rows, KVRow{name: xs[i], value: "", enabled: true})
+        i = i + 1
+    }
+    t.rows = push(t.rows, KVRow{name: "", value: "", enabled: true})
+    return t
+}
+
+// kv_names_of reads back the name column — the trailing empty row
+// never lands in the request file.
+fn kv_names_of(t: KVTable) -> []str {
+    out := mkslice(str, 0)
+    i := 0
+    for i < len(t.rows) {
+        if len(t.rows[i].name) > 0 {
+            out = push(out, t.rows[i].name)
+        }
+        i = i + 1
+    }
+    return out
+}
+
 fn kv_from(rows: []model.KV) -> KVTable {
     t := new_kv()
     out := mkslice(KVRow, 0)
@@ -696,6 +725,19 @@ fn draft_from_request(r: own collection.PRequest, path: str) -> RDraft {
         d.gql_vars = new_text_view(r.graphql.variables)
         d.gql_op = new_line_edit(r.graphql.operation_name)
     }
+    if d.kind == KGrpc && r.grpc != nil {
+        d.grpc_method = new_line_edit(r.grpc.method)
+        d.grpc_authority = new_line_edit(r.grpc.authority)
+        d.body = new_text_view(r.grpc.message)
+        if r.grpc.proto != nil {
+            d.proto_files = kv_from_names(r.grpc.proto.files)
+            d.proto_paths = kv_from_names(r.grpc.proto.import_paths)
+        }
+    }
+    if d.kind == KWs && r.websocket != nil {
+        d.body = new_text_view(r.websocket.message)
+        d.ws_binary = r.websocket.binary
+    }
     // Seed through a temporary app-shaped table projection; the draft then
     // receives a deep copy so tabs never alias editor rows.
     tmp := new_app()
@@ -783,10 +825,11 @@ fn opts_render(r: ref collection.PRequest) -> str {
 fn draft_to_request(a: ref App) -> own collection.PRequest {
     r := new(collection.PRequest)
     r.method = a.method
-    if a.kind == KGraphql {
+    if a.kind == KGraphql || a.kind == KGrpc || a.kind == KWs {
         // method is not a GraphQL file field (upstream Kind.Fields);
         // keep it empty so marshal omits it. plan_req still lowers the
-        // wire send to POST.
+        // wire send to POST. gRPC/WS carry no method field either —
+        // upstream rejects `method` on grpc requests (spec §7).
         r.method = ""
     }
     r.url = a.url.text
@@ -819,7 +862,7 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
     // shows a placeholder, never the body — keep the file's block
     // verbatim instead of writing the placeholder out as content.
     locked := a.preq != nil && a.preq.body != nil && !a.preq.body.has_content
-    if (a.kind == KHttp || a.kind == KWs) && !locked {
+    if a.kind == KHttp && !locked {
         text := join_lines(a.body.lines)
         if len(text) > 0 {
             b := new(collection.PBody)
@@ -843,6 +886,23 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
         g.variables = join_lines(a.gql_vars.lines)
         g.operation_name = a.gql_op.text
         r.graphql = g
+    }
+    if a.kind == KGrpc {
+        g := new(collection.PGrpc)
+        g.method = a.grpc_method.text
+        g.message = join_lines(a.body.lines)
+        g.authority = a.grpc_authority.text
+        p := new(collection.PProto)
+        p.files = kv_names_of(a.proto_files)
+        p.import_paths = kv_names_of(a.proto_paths)
+        g.proto = p
+        r.grpc = g
+    }
+    if a.kind == KWs {
+        w := new(collection.PWebsocket)
+        w.message = join_lines(a.body.lines)
+        w.binary = a.ws_binary
+        r.websocket = w
     }
     atype := lower_ascii(oauth_value(a, "type"))
     if atype == "oauth2" || atype == "oauth 2.0" {
@@ -887,8 +947,12 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
         if a.kind != KGraphql {
             r.graphql = a.preq.graphql
         }
-        r.grpc = a.preq.grpc
-        r.websocket = a.preq.websocket
+        if a.kind != KGrpc {
+            r.grpc = a.preq.grpc
+        }
+        if a.kind != KWs {
+            r.websocket = a.preq.websocket
+        }
         if r.body == nil && locked {
             r.body = a.preq.body
         }
@@ -1272,6 +1336,9 @@ fn url_preview(a: ref App) -> str {
 // warns toast at info level, and a staged SendPlan returns ESend so
 // the loop can paint "Sending…" before exec_send blocks.
 fn begin_send(a: mut App) -> int {
+    if stream_kind(a.kind) {
+        return begin_stream_send(a)
+    }
     a.pending_preq = draft_to_request(a)
     a.pending_name = a.tabs[a.cur_tab].title
     return begin_send_preq(a)
@@ -1300,7 +1367,7 @@ fn begin_send_preq(a: mut App) -> int {
                 u0 = "http://" + u0
             }
         }
-        jar = jar_for(a, url_origin(u0))
+        jar = jar_for(a, jar_origin(u0))
     }
     sp := collection.plan_req(a.pending_preq, es, jar, a.coll_dir)
     wi := 0
@@ -1321,10 +1388,21 @@ fn begin_send_preq(a: mut App) -> int {
         // Escape cancellation is available in the synchronous send loop.
         a.oauth_status = "authorizing OAuth… browser authorization may wait up to three minutes"
     }
-    // ssl.* app settings fold into the plan (corpus §2.2): ca_bundle
-    // becomes the verify path when the request verifies; cert/key PEM
-    // text reads eagerly here (send-time files); ssl.password is the
-    // documented degrade (no encrypted-key decode).
+    if !fold_ssl(a) {
+        return ENone
+    }
+    if len(a.pending_name) == 0 {
+        a.pending_name = a.tabs[a.cur_tab].title
+    }
+    return ESend
+}
+
+// fold_ssl merges ssl.* app settings into a.pending (corpus §2.2):
+// ca_bundle becomes the verify path when the request verifies;
+// cert/key PEM text reads eagerly here (send-time files);
+// ssl.password is the documented degrade (no encrypted-key decode).
+// false = the configured identity failed to load (send aborted).
+fn fold_ssl(a: mut App) -> bool {
     if lower_ascii(a.pending.verify) != "no" && len(a.ssl_ca) > 0 {
         a.pending.verify = a.ssl_ca
     }
@@ -1334,25 +1412,25 @@ fn begin_send_preq(a: mut App) -> int {
         if !os.exists(a.ssl_cert) {
             a.toast(2, "ssl.certificate_path: file not found")
             a.pending = nil
-            return ENone
+            return false
         }
         a.pending.cert_pem = os.readfile_(a.ssl_cert)
         if len(a.pending.cert_pem) == 0 {
             a.toast(2, "ssl.certificate_path: file unreadable or empty")
             a.pending = nil
-            return ENone
+            return false
         }
         if len(a.ssl_key) > 0 {
             if !os.exists(a.ssl_key) {
                 a.toast(2, "ssl.key_file: file not found")
                 a.pending = nil
-                return ENone
+                return false
             }
             a.pending.key_pem = os.readfile_(a.ssl_key)
             if len(a.pending.key_pem) == 0 {
                 a.toast(2, "ssl.key_file: file unreadable or empty")
                 a.pending = nil
-                return ENone
+                return false
             }
         }
         if len(a.ssl_pass) > 0 {
@@ -1361,15 +1439,17 @@ fn begin_send_preq(a: mut App) -> int {
             a.toast(2, "ssl.password: encrypted private keys unsupported in this build")
         }
     }
-    if len(a.pending_name) == 0 {
-        a.pending_name = a.tabs[a.cur_tab].title
-    }
-    return ESend
+    return true
 }
 
 // exec_send runs the staged request through H1 — called by the event
-// loop after it paints a "Sending…" frame (the send blocks).
+// loop after it paints a "Sending…" frame (the send blocks). Stream
+// kinds route to the worker-backed path instead.
 fn exec_send(a: mut App) {
+    if stream_kind(a.kind) {
+        exec_stream_send(a)
+        return
+    }
     exec_send_t(a, http.H1{})
 }
 
@@ -1387,36 +1467,12 @@ fn exec_send_t(a: mut App, t: http.Transport) {
         // its token endpoint traffic uses the same injected transport seam but
         // never becomes response/history data. The resource timeout starts only
         // after this returns because H1 has not yet been invoked for it.
-        a.oauth_status = "authorizing OAuth…"
-        flow := oauth.production_browser_flow()
-        ar := oauth.authorize(a.oauth_mgr, a.pending_oauth.cfg, a.pending_oauth.identity, a.pending, true, flow, t)
-        if len(ar.err) > 0 {
-            a.oauth_status = ar.err
+        oe := oauth_preflight(a, t)
+        if len(oe) > 0 {
             a.pending = nil
-            a.pending_oauth = nil
-            send_failed(a, ar.err)
+            send_failed(a, oe)
             return
         }
-        ni := 0
-        for ni < len(ar.notes) {
-            a.oauth_status = ar.notes[ni]
-            a.toast(0, ar.notes[ni])
-            ni = ni + 1
-        }
-        // OAuth owns the wire Authorization header for this send. Enabled
-        // explicit rows were already materialized by planning; replace them
-        // without touching the saved request or disabled rows.
-        let ohs: []model.Header = nil
-        hi := 0
-        for hi < len(a.pending.headers) {
-            if !ascii_eq(a.pending.headers[hi].name, "Authorization") {
-                ohs = push(ohs, a.pending.headers[hi])
-            }
-            hi = hi + 1
-        }
-        ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
-        a.pending.headers = ohs
-        a.pending_oauth = nil
     }
     [resp, e] = t.send(a.pending)
     a.pending = nil
@@ -1471,9 +1527,11 @@ fn send_failed(a: mut App, msg: str) {
     a.resp_body = ""
     a.resp_hdr_rows = nil
     a.resp_ck_rows = nil
+    a.resp_tlr_rows = nil
     a.resp_tr_rows = nil
     a.resp_events = nil
     a.resp_is_sse = false
+    a.resp_is_grpc = false
     a.msg_rows = nil
     a.msg_detail = -1
     a.msg_following = true
@@ -1527,7 +1585,7 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         if ascii_eq(resp.headers[i].name, "set-cookie") {
             cks = push(cks, resp.headers[i].value)
             if attach {
-                jar_set(a, url_origin(req_url), cookie_nv(resp.headers[i].value))
+                jar_set(a, jar_origin(req_url), cookie_nv(resp.headers[i].value))
             }
         }
         i = i + 1
@@ -1574,9 +1632,11 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     a.resp_tr_rows = trs
     // SSE/stream responses carry a message log (corpus §4.15); the
     // first response tab relabels Events/Messages and renders rows.
-    a.resp_events = resp.events
     a.resp_is_sse = false
+    a.resp_is_grpc = false
+    a.resp_tlr_rows = nil
     if resp.events != nil {
+        a.resp_events = copy_evs(resp.events[0:])
         i := 0
         for i < len(resp.headers) {
             if ascii_eq(resp.headers[i].name, "content-type") && media_type_is(resp.headers[i].value, "text/event-stream") {
@@ -1584,10 +1644,11 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
             }
             i = i + 1
         }
-        a.msg_rows = build_msg_rows(resp.events)
+        a.msg_rows = build_msg_rows(resp.events[0:])
         a.msg_detail = -1
         a.msg_following = true
     } else {
+        a.resp_events = nil
         a.msg_rows = nil
         a.msg_detail = -1
         a.msg_following = true
@@ -1737,6 +1798,10 @@ fn graphql_error_count(body: []byte) -> int {
 
 fn resp_tab_label(a: ref App, i: int) -> str {
     ts := resp_tabs()
+    if i == 2 && a.resp_is_grpc {
+        // corpus §4.1: Cookies becomes Trailers for gRPC responses
+        return "Trailers"
+    }
     if i == 0 && len(a.msg_rows) > 0 {
         if a.resp_is_sse {
             return "Events"
@@ -1836,7 +1901,7 @@ fn pad3(n: int) -> str {
 }
 
 fn ws_collapse(s: str) -> str {
-    out := ""
+    out := mkslice(byte, 0)
     pending := false
     i := 0
     for i < len(s) {
@@ -1845,18 +1910,18 @@ fn ws_collapse(s: str) -> str {
             pending = true
         } else {
             if pending && len(out) > 0 {
-                out = out + " "
+                out = push(out, 32)
             }
             pending = false
             // copy the whole glyph, not one byte
             gl := term.glyph_len(s, i)
-            out = out + substr(s, i, i + gl)
+            out = bcat(out, substr(s, i, i + gl))
             i = i + gl
             continue
         }
         i = i + 1
     }
-    return out
+    return out as str
 }
 
 fn trunc_cols(s: str, max: int) -> str {
@@ -1879,6 +1944,9 @@ fn trunc_cols(s: str, max: int) -> str {
 
 fn msg_preview(ev: model.StreamEvent) -> str {
     body := ws_collapse(ev.body as str)
+    if ev.content_type == "application/octet-stream" {
+        body = base64.encode(ev.body)
+    }
     pick := ev.title
     if len(pick) == 0 {
         pick = body
@@ -1889,11 +1957,8 @@ fn msg_preview(ev: model.StreamEvent) -> str {
     return pick
 }
 
-fn build_msg_rows(evs: own []model.StreamEvent) -> []str {
+fn build_msg_rows(evs: []model.StreamEvent) -> []str {
     out := mkslice(str, 0)
-    if evs == nil {
-        return out
-    }
     i := 0
     for i < len(evs) {
         ev := evs[i]
@@ -1921,6 +1986,9 @@ fn resp_row_count(a: ref App) -> int {
         return len(a.resp_hdr_rows)
     }
     if n == "Cookies" {
+        if a.resp_is_grpc {
+            return len(a.resp_tlr_rows)
+        }
         return len(a.resp_ck_rows)
     }
     if n == "Trace" {
@@ -1942,6 +2010,9 @@ fn resp_rows_active(a: ref App) -> []str {
         return a.resp_hdr_rows
     }
     if n == "Cookies" {
+        if a.resp_is_grpc {
+            return a.resp_tlr_rows
+        }
         return a.resp_ck_rows
     }
     if n == "Trace" {

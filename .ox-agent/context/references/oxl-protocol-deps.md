@@ -15,5 +15,13 @@ manually if still open).
 | [oxidean/oxl#223](https://github.com/oxidean/oxl/issues/223) | gRPC client (depends on #218) | Posting gRPC/gRPCS |
 | [oxidean/oxl#224](https://github.com/oxidean/oxl/issues/224) | TLS 1.2 fallback | xh `--ssl=tls1.2` / legacy endpoints |
 
+WI-0021 follow-ups (filed 2026-11-28; deviations shipped, not
+blockers — closing either unlocks removing the deviation):
+
+| Issue | Surface | oxttp consumer |
+|---|---|---|
+| [oxidean/oxl#236](https://github.com/oxidean/oxl/issues/236) | AF_UNIX socket dial/listen | Posting `unix:` gRPC targets (D2) |
+| [oxidean/oxl#237](https://github.com/oxidean/oxl/issues/237) | h2 outbound flow-control pump | gRPC bodies beyond ~60 KiB/call (D3) |
+
 Already shipped upstream (no longer blockers): #125 termios, #126
 signals, #127 richer http, #128 TLS/HTTPS (`std/net/tls` + x509).
