@@ -94,9 +94,15 @@ fn jreverse_children(parent: mut JVal) {
 
 // ---------- parse ----------
 
-struct JCur { src: str, pos: int, err: int, depth: int }
+struct JCur { src: str, pos: int, err: int, depth: int, nnodes: int }
 
 let MAX_JDEPTH = 256
+// MAX_JNODES bounds total DOM nodes per parse — the JSON tree caps
+// display at 100k rows, but without a parse budget a hostile or
+// huge body allocates an unbounded DOM before tree_build ever sees
+// it. 500k nodes ≈ tens of MB worst case; past it parse fails and
+// consumers fall back to the text view.
+let MAX_JNODES = 500000
 
 fn jws(p: mut JCur) {
     for p.pos < len(p.src) {
@@ -284,7 +290,8 @@ fn jparse_val(p: mut JCur) -> own JVal {
     if p.err != 0 {
         return jnullv()
     }
-    if p.depth >= MAX_JDEPTH {
+    p.nnodes = p.nnodes + 1
+    if p.nnodes > MAX_JNODES || p.depth >= MAX_JDEPTH {
         p.err = 1
         return jnullv()
     }
@@ -432,7 +439,7 @@ fn jparse_val(p: mut JCur) -> own JVal {
 
 // jparse parses a complete JSON document; trailing content is an error.
 fn jparse(text: str) -> [own JVal, err] {
-    p := new(JCur{src: text, pos: 0, err: 0, depth: 0})
+    p := new(JCur{src: text, pos: 0, err: 0, depth: 0, nnodes: 0})
     jws(p)
     v := jparse_val(p)
     if p.err != 0 {
@@ -562,4 +569,11 @@ fn jemit(j: ref JVal) -> str {
     b := mkslice(byte, 0)
     b = jemit_into(j, b)
     return b as str
+}
+
+// parse_json — public entry over jparse for non-capture consumers
+// (the TUI JSON tree, WI-0024). Same contract: a complete JSON
+// document or an "invalid JSON" error.
+fn parse_json(text: str) -> [own JVal, err] {
+    return jparse(text)
 }

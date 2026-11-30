@@ -5,6 +5,7 @@ package main
 // must be declared before embedders (App embeds every widget type).
 // Order here is the dependency order.
 
+import "github.com/oxidean/oxttp/core/capture"
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/config"
 import "github.com/oxidean/oxttp/core/env"
@@ -119,6 +120,8 @@ struct RDraft {
     resp_view: TextView,
     resp_rows: ListCur,
     resp_events: []model.StreamEvent, // SSE/stream log; nil for unary
+    resp_tree: bool,      // body view mode: JSON tree instead of text (WI-0024)
+    tree: own JTree,      // JSON tree state; nil until built/rebuilt
     resp_is_sse: bool,   // response CT was text/event-stream → "Events" label
     resp_is_grpc: bool,  // gRPC response → "Trailers" label on the cookie slot
     msg_detail: int,     // >=0 = inspecting that event's body
@@ -147,6 +150,42 @@ struct RDraft {
     preq: own collection.PRequest,
     resp_size: int,
     elapsed_ms: float,
+}
+
+// JNode is one visible row of the JSON tree body view (WI-0024,
+// corpus §4.14 response_json.go). path identifies the node for
+// expand/filter state; kind mirrors capture.JVal kinds
+// (0 null 1 bool 2 num 3 str 4 obj 5 arr).
+struct JNode {
+    path: capture.JPath,
+    depth: int,
+    key: str,         // member key, or "[i]" for array elements
+    kind: int,
+    preview: str,     // scalar literal or "{n}"/"[n]" summary
+    has_kids: bool,
+    expanded: bool,
+    hit: bool,        // exact JSONPath filter match
+}
+
+// JTree is the JSON-tree body view state (ADR-0071/0072). root owns the
+// parsed document; rows is the flattened visible window content;
+// expanded holds JPaths of open containers; hits/filter_bad carry the
+// last applied JSONPath filter.
+struct JTree {
+    root: own capture.JVal,
+    rows: []JNode,
+    sel: int,
+    top: int,
+    expanded: []capture.JPath,
+    filter: str,
+    hits: []capture.JPath,
+    filter_bad: bool,
+    node_count: int,
+    capped: bool,
+    vis_h: int,        // visible rows window — set by render each frame
+    exp_keys: []str,   // flatten index: jpath_str of expanded containers
+    hit_exact: []str,  // flatten index: jpath_str of filter matches
+    hit_anc: []str,    // flatten index: jpath_str of match ancestors
 }
 
 // HistEnt is one in-memory history record (corpus §5.3 — S10 keeps
@@ -312,6 +351,8 @@ struct App {
     body_ct: int,        // 0 json 1 text 2 xml 3 html
     resp_view: TextView,
     resp_rows: ListCur,
+    resp_tree: bool,     // body view mode: JSON tree instead of text
+    tree: own JTree,     // JSON tree state; nil until built/rebuilt
     resp_body: str,      // received body text — save-response writes this
     resp_hdr_rows: []str,
     resp_ck_rows: []str,

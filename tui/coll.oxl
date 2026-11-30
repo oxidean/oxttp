@@ -1545,6 +1545,8 @@ fn send_failed(a: mut App, msg: str) {
     a.resp_class = 2
     a.resp_rows = new_list(resp_row_count(a))
     a.pending_preq = nil
+    a.resp_tree = false
+    a.tree = nil
     a.toast(2, "request failed: " + msg)
 }
 
@@ -1574,6 +1576,22 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         }
     }
     a.resp_view = new_text_view(text)
+    // WI-0024 (ADR-0071): JSON bodies open in the tree view by default
+    // on HTTP/graphql kinds; parse failure or stream kinds keep text.
+    a.resp_tree = false
+    a.tree = nil
+    if (kind == "" || kind == "graphql") && (resp.events == nil || len(resp.events) == 0) {
+        [jv, je] = capture.parse_json(resp.body as str)
+        if je == nil && (jv.kind == 4 || jv.kind == 5) {
+            tr := tree_build(jv)
+            if !tr.capped {
+                a.tree = tr
+                a.resp_tree = true
+            } else {
+                a.toast(0, "JSON body exceeds tree node cap — text view")
+            }
+        }
+    }
     // header/cookie/trailer rows render in received order — the
     // corpus (§4.14 tables, §7.1) pins no sort.
     hs := mkslice(str, 0)
@@ -2262,6 +2280,10 @@ fn hist_open(a: mut App) {
     d.resp_class = model.status_class(ent.status)
     d.resp_size = ent.size
     d.elapsed_ms = ent.elapsed_ms
+    // WI-0024: restored JSON bodies re-enter tree mode like fresh
+    // responses; tree_ensure lazily rebuilds and drops the flag for
+    // non-JSON/stream bodies (ADR-0072).
+    d.resp_tree = true
     a.tabs = push(a.tabs, RTab{title: t, preview: true, draft: d})
     tab_select(a, len(a.tabs) - 1)
     a.resp_rows = new_list(resp_row_count(a))

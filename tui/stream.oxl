@@ -278,6 +278,8 @@ fn stream_pane_reset(a: mut App) {
     a.resp_tlr_rows = nil
     a.resp_tr_rows = nil
     a.resp_events = nil
+    a.resp_tree = false
+    a.tree = nil
     a.resp_is_sse = false
     a.resp_is_grpc = a.stream_kind == KGrpc
     a.msg_rows = mkslice(str, 0)

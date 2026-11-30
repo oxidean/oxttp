@@ -9,3 +9,13 @@ fn test_smoke() {
     p.steps = push(p.steps, JStep{is_idx: false, name: "b", idx: 0})
     testing.expect(jwalk(j, p) == 5, "walk to array")
 }
+
+fn test_parse_json_public() {
+    [j, e] = parse_json("{\"a\":[1,2]}")
+    testing.expect(e == nil, "parse_json err")
+    testing.expect_eq(j.kind, 4, "root object kind")
+    [_, e2] = parse_json("{bad")
+    testing.expect(e2 != nil, "invalid json rejected")
+    [s, e3] = parse_json("\"txt\"")
+    testing.expect(e3 == nil && s.kind == 3, "scalar parses")
+}
