@@ -757,21 +757,34 @@ fn sug_close(a: mut App) {
         anchor: -1, sel: 0, visible: 0, cands: nil, lst_dir: "", lst_names: nil}
 }
 
-// sug_cands dispatches to the owning provider.
-fn sug_cands(a: mut App, p: int, an: SugAnchor, text: str) -> []SugCand {
+// sug_cands dispatches to the owning provider, then drops identity
+// candidates — an insert equal to the replaced span [an.start,cur)
+// would rewrite the text to itself while still eating enter/up/down.
+// This is what keeps a fully-typed name (or the Headers row's own
+// name) from pinning the session open forever.
+fn sug_cands(a: mut App, p: int, an: SugAnchor, text: str, cur: int) -> []SugCand {
+    cs := mkslice(SugCand, 0)
     if p == SugPEnvVar {
-        return sug_cands_env(a, an)
+        cs = sug_cands_env(a, an)
+    } else if p == SugPUrlSeg {
+        cs = sug_cands_urlseg(a, an, text)
+    } else if p == SugPHeader {
+        cs = sug_cands_header(a, an)
+    } else if p == SugPFilePath {
+        cs = sug_cands_filepath(a, an, text)
+    } else {
+        return mkslice(SugCand, 0)
     }
-    if p == SugPUrlSeg {
-        return sug_cands_urlseg(a, an, text)
+    span := substr(text, an.start, cur)
+    out := mkslice(SugCand, 0)
+    i := 0
+    for i < len(cs) {
+        if cs[i].insert != span {
+            out = push(out, cs[i])
+        }
+        i = i + 1
     }
-    if p == SugPHeader {
-        return sug_cands_header(a, an)
-    }
-    if p == SugPFilePath {
-        return sug_cands_filepath(a, an, text)
-    }
-    return mkslice(SugCand, 0)
+    return out
 }
 
 // sug_refresh recomputes anchor + candidates for the live session;
@@ -792,7 +805,7 @@ fn sug_refresh(a: mut App) -> bool {
         sug_close(a)
         return false
     }
-    cs := sug_cands(a, s.provider, an, text)
+    cs := sug_cands(a, s.provider, an, text, cur)
     if len(cs) == 0 {
         sug_close(a)
         return false
@@ -862,7 +875,7 @@ fn sug_try_open(a: mut App, allow_env: bool) {
         }
         an := sug_anchor(a, p, text, cur)
         if an.ok {
-            cs := sug_cands(a, p, an, text)
+            cs := sug_cands(a, p, an, text, cur)
             if len(cs) > 0 {
                 a.sug = SugSession{on: true, field: f.field, aux: f.aux,
                     provider: p, anchor: an.start, sel: 0,

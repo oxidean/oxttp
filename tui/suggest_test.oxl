@@ -242,6 +242,27 @@ fn test_sug_header_gating() {
     testing.expect(!a.sug.on, "grpc metadata excluded")
 }
 
+fn test_sug_identity_candidate_dropped() {
+    // a candidate whose insert equals the already-typed span rewrites
+    // the text to itself while still eating enter/up/down — the KV
+    // cell-edit tests pin this (enter must commit, arrows must move).
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0
+    a.headers.rows = push(a.headers.rows, KVRow{name: "X-Custom", value: "1", enabled: true})
+    a.headers.cur = 0
+    a.headers.col = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("X-Custom")
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "identity-only match leaves no session")
+    // a real prefix still opens — the filter drops identity, not all
+    a.headers.edit = new_line_edit("X-C")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "partial prefix still suggests")
+}
+
 // ---------- file-path provider ----------
 
 fn test_sug_filepath_mounts_and_accept() {
