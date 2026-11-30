@@ -829,4 +829,39 @@ fn test_marshal_redacted_masks_query_and_param_rows() {
     testing.expect_streq(u2, "https://h/x?a=1&api_key=***&b=2", "literal query masked")
     u3 := redact_url("https://h/x")
     testing.expect_streq(u3, "https://h/x", "plain url untouched")
+    // scheme-less authority forms redact userinfo too (plan_req
+    // upgrades them to http:// before send).
+    u4 := redact_url("//user:pw@h/x")
+    testing.expect_streq(u4, "//h/x", "protocol-relative userinfo stripped")
+    u5 := redact_url("user:pw@h/x")
+    testing.expect_streq(u5, "h/x", "scheme-less userinfo stripped")
+    u6 := redact_url("h:8080/x")
+    testing.expect_streq(u6, "h:8080/x", "host:port untouched")
+}
+
+fn test_marshal_redacted_credential_dependency_walk() {
+    // $-refs on credential surfaces (auth header templates, URL
+    // userinfo, secret-named params/variables) root the same
+    // transitive drop as auth fields — reachable literal definitions
+    // never reach history even with no auth block.
+    src := "name: N\nurl: https://$U:$P@api.example.test/x?api_key=$K&ok=1\nheaders:\n  - name: Authorization\n    value: Bearer $A\n  - name: X-Api-Key\n    value: lit-xkey\nparams:\n  - name: session_key\n    value: $SP\nvariable_scope:\n  variables:\n    A: $B\n    B: history-credential\n    K: query-secret\n    U: user-name\n    P: user-pass\n    SP: param-secret\n    C: plain\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "history-credential") < 0, "transitive literal dropped: " + red)
+    testing.expect(find(red, "query-secret") < 0, "query param dep dropped")
+    testing.expect(find(red, "user-name") < 0, "userinfo dep dropped")
+    testing.expect(find(red, "user-pass") < 0, "userinfo dep dropped")
+    testing.expect(find(red, "param-secret") < 0, "param dep dropped")
+    testing.expect(find(red, "lit-xkey") < 0, "secret-named header dropped")
+    testing.expect(find(red, "X-Api-Key") < 0, "secret-named header row dropped")
+    // outer templates survive — they name variables, not secrets;
+    // cred-reachable variable entries themselves drop like auth-field
+    // deps do.
+    testing.expect(find(red, "Bearer $A") >= 0, "auth header template kept")
+    testing.expect(find(red, "A: $B") < 0, "cred-reachable var entry dropped")
+    testing.expect(find(red, "api_key=$K") >= 0, "secret query template kept")
+    testing.expect(find(red, "C: plain") >= 0, "unrelated var kept")
+    testing.expect(find(red, "ok=1") >= 0, "plain query param kept")
 }

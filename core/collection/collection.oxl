@@ -1230,8 +1230,8 @@ fn has_var_ref(s: str) -> bool {
 }
 
 // auth_header reports whether a request header name conventionally
-// carries credential material — redacted snapshots drop literal values
-// for these rows; $-templates are kept (they name variables).
+// carries credential material — the fixed subset cred_header extends
+// with the secret-name heuristic.
 fn auth_header(n: str) -> bool {
     l := ascii_lower(n)
     return l == "authorization" || l == "proxy-authorization" || l == "cookie"
@@ -1246,33 +1246,100 @@ fn secret_var_name(n: str) -> bool {
     return find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "pass") >= 0 || find(l, "key") >= 0
 }
 
-// strip_url_userinfo removes "user:pass@" credentials from an absolute
-// URL. Userinfo carrying a $-template is kept so reopen-as-draft still
-// resolves; URLs without userinfo pass through unchanged.
-fn strip_url_userinfo(u: str) -> str {
+// cred_header reports whether a header name marks credential material —
+// the conventional auth headers plus any secret-named row (X-Api-Key,
+// Session-Token, ...). Redacted snapshots drop literal values for these
+// rows and root their $-refs as credential dependencies.
+fn cred_header(n: str) -> bool {
+    return auth_header(n) || secret_var_name(n)
+}
+
+// UrlSpan carries a URL's parsed spans for redaction: astart/aend bound
+// the authority component (after scheme:// or a leading //, or from the
+// start for scheme-less drafts — the span ends at the first
+// path/query/fragment delimiter); ustart/uend bound the userinfo
+// (everything through the last @), -1 when the authority carries none.
+struct UrlSpan { astart: int, aend: int, ustart: int, uend: int }
+
+fn url_spans(u: str) -> UrlSpan {
+    sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1}
     si := find(u, "://")
-    if si < 0 {
-        return u
+    if si >= 0 {
+        sp.astart = si + 3
+    } else if len(u) > 1 && byteat(u, 0) == 47 && byteat(u, 1) == 47 {
+        sp.astart = 2
     }
-    i := si + 3
-    last_at := -1
-    for i < len(u) {
-        c := byteat(u, i)
+    end := sp.astart
+    for end < len(u) {
+        c := byteat(u, end)
         if c == 47 || c == 63 || c == 35 {
             break
         }
-        if c == 64 {
+        end = end + 1
+    }
+    sp.aend = end
+    last_at := -1
+    i := sp.astart
+    for i < sp.aend {
+        if byteat(u, i) == 64 {
             last_at = i
         }
         i = i + 1
     }
-    if last_at < 0 {
+    if last_at >= 0 {
+        sp.ustart = sp.astart
+        sp.uend = last_at
+    }
+    return sp
+}
+
+// strip_url_userinfo removes "user:pass@" credentials from a URL —
+// absolute, protocol-relative (//host), and scheme-less (host/path)
+// forms alike. Userinfo carrying a $-template is kept so
+// reopen-as-draft still resolves; URLs without userinfo pass through
+// unchanged.
+fn strip_url_userinfo(u: str) -> str {
+    sp := url_spans(u)
+    if sp.uend < 0 {
         return u
     }
-    if has_var_ref(substr(u, si + 3, last_at)) {
+    if has_var_ref(substr(u, sp.ustart, sp.uend)) {
         return u
     }
-    return substr(u, 0, si + 3) + substr(u, last_at + 1, len(u))
+    return substr(u, 0, sp.ustart) + substr(u, sp.uend + 1, len(u))
+}
+
+// url_cred_refs collects $-refs from the credential-carrying parts of
+// a URL: the userinfo span and secret-named query param values — the
+// surfaces redact_url masks or keeps as templates.
+fn url_cred_refs(names: []str, u: str) -> []str {
+    sp := url_spans(u)
+    if sp.uend > sp.ustart {
+        names = collect_var_names(names, substr(u, sp.ustart, sp.uend))
+    }
+    qi := find(u, "?")
+    if qi < 0 {
+        return names
+    }
+    end := len(u)
+    hi := find(u, "#")
+    if hi > qi {
+        end = hi
+    }
+    i := qi + 1
+    for i < end {
+        j := i
+        for j < end && byteat(u, j) != 38 {
+            j = j + 1
+        }
+        pair := substr(u, i, j)
+        eq := find(pair, "=")
+        if eq > 0 && secret_var_name(substr(pair, 0, eq)) {
+            names = collect_var_names(names, substr(pair, eq + 1, len(pair)))
+        }
+        i = j + 1
+    }
+    return names
 }
 
 // redact_url strips userinfo and masks literal values of secret-named
@@ -1325,20 +1392,63 @@ fn redact_url(u: str) -> str {
 // literal credentials into history.
 fn secret_cred_vars(r: ref PRequest) -> []str {
     names := mkslice(str, 0)
-    if r.auth == nil || len(r.auth.type) == 0 {
-        return names
+    if r.auth != nil {
+        if r.auth.basic != nil {
+            names = collect_var_names(names, r.auth.basic.password)
+        }
+        if r.auth.digest != nil {
+            names = collect_var_names(names, r.auth.digest.password)
+        }
+        if r.auth.bearer_token != nil {
+            names = collect_var_names(names, r.auth.bearer_token.token)
+        }
+        if r.auth.oauth2 != nil {
+            names = collect_var_names(names, r.auth.oauth2.client_secret)
+        }
     }
-    if r.auth.basic != nil {
-        names = collect_var_names(names, r.auth.basic.password)
+    // credential surfaces outside the auth block root the same
+    // dependency walk: credential header rows, URL/proxy userinfo and
+    // secret-named query params, secret-named params/path_params rows,
+    // and secret-named variable templates.
+    i := 0
+    for i < len(r.headers) {
+        h := r.headers[i]
+        i = i + 1
+        if cred_header(h.name) {
+            names = collect_var_names(names, h.value)
+        }
     }
-    if r.auth.digest != nil {
-        names = collect_var_names(names, r.auth.digest.password)
+    if len(r.url) > 0 {
+        names = url_cred_refs(names, r.url)
     }
-    if r.auth.bearer_token != nil {
-        names = collect_var_names(names, r.auth.bearer_token.token)
+    if r.options != nil && len(r.options.proxy_url) > 0 {
+        names = url_cred_refs(names, r.options.proxy_url)
     }
-    if r.auth.oauth2 != nil {
-        names = collect_var_names(names, r.auth.oauth2.client_secret)
+    i = 0
+    for i < len(r.params) {
+        kv := r.params[i]
+        i = i + 1
+        if secret_var_name(kv.name) {
+            names = collect_var_names(names, kv.value)
+        }
+    }
+    i = 0
+    for i < len(r.path_params) {
+        pp := r.path_params[i]
+        i = i + 1
+        if secret_var_name(pp.name) {
+            names = collect_var_names(names, pp.value)
+        }
+    }
+    if r.variable_scope != nil {
+        i = 0
+        for i < len(r.variable_scope.variables) {
+            kv2 := r.variable_scope.variables[i]
+            i = i + 1
+            if secret_var_name(kv2.name) {
+                names = collect_var_names(names, kv2.value)
+            }
+        }
     }
     if r.variable_scope == nil {
         return names
@@ -1424,7 +1534,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             for i < len(r.headers) {
                 h := r.headers[i]
                 i = i + 1
-                if auth_header(h.name) && !has_var_ref(h.value) {
+                if cred_header(h.name) && !has_var_ref(h.value) {
                     continue
                 }
                 kept = push(kept, h)
@@ -1703,13 +1813,14 @@ fn marshal(r: ref PRequest) -> [str, err] {
 
 // marshal_redacted renders a request for history: auth credential
 // fields (passwords, bearer token, oauth2 client_secret), credential
-// header rows (Authorization/Proxy-Authorization/Cookie literal
-// values), URL + proxy userinfo and secret-named query params, secret
-// params/path_params rows, and secret-named variable_scope literals
-// are omitted so the stored YAML never carries secret material.
-// Non-secret auth shape (type, usernames, client_id, urls) is preserved
-// for reopen-as-draft; $-templates survive everywhere since they name
-// variables rather than secrets. Free-form surfaces (body content,
+// header rows (conventional auth names plus secret-named rows), URL
+// + proxy userinfo and secret-named query params, secret
+// params/path_params rows, and secret-named
+// variable_scope literals are omitted so the stored YAML never carries
+// secret material. $-refs on credential surfaces root the same
+// dependency walk as auth fields, so reachable literal definitions
+// drop too; outer $-templates survive since they name variables rather
+// than secrets. Free-form surfaces (body content,
 // graphql variables, scripts) carry no reliable secret signal and stay
 // verbatim — captures are response selectors, not credentials.
 fn marshal_redacted(r: ref PRequest) -> [str, err] {
