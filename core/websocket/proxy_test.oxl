@@ -94,11 +94,11 @@ fn wp_conn(c: net.Conn, script: str, cap: own []str) {
     }
     ws_write_all(c, wp_connect_reply(code) as []byte)
     if code != 200 {
-        // refusal: drain briefly in case the client pipelined, then
-        // hang up — ws_base_conn closes its side on the error anyway
+        // refusal: record the CONNECT head before the bounded drain so a
+        // silent client can't stall the fixture past the test's wait.
+        cap[0] = head
         scratch := mkslice(byte, 512)
         [_n, _e2] = c.read(scratch)
-        cap[0] = head
         c.close()
         return
     }
@@ -219,13 +219,45 @@ fn test_ws_proxy_connect_tunnel() {
     testing.expect(find(dump, "Host: echo.example:8443") >= 0, "CONNECT host: " + dump)
     testing.expect(find(dump, "Proxy-Authorization: Basic dXNlcjpwdw==") >= 0, "CONNECT auth: " + dump)
     testing.expect(find(dump, "User-Agent: oxttp/") >= 0, "CONNECT UA: " + dump)
-    // tunneled ws phase — origin-form, origin Host, no proxy headers
-    testing.expect(find(dump, "GET /chat?x=1 HTTP/1.1") >= 0, "origin-form inside tunnel: " + dump)
-    testing.expect(find(dump, "Host: echo.example:8443") >= 0, "tunnel host row: " + dump)
-    testing.expect(find(dump, "Upgrade: websocket") >= 0, "upgrade inside tunnel")
-    testing.expect(find(dump, "F 1 1 1 12 68656c6c6f2074756e6e656c") >= 0, "text frame through tunnel: " + dump)
-    testing.expect(find(dump, "F 2 1 1 2 0102") >= 0, "binary frame through tunnel: " + dump)
-    testing.expect(find(dump, "F 8 1 1") >= 0, "close frame through tunnel: " + dump)
+    // tunneled ws phase — split the dump so proxy headers can't leak
+    // past the CONNECT head into the origin-form handshake.
+    ti := find(dump, "-- tunnel --\n")
+    testing.expect(ti >= 0, "tunnel marker present: " + dump)
+    tunnel := ""
+    if ti >= 0 {
+        tunnel = substr(dump, ti + 13, len(dump))
+    }
+    testing.expect(find(tunnel, "GET /chat?x=1 HTTP/1.1") >= 0, "origin-form inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "Host: echo.example:8443") >= 0, "tunnel host row: " + tunnel)
+    testing.expect(find(tunnel, "Upgrade: websocket") >= 0, "upgrade inside tunnel")
+    testing.expect(find(tunnel, "Proxy-Authorization") < 0, "no proxy auth inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "Proxy-Connection") < 0, "no proxy-connection inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 1 1 1 12 68656c6c6f2074756e6e656c") >= 0, "text frame through tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 2 1 1 2 0102") >= 0, "binary frame through tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 8 1 1") >= 0, "close frame through tunnel: " + tunnel)
+    f.l.close()
+}
+
+fn test_ws_proxy_connect_https_env_selection() {
+    // wss maps to the https proxy slot: https_proxy in proxy_env must
+    // select the CONNECT proxy, and an unresolvable origin proves the
+    // tunnel carried the dial.
+    f := wp_start("C 200\nE")
+    rq := wp_req()
+    rq.proxy_env = push(rq.proxy_env, "https_proxy=http://127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("wss://echo.example:8443/chat")
+    testing.expect(ue == nil, "url parse")
+    [r, de] = wp_dial_tunnel(u, new(rq))
+    testing.expect(de == nil, "https_proxy env selects CONNECT proxy: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("env proxy")
+    testing.expect(we == nil, "write_text: " + errstr(we))
+    [_m, re] = conn.read_message()
+    testing.expect(re == nil, "read echo: " + errstr(re))
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := wp_wait(f)
+    testing.expect_eq(find(dump, "CONNECT echo.example:8443 HTTP/1.1"), 0, "CONNECT sent via https_proxy: " + dump)
     f.l.close()
 }
 
