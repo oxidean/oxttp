@@ -1247,7 +1247,7 @@ fn secret_var_name(n: str) -> bool {
     // compounds (mytoken, apikey, accessToken) still classify; the
     // short ambiguous terms pass/key are segment-matched below so
     // passenger_id, keyboard, monkey, compass stay ordinary.
-    if find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0 || find(l, "password") >= 0 || find(l, "passwd") >= 0 || find(l, "passphrase") >= 0 || find(l, "passcode") >= 0 || find(l, "apikey") >= 0 || find(l, "accesskey") >= 0 || find(l, "privatekey") >= 0 || find(l, "secretkey") >= 0 || find(l, "sessionkey") >= 0 || find(l, "encryptionkey") >= 0 || find(l, "signingkey") >= 0 || find(l, "sshkey") >= 0 {
+    if find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0 || find(l, "password") >= 0 || find(l, "passwd") >= 0 || find(l, "passphrase") >= 0 || find(l, "passcode") >= 0 || find(l, "apikey") >= 0 || find(l, "accesskey") >= 0 || find(l, "privatekey") >= 0 || find(l, "secretkey") >= 0 || find(l, "sessionkey") >= 0 || find(l, "encryptionkey") >= 0 || find(l, "signingkey") >= 0 || find(l, "sshkey") >= 0 || find(l, "pwd") >= 0 || find(l, "passkey") >= 0 {
         return true
     }
     // pass/key match only as whole segments of the ORIGINAL name —
@@ -1501,8 +1501,9 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
             // ${...} span ($$ collapses to a literal dollar and can
             // never carry '?'): resolve through variable_scope — a
             // resolved value containing '?' makes the ref the query
-            // delimiter, so literal pairs after it still classify.
-            if qi < 0 && ni > i + 2 && byteat(u, i + 1) == 123 {
+            // delimiter, so literal pairs after it still classify; a
+            // resolved '#' opens the fragment even after '?' was seen.
+            if ni > i + 2 && byteat(u, i + 1) == 123 {
                 tsrc := substr(u, i, ni)
                 tv := subst_iter(tsrc, svars)
                 if tv != tsrc {
@@ -1516,7 +1517,9 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                         break
                     }
                     if qp >= 0 {
-                        qi = ni - 1
+                        if qi < 0 {
+                            qi = ni - 1
+                        }
                         if hp >= 0 {
                             hi = ni
                             break
@@ -1530,7 +1533,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
         c := byteat(u, i)
         if c == 63 && qi < 0 {
             qi = i
-        } else if c == 36 && qi < 0 && i + 1 < len(u) && cred_name_start(byteat(u, i + 1)) {
+        } else if c == 36 && i + 1 < len(u) && cred_name_start(byteat(u, i + 1)) {
             // bare $NAME refs aren't tpl_skip spans — same rule.
             j := i + 1
             for j < len(u) && cred_name_char(byteat(u, j)) {
@@ -1546,7 +1549,9 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                     break
                 }
                 if qp >= 0 {
-                    qi = j - 1
+                    if qi < 0 {
+                        qi = j - 1
+                    }
                     if hp >= 0 {
                         hi = j
                         break
@@ -1658,16 +1663,24 @@ fn scope_lookup(vars: []model.KV, name: str) -> str {
     return v
 }
 
-// subst_iter applies model.substitute until the result stabilizes —
-// scope entries chain ($HN → $KIND → Authorization) and the planner's
-// ordered scoped_env resolves them transitively against previously
-// resolved entries. Bounded against reference cycles.
+// subst_iter applies env.substitute — the send path's own substitution
+// — until the result stabilizes. scope entries chain ($HN → $KIND →
+// Authorization) and scoped_env resolves them transitively against
+// previously resolved entries. env parity matters: ${...} accepts any
+// text up to '}' (${QN-X}, ${}), not just identifiers — model.substitute
+// would leave those templates literal and under-redact. Bounded
+// against reference cycles.
 fn subst_iter(s: str, vars: []model.KV) -> str {
+    if len(vars) == 0 || find(s, "$") < 0 {
+        return s
+    }
+    set := new(env.EnvSet)
+    set.layers = push(set.layers, env.EnvLayer{name: "variable_scope", source: "file", vars: vars})
     out := s
     i := 0
     for i < 8 {
-        nxt := model.substitute(out, vars)
-        if nxt == out {
+        [nxt, ne] = env.substitute(out, set, false)
+        if ne != nil || nxt == out {
             return out
         }
         out = nxt
@@ -1779,6 +1792,12 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
         j := sc.pend
         if sc.ne > i && pair_name_secret(substr(u, i, sc.ne), svars) {
             ns = ns_refs(ns, substr(u, sc.vs, j), true)
+        } else if sc.ne == i && sc.vs > i {
+            // empty pair name — a leading '=' (literal or
+            // template-resolved, ?${EQ}token=$TOK) — the value is
+            // itself pair-shaped text; root credential positions
+            // inside it rather than skipping classification.
+            ns = row_cred_refs(ns, substr(u, sc.vs, j), svars)
         } else if sc.ne > i {
             v := substr(u, sc.vs, j)
             dv := v
@@ -1917,6 +1936,118 @@ fn redact_url_maybe_sv(s: str, svars: []model.KV) -> str {
     return s
 }
 
+// pairtext_ok reports whether s is shaped like query-pair text — every
+// '&'-separated segment either carries no '=' (a flag) or has a
+// tokenish name ([A-Za-z0-9_.${}-]). Prose like "the key= is missing"
+// and JSON like {"a":"token=x"} fail the name check so free-form
+// values are never mangled by the pair-text path.
+fn pairtext_ok(s: str) -> bool {
+    i := 0
+    n := len(s)
+    for i < n {
+        j := i
+        for j < n && byteat(s, j) != 38 {
+            j = j + 1
+        }
+        eq := find(substr(s, i, j), "=")
+        if eq > 0 {
+            nm := substr(s, i, i + eq)
+            k := 0
+            for k < len(nm) {
+                c := byteat(nm, k)
+                ok := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46 || c == 36 || c == 123 || c == 125
+                if !ok {
+                    return false
+                }
+                k = k + 1
+            }
+        }
+        if j >= n {
+            break
+        }
+        i = j + 1
+    }
+    return true
+}
+
+// redact_value_sv redacts credential material in a free-text value:
+// URL-shaped or '?'-carrying text goes through redact_url_sv; bare
+// k=v pair text (variable_scope literals, kept row values) masks
+// secret-named pair values via a synthetic query region. pairtext_ok
+// keeps prose and JSON-shaped content untouched.
+fn redact_value_sv(s: str, svars: []model.KV) -> str {
+    if urlish(s) || find(s, "?") >= 0 {
+        return redact_url_sv(s, svars)
+    }
+    if find(s, "=") < 0 || !pairtext_ok(s) {
+        return s
+    }
+    out := redact_url_sv("?" + s, svars)
+    return substr(out, 1, len(out))
+}
+
+// free_cred_refs roots $-refs in credential positions of non-URL text —
+// userinfo-shaped spans ($U:$P@h carries no scheme but is still
+// credential material) and secret-named k=v pairs. Used for
+// variable_scope literals that aren't URL-shaped enough for
+// url_cred_refs.
+fn free_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    // userinfo shape only counts in whitespace-free text — prose like
+    // "Contact: $A@b.com" is not an authority.
+    clean := true
+    k := 0
+    for k < len(s) {
+        if byteat(s, k) <= 32 {
+            clean = false
+            break
+        }
+        k = k + 1
+    }
+    if clean {
+        sp := url_spans(s)
+        if sp.uend > sp.ustart {
+            ns = ns_refs(ns, substr(s, sp.ustart, sp.uend), true)
+        }
+    }
+    if find(s, "=") >= 0 && pairtext_ok(s) {
+        ns = url_cred_refs(ns, "?"+s, svars)
+    }
+    return ns
+}
+
+// scope_val_cred_refs roots $-refs in credential positions of a
+// variable_scope literal — URL-shaped or '?'-carrying values through
+// url_cred_refs, userinfo-shaped or k=v pair text through
+// free_cred_refs. Runs for every scope entry, not only
+// credential-rooted ones, so a plain CONFIG: token=$TOK can't smuggle
+// TOK's literal past the dependency walk.
+fn scope_val_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    if len(s) == 0 {
+        return ns
+    }
+    if urlish(s) || find(s, "?") >= 0 {
+        return url_cred_refs(ns, s, svars)
+    }
+    return free_cred_refs(ns, s, svars)
+}
+
+// row_cred_refs roots $-refs in credential positions of a kept row
+// value — URL-shaped or '?'-carrying values go through url_cred_refs,
+// bare k=v pair text through the synthetic-query trick. Other values
+// carry no reliable credential signal.
+fn row_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    if len(s) == 0 {
+        return ns
+    }
+    if urlish(s) || find(s, "?") >= 0 {
+        return url_cred_refs(ns, s, svars)
+    }
+    if find(s, "=") >= 0 && pairtext_ok(s) {
+        return url_cred_refs(ns, "?"+s, svars)
+    }
+    return ns
+}
+
 // redact_url strips userinfo and masks literal values of secret-named
 // query params (api_key, access_token, ...), recursing into query
 // values that are themselves URLs (?next=https://u:p@h/). $-templates
@@ -1954,6 +2085,11 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
         prev_pend = j
         if mask {
             out = out + substr(u, i, sc.vs) + "***"
+        } else if sc.ne == i && sc.vs > i {
+            // empty pair name — a leading '=' (literal or
+            // template-resolved) — the value is itself pair-shaped
+            // text; redact credential positions inside it.
+            out = out + substr(u, i, sc.vs) + redact_value_sv(substr(u, sc.vs, j), svars)
         } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
             out = out + substr(u, i, sc.vs) + redact_url_sv(substr(u, sc.vs, j), svars)
         } else if sc.ne > i {
@@ -2035,6 +2171,10 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         i = i + 1
         if cred_header(scope_resolve(h.name, r)) {
             ns = ns_refs(ns, h.value, true)
+        } else {
+            // non-credential names can still carry credentialed URLs
+            // or k=v secrets in the value — root their $-refs too.
+            ns = row_cred_refs(ns, h.value, svars)
         }
     }
     if len(r.url) > 0 {
@@ -2049,6 +2189,8 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         i = i + 1
         if secret_var_name(scope_resolve(kv.name, r)) {
             ns = ns_refs(ns, kv.value, true)
+        } else {
+            ns = row_cred_refs(ns, kv.value, svars)
         }
     }
     i = 0
@@ -2057,6 +2199,8 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         i = i + 1
         if secret_var_name(pp.name) {
             ns = ns_refs(ns, pp.value, true)
+        } else {
+            ns = row_cred_refs(ns, pp.value, svars)
         }
     }
     if r.body != nil {
@@ -2074,6 +2218,8 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             // dependency (and the encoder keeps the row verbatim).
             if secret_var_name(fnm) && sub_on {
                 ns = ns_refs(ns, kv.value, true)
+            } else if sub_on {
+                ns = row_cred_refs(ns, kv.value, svars)
             }
         }
         i = 0
@@ -2083,7 +2229,12 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             if secret_var_name(mp.name) && subbody_on(r) {
                 ns = ns_refs(ns, mp.value, true)
                 ns = ns_refs(ns, mp.file, true)
+            } else if subbody_on(r) {
+                ns = row_cred_refs(ns, mp.value, svars)
             }
+        }
+        if subbody_on(r) {
+            ns = row_cred_refs(ns, r.body.content, svars)
         }
     }
     if r.variable_scope != nil {
@@ -2094,6 +2245,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             if secret_var_name(kv2.name) {
                 ns = ns_refs(ns, kv2.value, true)
             }
+            ns = scope_val_cred_refs(ns, kv2.value, svars)
         }
     }
     if r.variable_scope == nil {
@@ -2123,7 +2275,10 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             } else if urlish(kv2.value) {
                 ns = url_cred_refs(ns, kv2.value, svars)
             } else {
-                ns = ns_refs(ns, kv2.value, false)
+                // non-URL values root only credential positions
+                // (userinfo-shaped spans, secret k=v pairs) — rooting
+                // every ref dropped innocent templates like $VERSION.
+                ns = free_cred_refs(ns, kv2.value, svars)
             }
         }
         if len(ns.names) == before {
@@ -2187,6 +2342,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 if cred_header(scope_resolve(h.name, r)) && !has_var_ref(h.value) {
                     continue
                 }
+                h.value = redact_value_sv(h.value, svars)
                 kept = push(kept, h)
             }
             if len(kept) > 0 {
@@ -2206,6 +2362,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 if secret_var_name(scope_resolve(kv.name, r)) && !has_var_ref(kv.value) {
                     continue
                 }
+                kv.value = redact_value_sv(kv.value, svars)
                 kept = push(kept, kv)
             }
             if len(kept) > 0 {
@@ -2228,7 +2385,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             it := new(yaml.YNode)
             it.kind = 1
             yput_str(it, "name", row.name)
-            yput_str(it, "value", row.value)
+            pv := row.value
+            if redact {
+                pv = redact_value_sv(pv, svars)
+            }
+            yput_str(it, "value", pv)
             pp.items = push(pp.items, it)
         }
         yput(root, "path_params", pp)
@@ -2238,7 +2399,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         bm := new(yaml.YNode)
         bm.kind = 1
         if b.has_content {
-            yput_str(bm, "content", b.content)
+            cv := b.content
+            if redact {
+                cv = redact_value_sv(cv, svars)
+            }
+            yput_str(bm, "content", cv)
         }
         if b.has_form_data {
             if redact {
@@ -2258,6 +2423,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     if secret_var_name(fnm) && !(sub_on && has_var_ref(kv.value)) {
                         continue
                     }
+                    kv.value = redact_value_sv(kv.value, svars)
                     kept = push(kept, kv)
                 }
                 if len(kept) > 0 {
@@ -2277,6 +2443,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     if secret_var_name(mp.name) && !(subbody_on(r) && (has_var_ref(mp.value) || has_var_ref(mp.file))) {
                         continue
                     }
+                    mp.value = redact_value_sv(mp.value, svars)
                     kept = push(kept, mp)
                 }
                 if len(kept) > 0 {
@@ -2495,7 +2662,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             }
             vv := kv2.value
             if redact {
-                vv = redact_url_maybe_sv(vv, svars)
+                vv = redact_value_sv(vv, svars)
             }
             yput_str(inner, kv2.name, vv)
         }
@@ -2525,25 +2692,32 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // + proxy userinfo and secret-named query params, secret
 // params/path_params rows, and secret-named
 // variable_scope literals are omitted so the stored YAML never carries
-// secret material. $-refs on credential surfaces root the same
-// dependency walk as auth fields, so reachable literal definitions
-// drop too; outer $-templates survive since they name variables rather
-// than secrets. Row names that substitute at send time (headers,
-// params, form_data when substitute_body_variables is on) resolve
-// through variable_scope before classification; path_params and
-// multipart names never substitute and classify literally. Query-pair
-// names resolve the same way, then percent-decode. Authority-position
-// URL templates ($BASE, ${SCHEME}://...) root the walk only when their
+// secret material. Kept row values and scope literals still pass
+// through value redaction — credentialed URLs lose userinfo and
+// secret query pairs, and bare k=v pair text masks secret-named
+// pairs — while $-refs on credential surfaces (including inside
+// non-secret row values and every scope literal's credential
+// positions) root the same dependency walk as auth fields, so
+// reachable literal definitions drop too; outer $-templates survive
+// since they name variables rather than secrets. Row names that
+// substitute at send time (headers, params, form_data when
+// substitute_body_variables is on) resolve through variable_scope
+// before classification; path_params and multipart names never
+// substitute and classify literally. Query-pair names resolve the
+// same way — substitution matches env.substitute, so ${...} accepts
+// any text up to '}' — then percent-decode. Authority-position URL
+// templates ($BASE, ${SCHEME}://...) root the walk only when their
 // scope literal carries credential shape (userinfo or further refs) —
 // plain host/path templates and clean base URLs stay resolvable, and
 // credential-rooted variables expand every $-ref while
-// position-rooted ones expand only credential positions. Limits: a
-// value mixing literal secret text with a $-template is kept whole
+// position-rooted ones expand only credential positions. Limits:
+// a value mixing literal secret text with a $-template is kept whole
 // (has_var_ref wins over masking), secret detection is name-heuristic,
 // session/environment layers can redefine any name at send time and
 // are unknowable to a file-local snapshot, and free-form surfaces
-// (body content, graphql variables, scripts) carry no reliable secret
-// signal and stay verbatim — captures are response selectors, not
+// (graphql variables, scripts) carry no reliable secret signal and
+// stay verbatim — body content and row values only redact when they
+// are URL-shaped or pair-shaped; captures are response selectors, not
 // credentials. URL fragments pass through unredacted (implicit-flow
 // #access_token persists verbatim), and reopening a redacted history
 // entry resends with empty credential fields — history is a record,

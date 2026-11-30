@@ -1231,3 +1231,71 @@ fn test_marshal_redacted_review_round6() {
     testing.expect(find(u4, "token${EQ}***") >= 0, "delimiter template kept: " + u4)
     testing.expect(find(u4, "ok=1") >= 0, "sibling pair kept: " + u4)
 }
+
+fn test_marshal_redacted_review_round7() {
+    // env-parity substitution: ${...} accepts non-identifier names —
+    // ${QN-X} resolves through variable_scope like the send path, so
+    // the pair classifies secret and masks.
+    src1 := "name: N\nurl: https://h.test/x?${QN-X}=sekrit-val&ok=1\nvariable_scope:\n  variables:\n    QN-X: token\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "sekrit-val") < 0, "non-ident scope name masks: " + red1)
+    testing.expect(find(red1, "${QN-X}=***") >= 0, "template name kept: " + red1)
+    testing.expect(find(red1, "ok=1") >= 0, "plain pair kept: " + red1)
+    // non-secret row values carrying credentialed URLs redact in
+    // place, and $-refs inside them root the dependency walk.
+    src2 := "name: N\nurl: https://h.test/x\nparams:\n  - name: next\n    value: https://user:pw@inner.test/x?token=sekrit-val\n  - name: cb\n    value: https://$U:$P@inner.test/\nvariable_scope:\n  variables:\n    U: literal-user\n    P: literal-pass\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "user:pw") < 0, "param userinfo stripped: " + red2)
+    testing.expect(find(red2, "sekrit-val") < 0, "param query secret masked: " + red2)
+    testing.expect(find(red2, "literal-user") < 0, "U dep-rooted: " + red2)
+    testing.expect(find(red2, "literal-pass") < 0, "P dep-rooted: " + red2)
+    testing.expect(find(red2, "$U:$P") >= 0, "userinfo template kept: " + red2)
+    // pwd/passkey classify as credential terms.
+    testing.expect(secret_var_name("DB_PWD"), "DB_PWD secret")
+    testing.expect(secret_var_name("passkey"), "passkey secret")
+    testing.expect(!secret_var_name("compass"), "compass still ordinary")
+    src3 := "name: N\nurl: https://h.test/x\nheaders:\n  - name: X-Passkey\n    value: literal-key\n  - name: X-Note\n    value: keepme\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "fixture3 decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "redacted marshal 3")
+    testing.expect(find(red3, "literal-key") < 0, "passkey header dropped: " + red3)
+    testing.expect(find(red3, "keepme") >= 0, "plain header kept: " + red3)
+    // bare k=v pair text in scope literals masks secret pairs and
+    // roots their $-refs; userinfo-shaped scope values root too.
+    src4 := "name: N\nurl: https://h.test/x\nvariable_scope:\n  variables:\n    CONFIG: token=abc123&ok=1\n    CREDS: token=$TOK\n    TOK: literal-tok\n    SM: $U2:$P2@h.test\n    U2: u-lit\n    P2: p-lit\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "fixture4 decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "redacted marshal 4")
+    testing.expect(find(red4, "abc123") < 0, "scope pair secret masked: " + red4)
+    testing.expect(find(red4, "token=***") >= 0, "masked pair kept: " + red4)
+    testing.expect(find(red4, "ok=1") >= 0, "plain pair kept: " + red4)
+    testing.expect(find(red4, "literal-tok") < 0, "TOK dep-rooted: " + red4)
+    testing.expect(find(red4, "u-lit") < 0, "U2 dep-rooted: " + red4)
+    testing.expect(find(red4, "p-lit") < 0, "P2 dep-rooted: " + red4)
+    testing.expect(find(red4, "$U2:$P2@h.test") >= 0, "scope userinfo template kept: " + red4)
+    // a '#' resolved inside a template opens the fragment even after
+    // '?' was seen — the pair tail stays verbatim.
+    svars5 := mkslice(model.KV, 0)
+    svars5 = push(svars5, model.KV{name: "H", value: "#", enabled: true})
+    u5 := redact_url_sv("https://h.test/x?a=1&${H}token=sekrit", svars5)
+    testing.expect(find(u5, "token=sekrit") >= 0, "post-? fragment kept: " + u5)
+    testing.expect(find(u5, "***") < 0, "fragment not masked: " + u5)
+    // a pair-leading '=' template leaves an empty name — the value is
+    // pair-shaped text and still classifies + roots.
+    svars6 := mkslice(model.KV, 0)
+    svars6 = push(svars6, model.KV{name: "EQ", value: "=", enabled: true})
+    u6 := redact_url_sv("https://h.test/x?${EQ}token=literal-cred", svars6)
+    testing.expect(find(u6, "literal-cred") < 0, "leading-eq secret masked: " + u6)
+    testing.expect(find(u6, "${EQ}token=***") >= 0, "delimiter kept: " + u6)
+    ns6 := NameSets{names: mkslice(str, 0), full: mkslice(str, 0)}
+    ns6 = url_cred_refs(ns6, "https://h.test/x?${EQ}token=$TOK&ok=1", svars6)
+    testing.expect(name_listed(ns6.names, "TOK"), "TOK rooted via empty-name pair")
+}
