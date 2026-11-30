@@ -1839,6 +1839,12 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
                     ns = ns_refs(ns, substr(dv, 0, ai), true)
                 }
             }
+            // not URL-shaped, but it can still carry credential
+            // positions the urlish checks above miss — a '?'-tail
+            // (?next=a@b.com?token=$K), a '/'-path, or bare k=v
+            // pairs — row_cred_refs runs the same value_url_kind
+            // classification the redaction side uses.
+            ns = row_cred_refs(ns, v, svars)
         }
         i = sc.next
     }
@@ -2200,7 +2206,11 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
                     continue
                 }
             }
-            out = out + substr(u, i, j)
+            // not URL-shaped itself, but it can still carry a
+            // '?'-tail or secret-named pairs (?next=a@b.com?token=…)
+            // — run the free-value classifier rather than copying
+            // verbatim.
+            out = out + substr(u, i, sc.vs) + redact_value_sv(v, svars)
         } else {
             out = out + substr(u, i, j)
         }

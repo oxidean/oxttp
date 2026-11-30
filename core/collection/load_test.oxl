@@ -1351,3 +1351,20 @@ fn test_redact_value_kind2_edges() {
     v6 := redact_value_sv("a@b#frag?token=sekrit", sv)
     testing.expect(find(v6, "token=sekrit") >= 0, "fragment kept: " + v6)
 }
+
+fn test_marshal_redacted_review_round9() {
+    // non-URL-shaped query values still run the free-value
+    // classifier — a '?'-tail or secret-named pairs inside ?next=…
+    // can't smuggle literals, and the cred walk roots $-refs in the
+    // same positions.
+    src := "name: N\nurl: https://h.test/x?next=a@b.com?token=sekrit&cb=h/x?token=$K\nvariable_scope:\n  variables:\n    K: literal-key\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "sekrit") < 0, "nested ?-tail secret masked: " + red)
+    testing.expect(find(red, "literal-key") < 0, "K dep-rooted via nested tail: " + red)
+    testing.expect(find(red, "$K") >= 0, "template kept: " + red)
+    testing.expect(find(red, "a@b.com") >= 0, "prose prefix kept: " + red)
+    testing.expect(find(red, "h/x?token=") >= 0, "path prefix kept: " + red)
+}
