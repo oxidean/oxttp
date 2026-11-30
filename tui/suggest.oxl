@@ -249,11 +249,14 @@ fn sug_kv_field_live(a: ref App, s: SugSession) -> bool {
 // editing context? A session whose field went away (tab switch,
 // modal close, cell commit) is dead.
 fn sug_field_live(a: ref App, s: SugSession) -> bool {
+    // Main-pane fields die while any modal is up — otherwise a live
+    // url/KV session would keep eating the modal's up/down/enter/
+    // escape keys (sug_dispatch runs before modal_bindings).
     if s.field == SugFUrl {
-        return a.focus == FUrl
+        return a.focus == FUrl && len(a.modals) == 0
     }
     if s.field == SugFKv {
-        return sug_kv_field_live(a, s)
+        return len(a.modals) == 0 && sug_kv_field_live(a, s)
     }
     if s.field == SugFSaveResp {
         return top_modal(a) == MSaveResp
@@ -471,6 +474,9 @@ fn sug_anchor(a: ref App, p: int, text: str, cur: int) -> SugAnchor {
 // prefix-matched on the token after '$' (was vsug_names).
 fn sug_cands_env(a: ref App, an: SugAnchor) -> []SugCand {
     out := mkslice(SugCand, 0)
+    if a.env == nil {
+        return out
+    }
     pre := lower_ascii(an.token)
     i := 0
     for i < len(a.env.layers) {
@@ -547,8 +553,10 @@ fn (t mut UrlSegTree) add(url: str) {
         hi = len(t.hosts) - 1
     }
     cur := t.roots[hi]
-    // split path on '/', skipping empty segments
-    p := hp.path
+    // split path on '/', skipping empty segments; query/fragment
+    // never mint segments (a '?x=/a/b' tail would otherwise become
+    // suggestable path text).
+    p := substr(hp.path, 0, url_path_end(hp.path, 0))
     i := 0
     for i <= len(p) {
         j := i
@@ -791,13 +799,29 @@ fn sug_refresh(a: mut App) -> bool {
     }
     a.sug.anchor = an.start
     a.sug.cands = cs
-    if a.sug.sel >= len(cs) {
-        a.sug.sel = len(cs) - 1
+    sug_clamp_sel(a)
+    return true
+}
+
+// sug_clamp_sel keeps sel inside the painted window — sug_paint
+// draws at most `visible` rows with no scroll offset, so a sel past
+// that would apply an unseen candidate on enter.
+fn sug_clamp_sel(a: mut App) {
+    n := len(a.sug.cands)
+    if n == 0 {
+        a.sug.sel = 0
+        return
+    }
+    vmax := a.sug.visible
+    if vmax > n {
+        vmax = n
+    }
+    if a.sug.sel >= vmax {
+        a.sug.sel = vmax - 1
     }
     if a.sug.sel < 0 {
         a.sug.sel = 0
     }
-    return true
 }
 
 // sug_try_open — fresh session attempt on the active field,
@@ -897,12 +921,7 @@ fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
         } else {
             a.sug.sel = a.sug.sel + 1
         }
-        if a.sug.sel < 0 {
-            a.sug.sel = 0
-        }
-        if a.sug.sel >= len(cs) {
-            a.sug.sel = len(cs) - 1
-        }
+        sug_clamp_sel(a)
         return true
     }
     if nc.code == term.KeyEnter {
