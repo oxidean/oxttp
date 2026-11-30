@@ -959,19 +959,22 @@ fn test_vsug_stale_anchor_invalidated() {
     a.url.text = "$"
     a.url.cur = 1
     vsug_start(a)
-    testing.expect(a.vsug_on, "list open on $")
+    testing.expect(a.sug.on, "list open on $")
+    testing.expect_eq(a.sug.provider, SugPEnvVar, "env-var provider")
     // the edit that deletes '$' (ctrl+u / del_to_start) leaves
-    // vsug_pos pointing at non-'$' text once new text is typed.
+    // the anchor pointing at non-'$' text once new text is typed.
     a.url.text = "AB"
     a.url.cur = 2
     vsug_maybe_open(a)
-    testing.expect(!a.vsug_on, "stale anchor closed the list")
+    testing.expect(!a.sug.on, "stale anchor closed the list")
     // even with state forced back on, dispatch must not consume or
     // apply the suggestion.
-    a.vsug_on = true
-    a.vsug_pos = 0
+    a.sug.on = true
+    a.sug.field = SugFUrl
+    a.sug.provider = SugPEnvVar
+    a.sug.anchor = 0
     testing.expect(!vsug_dispatch(a, knamed(term.KeyEnter)), "enter passes through")
-    testing.expect(!a.vsug_on, "state cleared")
+    testing.expect(!a.sug.on, "state cleared")
     testing.expect_streq(a.url.text, "AB", "text untouched")
 }
 

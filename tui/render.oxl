@@ -223,38 +223,63 @@ fn render_url_bar(a: mut App, scr: mut term.AnsiScreen, cols: int, y: int) {
     }
 }
 
-// render_vsug draws the $-suggestion rows — called AFTER the body
-// panes so their borders/content can't overwrite the selected row
-// (the list floats over the pane area while open).
-fn render_vsug(a: mut App, scr: mut term.AnsiScreen, cols: int, y: int) {
-    mw := 10
-    if !a.vsug_on {
-        return
-    }
-    ns := vsug_names(a)
+// sug_paint draws the live session's candidate rows at (x, y) — the
+// shared list render for every suggestion surface (corpus §4.8).
+// fix_rule redraws the '-' separator past the first row (url-bar
+// geometry only).
+fn sug_paint(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, cols: int, fix_rule: bool) {
+    cs := a.sug.cands
     i := 0
-    for i < len(ns) && i < 5 {
+    for i < len(cs) && i < a.sug.visible {
         a2 := 0
-        if i == a.vsug_sel {
+        if i == a.sug.sel {
             a2 = term.AttrReverse
         }
-        sg := " " + ns[i] + " "
-        put_str_max(scr, mw + 2, y + 2 + i, sg, 24, a.theme.accent, a2)
+        sg := " " + cs[i].label + " "
+        put_str_max(scr, x, y + i, sg, 24, a.theme.accent, a2)
         // the first suggestion row shares the separator row —
         // redraw "-" past the text so the rule isn't clobbered.
-        if i == 0 {
+        if fix_rule && i == 0 {
             dw := str_cols(sg)
             if dw > 24 {
                 dw = 24
             }
-            fx := mw + 2 + dw
+            fx := x + dw
             for fx < cols {
-                scr.set_cell(fx, y + 2, "-", 7, -1, term.AttrDim)
+                scr.set_cell(fx, y, "-", 7, -1, term.AttrDim)
                 fx = fx + 1
             }
         }
         i = i + 1
     }
+}
+
+// kv_row_screen_y — the screen row of a KVTable's cursor row, using
+// the same scroll math render_kv applies (header at ky, rows ky+1).
+fn kv_row_screen_y(t: KVTable, ky: int, kh: int) -> int {
+    visible := kh - 1
+    top := 0
+    if t.cur >= visible {
+        top = t.cur - visible + 1
+    }
+    return ky + 1 + (t.cur - top)
+}
+
+// render_vsug draws the suggestion rows for the url-bar session —
+// called AFTER the body panes so their borders/content can't
+// overwrite the selected row (the list floats over the pane area).
+// KV-cell and modal sessions paint at their own anchors instead
+// (render_req_pane / render_modal).
+fn render_vsug(a: mut App, scr: mut term.AnsiScreen, cols: int, y: int) {
+    mw := 10
+    if !a.sug.on || a.sug.field != SugFUrl {
+        return
+    }
+    sug_refresh(a)
+    if !a.sug.on {
+        return
+    }
+    sug_paint(a, scr, mw + 2, y + 2, cols, true)
 }
 
 fn render_tabstrip(scr: mut term.AnsiScreen, x: int, y: int, w: int, names: []str, sel: int, focused: bool) {
@@ -469,6 +494,28 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
             put_str_max(scr, x + 2, cy + 1, "(empty " + cur + ")", w - 4, 7, term.AttrDim)
         } else {
             put_text_lines(scr, txt, x, cy, w, ch)
+        }
+    }
+    // live KV-cell suggestion session — paint under the edited row
+    // using each table's render origin (headers / proto lists).
+    if a.sug.on && a.sug.field == SugFKv {
+        sug_refresh(a)
+        if a.sug.on {
+            if a.sug.aux == 0 {
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch), w, false)
+            } else if a.sug.aux == 4 {
+                fh := (ch - 5) / 2
+                if fh < 2 {
+                    fh = 2
+                }
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh), w, false)
+            } else if a.sug.aux == 5 {
+                fh := (ch - 5) / 2
+                if fh < 2 {
+                    fh = 2
+                }
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh), w, false)
+            }
         }
     }
 }
@@ -986,6 +1033,17 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         put_str(scr, r[0] + 2, r[1] + 3, "file    " + a.save_file.text, 7, 0)
         put_str(scr, r[0] + 2, r[1] + 4, "folder  " + a.save_folder.text, 7, 0)
         put_str(scr, r[0] + 2, r[1] + 5, "desc    " + a.save_desc.text, 7, 0)
+        // file-path suggestions under the active path field
+        if a.sug.on && (a.sug.field == SugFSaveFile || a.sug.field == SugFSaveFolder) {
+            sug_refresh(a)
+            if a.sug.on {
+                fy := r[1] + 3
+                if a.sug.field == SugFSaveFolder {
+                    fy = r[1] + 4
+                }
+                sug_paint(a, scr, r[0] + 11, fy + 1, r[2], false)
+            }
+        }
         return
     }
     if m == MSearchTabs {
@@ -1074,6 +1132,12 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         r := draw_modal(scr, cols, rows, 44, 7, "save response")
         put_str_max(scr, r[0] + 2, r[1] + 2, "file  " + a.sresp_in.text, r[2] - 4, 7, 0)
         put_str(scr, r[0] + 2, r[1] + 4, "enter writes · exists → error", 7, term.AttrDim)
+        if a.sug.on && a.sug.field == SugFSaveResp {
+            sug_refresh(a)
+            if a.sug.on {
+                sug_paint(a, scr, r[0] + 8, r[1] + 3, r[2], false)
+            }
+        }
         return
     }
     if m == MVarEdit {

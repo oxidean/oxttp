@@ -251,8 +251,8 @@ fn draft_capture(a: ref App) -> RDraft {
 
 fn draft_restore(a: mut App, d: RDraft) {
     a.url = d.url
-    // a restored url invalidates any live $-suggestion anchor.
-    a.vsug_on = false
+    // a restored url/draft invalidates any live suggestion session.
+    sug_close(a)
     a.method = d.method
     a.kind = d.kind
     a.req_tab = d.req_tab
@@ -441,6 +441,8 @@ fn pop_modal(a: mut App) {
     if len(a.modals) > 0 {
         a.modals = a.modals[:len(a.modals) - 1]
     }
+    // a modal-bound suggestion session dies with its field.
+    sug_close(a)
 }
 
 // --- request tab sets per kind (§4.1) ---
@@ -1125,6 +1127,11 @@ fn dispatch(a: mut App, ev: term.KeyEvent) -> int {
     }
     if len(a.modals) > 0 {
         m := top_modal(a)
+        // a live suggestion session owns up/down/enter/escape before
+        // the modal's own bindings see them (corpus §4.8 grammar).
+        if sug_dispatch(a, ev) {
+            return ENone
+        }
         bs := modal_bindings(a, m)
         bi := find_binding(bs, ev)
         if bi >= 0 {
@@ -1211,8 +1218,9 @@ fn dispatch(a: mut App, ev: term.KeyEvent) -> int {
             }
         }
     }
-    // $-suggestion list owns up/down/enter/escape while live
-    if a.vsug_on && a.focus == FUrl && vsug_dispatch(a, ev) {
+    // suggestion session owns up/down/enter/escape while live — the
+    // gate validates the bound field itself (url bar / KV cell).
+    if sug_dispatch(a, ev) {
         return ENone
     }
     // widget layer
@@ -2125,11 +2133,13 @@ fn edit_backspace(a: mut App) {
         w := active_kv(a)
         if w >= 0 {
             kv_cell_bs(a, w)
+            sug_consider(a, false)
             return
         }
     }
     a.url.backspace()
     sync_path_kv(a)
+    sug_consider(a, false)
 }
 
 fn edit_del_right(a: mut App) {
@@ -2138,11 +2148,13 @@ fn edit_del_right(a: mut App) {
         w := active_kv(a)
         if w >= 0 {
             kv_cell_del(a, w)
+            sug_consider(a, false)
             return
         }
     }
     a.url.del_right()
     sync_path_kv(a)
+    sug_consider(a, false)
 }
 
 fn rows_cur(a: mut App) -> int {
@@ -2242,11 +2254,9 @@ fn widget_text_char(a: mut App, ch: str) -> int {
     pin_tab(a)
     if a.focus == FUrl {
         a.url.insert(ch)
-        if ch == "$" {
-            vsug_start(a)
-        } else if a.vsug_on {
-            vsug_maybe_open(a)
-        }
+        // '$' is the env-var trigger; every other char may open or
+        // refresh a segment/env session on the url bar.
+        sug_consider(a, ch == "$")
         sync_path_kv(a)
         return ENone
     }
@@ -2308,6 +2318,7 @@ fn kv_type_char(a: mut App, ch: str) {
         a.proto_paths.col = 0
         a.proto_paths.type_char(ch)
     }
+    sug_consider(a, false)
 }
 
 // sync_path_kv derives Path-table rows from ":name" URL segments.
@@ -2592,6 +2603,9 @@ fn modal_wants_text(a: ref App, m: int) -> bool {
 fn modal_text_char(a: mut App, m: int, ch: str) {
     if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         mline_char(a, m, ch)
+        if m == MSaveResp {
+            sug_consider(a, false)
+        }
         return
     }
     if m == MPalette {
@@ -2599,6 +2613,7 @@ fn modal_text_char(a: mut App, m: int, ch: str) {
         a.pal_sel = 0
     } else if m == MSaveReq {
         save_field_char(a, ch)
+        sug_consider(a, false)
     } else if m == MVariables && a.vars_filtering {
         a.vars_filter.insert(ch)
     }
@@ -2626,6 +2641,7 @@ fn save_field_bs(a: mut App) {
     } else {
         a.save_desc.backspace()
     }
+    sug_consider(a, false)
 }
 
 fn save_field_move(a: mut App, to: int, shift: bool) {
