@@ -762,3 +762,40 @@ fn test_marshal_redacted_braced_and_transitive_vars() {
     testing.expect(re3 == nil, "empty-name redacted marshal")
     testing.expect(find(red3, "empty-cred") < 0, "empty-name secret value omitted")
 }
+
+fn test_marshal_redacted_strips_headers_urls_and_secret_vars() {
+    // #45: credential material outside the auth block still reaches
+    // history snapshots — header rows, URL/proxy userinfo, and
+    // secret-named variable_scope literals now redact too.
+    src := "name: N\nurl: https://user:pw@api.example.test/x\nheaders:\n  - name: Authorization\n    value: Bearer lit-tok\n  - name: Cookie\n    value: sid=abc\n  - name: X-Trace\n    value: keepme\n  - name: Proxy-Authorization\n    value: Basic eHh4\noptions:\n  proxy_url: http://proxyuser:proxypass@proxy.internal:8080\nvariable_scope:\n  variables:\n    API_KEY: literal-key\n    SESSION_TOKEN: $API_KEY\n    PLAIN: harmless\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [full, fe] = marshal(r)
+    testing.expect(fe == nil, "full marshal")
+    testing.expect(find(full, "user:pw@") >= 0, "full marshal keeps url userinfo")
+    testing.expect(find(full, "lit-tok") >= 0, "full marshal keeps auth header")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "user:pw") < 0, "url userinfo stripped")
+    testing.expect(find(red, "https://api.example.test/x") >= 0, "url host kept")
+    testing.expect(find(red, "proxyuser:proxypass") < 0, "proxy userinfo stripped")
+    testing.expect(find(red, "proxy.internal:8080") >= 0, "proxy host kept")
+    testing.expect(find(red, "lit-tok") < 0, "authorization header dropped")
+    testing.expect(find(red, "sid=abc") < 0, "cookie header dropped")
+    testing.expect(find(red, "eHh4") < 0, "proxy-authorization header dropped")
+    testing.expect(find(red, "X-Trace") >= 0, "non-secret header kept")
+    testing.expect(find(red, "keepme") >= 0, "non-secret header value kept")
+    testing.expect(find(red, "literal-key") < 0, "secret-named var value dropped")
+    testing.expect(find(red, "API_KEY:") < 0, "secret-named var dropped")
+    testing.expect(find(red, "SESSION_TOKEN:") >= 0, "var-ref template kept")
+    testing.expect(find(red, "$API_KEY") >= 0, "var-ref template value kept")
+    testing.expect(find(red, "PLAIN: harmless") >= 0, "plain var kept")
+    // $-templates in credential surfaces survive — they name variables.
+    src2 := "name: N\nurl: https://$PROXY_USER:$PROXY_PASS@api.example.test/x\nheaders:\n  - name: Authorization\n    value: Bearer $API_TOKEN\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "template fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "template redacted marshal")
+    testing.expect(find(red2, "$PROXY_USER:$PROXY_PASS@") >= 0, "url userinfo template kept")
+    testing.expect(find(red2, "Bearer $API_TOKEN") >= 0, "auth header template kept")
+}
