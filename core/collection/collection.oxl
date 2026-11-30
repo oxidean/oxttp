@@ -1255,8 +1255,31 @@ fn secret_var_name(n: str) -> bool {
     // camelCase humps including acronym tails (user_pass, api_key,
     // myKey, key2, APIKey, session.Key hit; passenger_id, keyboard,
     // monkey, compass stay ordinary).
+    // Punctuation-delimited whole terms match first, case-insensitively
+    // — X-API-kEy and PASS classify where hump-splitting would shatter
+    // the term into k/Ey; keyboard, passenger_id and monkey still miss
+    // because the term must span a full non-alphanumeric segment.
     i := 0
     start := 0
+    for i <= len(l) {
+        boundary := i == len(l)
+        if !boundary {
+            c := byteat(l, i)
+            boundary = !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))
+        }
+        if boundary {
+            if i > start {
+                seg := substr(l, start, i)
+                if seg == "pass" || seg == "key" {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    start = 0
     for i <= len(n) {
         boundary := false
         cur_alnum := false
@@ -1482,8 +1505,23 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
             if qi < 0 && ni > i + 2 && byteat(u, i + 1) == 123 {
                 tsrc := substr(u, i, ni)
                 tv := subst_iter(tsrc, svars)
-                if tv != tsrc && find(tv, "?") >= 0 {
-                    qi = ni - 1
+                if tv != tsrc {
+                    qp := find(tv, "?")
+                    hp := find(tv, "#")
+                    if hp >= 0 && (qp < 0 || hp < qp) {
+                        // resolved '#' opens the fragment inside the
+                        // template — a '?' after it is fragment text,
+                        // and everything past the reference is fragment.
+                        hi = ni
+                        break
+                    }
+                    if qp >= 0 {
+                        qi = ni - 1
+                        if hp >= 0 {
+                            hi = ni
+                            break
+                        }
+                    }
                 }
             }
             i = ni
@@ -1500,8 +1538,20 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
             }
             tsrc := substr(u, i, j)
             tv := subst_iter(tsrc, svars)
-            if tv != tsrc && find(tv, "?") >= 0 {
-                qi = j - 1
+            if tv != tsrc {
+                qp := find(tv, "?")
+                hp := find(tv, "#")
+                if hp >= 0 && (qp < 0 || hp < qp) {
+                    hi = j
+                    break
+                }
+                if qp >= 0 {
+                    qi = j - 1
+                    if hp >= 0 {
+                        hi = j
+                        break
+                    }
+                }
             }
             i = j
             continue
@@ -1523,44 +1573,75 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
     return qr
 }
 
-// query_pair_end returns the index of the '&' terminating the query
-// pair starting at i, or end. '&' inside a ${...} reference
-// (?api_key=${A&B}) is reference text — substitution resolves the
-// whole braced name — not a pair separator; '&' after a $$ escape is
-// a real separator because $$ collapses to a literal dollar.
-fn query_pair_end(u: str, i: int, end: int) -> int {
+// tpl_pure reports whether a resolved template value consists solely
+// of ch bytes — '${AMP}' → '&' makes the reference itself the query
+// pair separator and '${EQ}' → '=' the assignment delimiter, so pair
+// scanning must see through variable_scope rather than skipping every
+// ${...} span as opaque reference text.
+fn tpl_pure(tv: str, ch: int) -> bool {
+    if len(tv) == 0 {
+        return false
+    }
+    i := 0
+    for i < len(tv) {
+        if byteat(tv, i) != ch {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// QScan carries one query pair's span: pair text is u[is,pend); when
+// ne >= 0 the name is u[is,ne), the assignment delimiter u[ne,vs)
+// (a literal '=' or a template resolving to one), and the value
+// u[vs,pend). The separator between pairs is u[pend,next) — '&' or a
+// template resolving to '&'s — and the next pair starts at next
+// (== end at the query's end). ne < 0 means the pair carries no
+// assignment delimiter outside reference text.
+struct QScan { pend: int, ne: int, vs: int, next: int }
+
+// query_pair_scan finds the pair starting at i inside u[i,end): the
+// first '&' outside ${...} references ends it — except a reference
+// resolving to '&'s, which IS the separator (pair text stops before
+// the reference, next resumes after it, and the reference text itself
+// is preserved as the separator). The first '=' outside references —
+// or a reference resolving to '='s — splits name from value; '='
+// inside braces belongs to the variable name (?x=${A=B}), not the
+// split, and '$$' collapses to a literal dollar at substitution.
+fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
+    sc := QScan{pend: end, ne: -1, vs: -1, next: end}
     j := i
     for j < end {
         ni := tpl_skip(u, j)
         if ni != j {
+            tsrc := substr(u, j, ni)
+            tv := subst_iter(tsrc, svars)
+            if tv != tsrc && tpl_pure(tv, 38) {
+                sc.pend = j
+                sc.next = ni
+                return sc
+            }
+            if sc.ne < 0 && tv != tsrc && tpl_pure(tv, 61) {
+                sc.ne = j
+                sc.vs = ni
+            }
             j = ni
             continue
         }
-        if byteat(u, j) == 38 {
-            return j
+        c := byteat(u, j)
+        if c == 38 {
+            sc.pend = j
+            sc.next = j + 1
+            return sc
+        }
+        if c == 61 && sc.ne < 0 {
+            sc.ne = j
+            sc.vs = j + 1
         }
         j = j + 1
     }
-    return end
-}
-
-// pair_eq returns the index of the first '=' outside any ${...}
-// reference in pair, -1 when the pair carries none — a '=' inside
-// braces belongs to the variable name (?x=${A=B}), not the split.
-fn pair_eq(pair: str) -> int {
-    i := 0
-    for i < len(pair) {
-        ni := tpl_skip(pair, i)
-        if ni != i {
-            i = ni
-            continue
-        }
-        if byteat(pair, i) == 61 {
-            return i
-        }
-        i = i + 1
-    }
-    return -1
+    return sc
 }
 
 // scope_lookup returns the last variable_scope definition for name,
@@ -1694,13 +1775,12 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
     end := qr.qe
     i = qi + 1
     for i < end {
-        j := query_pair_end(u, i, end)
-        pair := substr(u, i, j)
-        eq := pair_eq(pair)
-        if eq > 0 && pair_name_secret(substr(pair, 0, eq), svars) {
-            ns = ns_refs(ns, substr(pair, eq + 1, len(pair)), true)
-        } else if eq > 0 {
-            v := substr(pair, eq + 1, len(pair))
+        sc := query_pair_scan(u, i, end, svars)
+        j := sc.pend
+        if sc.ne > i && pair_name_secret(substr(u, i, sc.ne), svars) {
+            ns = ns_refs(ns, substr(u, sc.vs, j), true)
+        } else if sc.ne > i {
+            v := substr(u, sc.vs, j)
             dv := v
             if find(v, "%") >= 0 {
                 [d2, de2] = dec_keep_dollar(v)
@@ -1741,7 +1821,7 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
                 }
             }
         }
-        i = j + 1
+        i = sc.next
     }
     return ns
 }
@@ -1857,43 +1937,47 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
     out := substr(u, 0, qi + 1)
     i := qi + 1
     first := true
+    prev_pend := end
     for i < end {
-        j := query_pair_end(u, i, end)
-        pair := substr(u, i, j)
-        eq := pair_eq(pair)
+        sc := query_pair_scan(u, i, end, svars)
+        j := sc.pend
         mask := false
-        if eq > 0 {
-            mask = pair_name_secret(substr(pair, 0, eq), svars) && !has_var_ref(substr(pair, eq + 1, len(pair)))
+        if sc.ne > i {
+            mask = pair_name_secret(substr(u, i, sc.ne), svars) && !has_var_ref(substr(u, sc.vs, j))
         }
         if !first {
-            out = out + "&"
+            // the separator is whatever sits between the pairs — '&'
+            // or a template resolving to '&'s, preserved verbatim.
+            out = out + substr(u, prev_pend, i)
         }
         first = false
+        prev_pend = j
         if mask {
-            out = out + substr(pair, 0, eq) + "=***"
-        } else if eq > 0 && urlish(substr(pair, eq + 1, len(pair))) {
-            out = out + substr(pair, 0, eq + 1) + redact_url_sv(substr(pair, eq + 1, len(pair)), svars)
-        } else if eq > 0 {
+            out = out + substr(u, i, sc.vs) + "***"
+        } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
+            out = out + substr(u, i, sc.vs) + redact_url_sv(substr(u, sc.vs, j), svars)
+        } else if sc.ne > i {
             // percent-encoded nested URL (?next=https%3A%2F%2Fu%3Ap%40h)
             // — decode, redact, re-encode so the stored template stays
             // wire-equivalent.
-            v := substr(pair, eq + 1, len(pair))
+            v := substr(u, sc.vs, j)
             if find(v, "%") >= 0 {
                 [dv, de] = dec_keep_dollar(v)
                 if de == nil && dv != v && urlish(dv) {
-                    out = out + substr(pair, 0, eq + 1) + url.queryescape(dollar_out(redact_url_sv(dv, svars)))
-                    i = j + 1
+                    out = out + substr(u, i, sc.vs) + url.queryescape(dollar_out(redact_url_sv(dv, svars)))
+                    i = sc.next
                     continue
                 }
             }
-            out = out + pair
+            out = out + substr(u, i, j)
         } else {
-            out = out + pair
+            out = out + substr(u, i, j)
         }
-        i = j + 1
+        i = sc.next
     }
-    if end > qi + 1 && byteat(u, end - 1) == 38 {
-        out = out + "&"
+    if prev_pend < end {
+        // trailing separator — '&' or a template resolving to '&'s.
+        out = out + substr(u, prev_pend, end)
     }
     return out + substr(u, end, len(u))
 }

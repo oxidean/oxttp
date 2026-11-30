@@ -1184,3 +1184,50 @@ fn test_marshal_redacted_review_round5() {
     testing.expect(find(red5, "unrelated-local") >= 0, "subbody-off var kept: " + red5)
     testing.expect(find(red5, "value: $DEMO") < 0, "literal body secret dropped: " + red5)
 }
+
+fn test_marshal_redacted_review_round6() {
+    // credential-name classification is case-insensitive on
+    // punctuation-delimited terms — X-API-kEy drops its literal like
+    // X-API-Key; keyboard/passenger_id still stay ordinary.
+    testing.expect(secret_var_name("X-API-kEy"), "X-API-kEy secret")
+    testing.expect(secret_var_name("x-api-key"), "x-api-key secret")
+    testing.expect(secret_var_name("PASS"), "PASS secret")
+    testing.expect(!secret_var_name("keyboard"), "keyboard not secret")
+    testing.expect(!secret_var_name("passenger_id"), "passenger_id not secret")
+    src1 := "name: N\nurl: https://h.test/x\nheaders:\n  - name: X-API-kEy\n    value: literal-cred\n  - name: X-Trace\n    value: keepme\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "literal-cred") < 0, "mixed-case key header dropped: " + red1)
+    testing.expect(find(red1, "keepme") >= 0, "plain header kept: " + red1)
+    // resolved '#' before '?' opens the fragment — the pair after
+    // ${SEP}='#?' is fragment text and stays verbatim.
+    svars1 := mkslice(model.KV, 0)
+    svars1 = push(svars1, model.KV{name: "SEP", value: "#?", enabled: true})
+    u1 := redact_url_sv("https://h.test/x${SEP}token=visible", svars1)
+    testing.expect(find(u1, "token=visible") >= 0, "fragment pair kept: " + u1)
+    testing.expect(find(u1, "***") < 0, "fragment not masked: " + u1)
+    // SEP:'?' still opens the query — regression guard.
+    svars2 := mkslice(model.KV, 0)
+    svars2 = push(svars2, model.KV{name: "SEP", value: "?", enabled: true})
+    u2 := redact_url_sv("https://h.test/x${SEP}token=sekrit&ok=1", svars2)
+    testing.expect(find(u2, "sekrit") < 0, "query-delimited secret masked: " + u2)
+    testing.expect(find(u2, "ok=1") >= 0, "plain pair kept: " + u2)
+    // scoped pair separator: ${AMP}='&' splits pairs while the
+    // reference text itself is preserved as the separator.
+    svars3 := mkslice(model.KV, 0)
+    svars3 = push(svars3, model.KV{name: "AMP", value: "&", enabled: true})
+    u3 := redact_url_sv("https://h.test/x?q=1${AMP}token=literal-credential", svars3)
+    testing.expect(find(u3, "literal-credential") < 0, "scoped-sep secret masked: " + u3)
+    testing.expect(find(u3, "${AMP}") >= 0, "separator template preserved: " + u3)
+    testing.expect(find(u3, "q=1") >= 0, "first pair kept: " + u3)
+    // scoped assignment delimiter: ${EQ}='=' splits name from value —
+    // token${EQ}lit masks as token${EQ}***.
+    svars4 := mkslice(model.KV, 0)
+    svars4 = push(svars4, model.KV{name: "EQ", value: "=", enabled: true})
+    u4 := redact_url_sv("https://h.test/x?token${EQ}literal-credential&ok=1", svars4)
+    testing.expect(find(u4, "literal-credential") < 0, "scoped-eq secret masked: " + u4)
+    testing.expect(find(u4, "token${EQ}***") >= 0, "delimiter template kept: " + u4)
+    testing.expect(find(u4, "ok=1") >= 0, "sibling pair kept: " + u4)
+}
