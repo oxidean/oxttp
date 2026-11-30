@@ -1027,3 +1027,91 @@ fn test_marshal_redacted_review_round3_deps() {
     testing.expect(find(red4, "u:p@") < 0, "padded proxy userinfo stripped: " + red4)
     testing.expect(find(red4, "proxy.test:8080") >= 0, "proxy host kept")
 }
+
+fn test_marshal_redacted_review_round4() {
+    // $$ escapes to a literal dollar — the '&' after it is a real pair
+    // separator, so token=demo} classifies and masks.
+    src1 := "name: N\nurl: https://h.test/x?q=$${X&token=demoval}\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "demoval") < 0, "escaped-dollar pair masked: " + red1)
+    // '#' inside a ${...} reference is reference text — the real query
+    // pairs after it still classify.
+    src2 := "name: N\nurl: https://h.test/x?a=${A#B}&token=fragval\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "fragval") < 0, "braced-hash query masked: " + red2)
+    testing.expect(find(red2, "${A#B}") >= 0, "braced ref kept")
+    // chained scope entries resolve transitively for name
+    // classification: HN → $KIND → Authorization.
+    src3 := "name: N\nurl: https://h.test/x\nheaders:\n  - name: $HN\n    value: Bearer chain-cred\nvariable_scope:\n  variables:\n    KIND: Authorization\n    HN: $KIND\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "fixture3 decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "redacted marshal 3")
+    testing.expect(find(red3, "chain-cred") < 0, "chained-name cred row dropped: " + red3)
+    // a credential-free base URL keeps its definition — only
+    // credential shape (userinfo/refs) roots the authority walk.
+    src4 := "name: N\nurl: $BASE/users\nvariable_scope:\n  variables:\n    BASE: https://h.test\n    ID: 42\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "fixture4 decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "redacted marshal 4")
+    testing.expect(find(red4, "BASE: https://h.test") >= 0, "clean base kept: " + red4)
+    testing.expect(find(red4, "ID:") >= 0 && find(red4, "42") >= 0, "path var kept: " + red4)
+    // query pair names that are templates resolve before
+    // classification: ${QN} is token when QN: token.
+    src5 := "name: N\nurl: https://h.test/x?${QN}=qnameval\nvariable_scope:\n  variables:\n    QN: token\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "fixture5 decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "redacted marshal 5")
+    testing.expect(find(red5, "qnameval") < 0, "resolved-name query masked: " + red5)
+    testing.expect(find(red5, "${QN}=***") >= 0, "draft spelling kept")
+    // %40 is a percent-encoded '@' — raw-scheme nested URLs lose
+    // userinfo the same as literal-@ ones.
+    src6 := "name: N\nurl: https://h.test/x?next=https://u:p%40inner.test/x\n"
+    [r6, e6] = decode_src(src6)
+    testing.expect(e6 == nil, "fixture6 decodes")
+    [red6, re6] = marshal_redacted(r6)
+    testing.expect(re6 == nil, "redacted marshal 6")
+    testing.expect(find(red6, "u:p%40") < 0, "encoded userinfo stripped: " + red6)
+    testing.expect(find(red6, "inner.test") >= 0, "nested host kept")
+    // a variable reached as a whole credential expands every ref —
+    // password: $A makes A's $B (path position) credential too.
+    src7 := "name: N\nurl: https://h.test/x\nvariable_scope:\n  variables:\n    B: wholeval-secret\n    A: https://h.test/$B\nauth:\n  type: basic\n  basic:\n    username: u\n    password: $A\n"
+    [r7, e7] = decode_src(src7)
+    testing.expect(e7 == nil, "fixture7 decodes")
+    [red7, re7] = marshal_redacted(r7)
+    testing.expect(re7 == nil, "redacted marshal 7")
+    testing.expect(find(red7, "wholeval-secret") < 0, "whole-value cred chain dropped: " + red7)
+    // path_params and multipart names never substitute — a row named
+    // $FIELD stays literal even when FIELD resolves to a secret name.
+    src8 := "name: N\nurl: https://h.test/:$FIELD\npath_params:\n  - name: $FIELD\n    value: report\nbody:\n  multipart:\n    - name: $FIELD\n      value: mpval\nvariable_scope:\n  variables:\n    FIELD: token\n"
+    [r8, e8] = decode_src(src8)
+    testing.expect(e8 == nil, "fixture8 decodes")
+    [red8, re8] = marshal_redacted(r8)
+    testing.expect(re8 == nil, "redacted marshal 8")
+    testing.expect(find(red8, "report") >= 0, "literal path param kept: " + red8)
+    testing.expect(find(red8, "mpval") >= 0, "literal multipart value kept: " + red8)
+    // form_data names substitute only when substitute_body_variables
+    // is on — off keeps the literal $FIELD name.
+    src9 := "name: N\nurl: https://h.test/x\noptions:\n  substitute_body_variables: false\nbody:\n  form_data:\n    - name: $FIELD\n      value: formval\nvariable_scope:\n  variables:\n    FIELD: token\n"
+    [r9, e9] = decode_src(src9)
+    testing.expect(e9 == nil, "fixture9 decodes")
+    [red9, re9] = marshal_redacted(r9)
+    testing.expect(re9 == nil, "redacted marshal 9")
+    testing.expect(find(red9, "formval") >= 0, "subbody-off form row kept: " + red9)
+    // percent-encoded secret names classify after decoding.
+    src10 := "name: N\nurl: https://h.test/x?%74oken=encval\n"
+    [r10, e10] = decode_src(src10)
+    testing.expect(e10 == nil, "fixture10 decodes")
+    [red10, re10] = marshal_redacted(r10)
+    testing.expect(re10 == nil, "redacted marshal 10")
+    testing.expect(find(red10, "encval") < 0, "encoded secret name masked: " + red10)
+    testing.expect(find(red10, "%74oken=***") >= 0, "encoded name spelling kept")
+}
