@@ -318,7 +318,7 @@ fn test_graphql_draft_load_and_snapshot() {
     g.variables = "{\"id\": \"7\"}"
     g.operation_name = "Q"
     r.graphql = g
-    d := draft_from_request(r, "", "")
+    d := draft_from_request(r, "", "", nil)
     a := new_app()
     draft_restore(a, d)
     testing.expect_eq(a.kind, KGraphql, "kind restored")
@@ -734,7 +734,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\":\"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0

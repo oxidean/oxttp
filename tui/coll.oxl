@@ -339,7 +339,7 @@ fn open_into_draft(a: mut App, path: str, preview: bool) {
     if len(t) == 0 {
         t = file_stem(path)
     }
-    d := draft_from_request(r, path, a.coll_dir)
+    d := draft_from_request(r, path, a.coll_dir, a.env)
     // preview-tab rule: a preview open replaces a preview tab in
     // place; anything else pushes (multi-select's later files always
     // land new non-preview tabs, corpus §4.9).
@@ -682,7 +682,7 @@ fn oauth_seed(a: mut App, r: ref collection.PRequest) {
 // editable fields fill the widgets; auth/options/info render into the
 // read-only panes; the decoded request itself stays on the draft so
 // sends and saves can carry the non-widget fields through.
-fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str) -> RDraft {
+fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str, es: ref env.EnvSet) -> RDraft {
     d := new_draft()
     d.url = new_line_edit(r.url)
     d.method = r.method
@@ -729,7 +729,7 @@ fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str) -> R
     } else if r.body != nil && r.body.has_file {
         // WI-0026: minimal path affordance + f5 stat hint.
         d.body_file = new_line_edit(r.body.file)
-        d.file_stat = file_stat_hint(coll_dir, r.body.file)
+        d.file_stat = file_stat_hint(coll_dir, r.body.file, es)
         d.body_seed = d.body_seed | 4
     }
     if d.kind == KGraphql && r.graphql != nil {
@@ -906,6 +906,14 @@ fn draft_to_request(a: mut App) -> own collection.PRequest {
                 bad := (p.is_file && len(p.value) > 0) || (!p.is_file && len(p.file) > 0)
                 if bad {
                     a.toast(2, "multipart part " + itoa(i + 1) + ": value|file invariant violated")
+                    // never write both — the file keeps exactly one of
+                    // value|file; the editor's tab switch is the real
+                    // guard, this is the last line of defense.
+                    if p.is_file {
+                        b.multipart[i].value = ""
+                    } else {
+                        b.multipart[i].file = ""
+                    }
                 }
                 i = i + 1
             }
@@ -2235,14 +2243,28 @@ fn size_str(n: int) -> str {
 // the whole file on send). The read stops at STAT_READ_CAP bytes —
 // a special file like /dev/zero has no EOF and would otherwise loop
 // forever on the UI thread. Relative paths resolve against coll_dir,
-// the same base plan_req uses at send time.
+// the same base plan_req uses at send time. Caveat: no stat or
+// nonblocking-open in std/os — a FIFO/device node passes the
+// exists/!isdir gate and os.open can block (same exposure the send
+// path's os.readfile_ already has); tracked upstream.
 let STAT_READ_CAP = 67108864
 
-fn file_stat_hint(coll_dir: str, path: str) -> str {
+fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet) -> str {
     if len(path) == 0 {
         return ""
     }
-    rp := collection.resolve_rel(coll_dir, path)
+    // mirror the send path: body variables substitute before the
+    // coll_dir-relative resolve (plan_req gates on
+    // substitute_body_variables, default true — the hint shows what
+    // send would see). Substitute failure keeps the raw text.
+    sp := path
+    if es != nil {
+        [sv, se] = env.substitute(path, es, false)
+        if se == nil {
+            sp = sv
+        }
+    }
+    rp := collection.resolve_rel(coll_dir, sp)
     if !os.exists(rp) || os.isdir(rp) {
         return "missing"
     }
@@ -2390,7 +2412,7 @@ fn hist_open(a: mut App) {
     if len(t) == 0 {
         t = ent.method + " " + ent.url
     }
-    d := draft_from_request(r, "", a.coll_dir)
+    d := draft_from_request(r, "", a.coll_dir, a.env)
     d.resp_view = new_text_view(ent.resp_text)
     d.resp_body = ent.resp_text
     d.resp_hdr_rows = copy_strs(ent.resp_hdr_rows)

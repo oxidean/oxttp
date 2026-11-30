@@ -648,10 +648,11 @@ fn req_pane_bindings(a: ref App) -> []Binding {
     if a.kind == KHttp || a.kind == KGraphql {
         // KV tabs per kind: http Query=URL params; graphql Params=
         // URL params while Query/Variables are the document editors.
+        form_kv_tab := name == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_form_data
         kv_tab := name == "Headers" || name == "Path" || name == "Auth" ||
             (name == "Query" && a.kind == KHttp) ||
             (name == "Params" && a.kind == KGraphql) ||
-            (name == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_form_data)
+            form_kv_tab
         if kv_tab {
             // KV table bindings (§4.6). While a cell edit is live the
             // letters are TEXT — hjkl must type into the cell, not
@@ -664,10 +665,13 @@ fn req_pane_bindings(a: ref App) -> []Binding {
             }
             bs = push(bs, bind("ctrl+r", "kv-toggle"))
             bs = push(bs, bind("ctrl+x", "kv-delete"))
-            // corpus §4.6/§4.7 row reorder — widget layer shadows the
-            // global alt+down (search-tabs) while a KV tab is focused.
-            bs = push(bs, bind("alt+up", "kv-move-up"))
-            bs = push(bs, bind("alt+down", "kv-move-down"))
+            // WI-0026 spec §2.1 row reorder — form_data only; other KV
+            // tabs keep alt+down → search-tabs (corpus §4.6 pins no
+            // reorder there).
+            if form_kv_tab {
+                bs = push(bs, bind("alt+up", "kv-move-up"))
+                bs = push(bs, bind("alt+down", "kv-move-down"))
+            }
             bs = push(bs, bind("left", "kv-left"))
             bs = push(bs, bind("right", "kv-right"))
             if !kv_editing(a) {
@@ -717,6 +721,10 @@ fn req_pane_bindings(a: ref App) -> []Binding {
             bs = push(bs, bind("f5", "file-stat"))
             bs = push(bs, bind("left", "file-path-left"))
             bs = push(bs, bind("right", "file-path-right"))
+            bs = push(bs, bind("ctrl+left", "file-path-word-back"))
+            bs = push(bs, bind("alt+b", "file-path-word-back"))
+            bs = push(bs, bind("ctrl+right", "file-path-word-fwd"))
+            bs = push(bs, bind("alt+f", "file-path-word-fwd"))
             bs = push(bs, bind("home", "file-path-home"))
             bs = push(bs, bind("end", "file-path-end"))
             bs = push(bs, bind("ctrl+a", "file-path-home"))
@@ -1628,9 +1636,9 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
             kv_begin_edit(a)
         }
     } else if act == "kv-move-up" {
-        kv_move(a, -1)
+        kv_reorder(a, -1)
     } else if act == "kv-move-down" {
-        kv_move(a, 1)
+        kv_reorder(a, 1)
     } else if act == "part-up" {
         part_sel_move(a, -1)
     } else if act == "part-down" {
@@ -1658,7 +1666,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         // f5 re-stat (spec §2.4): empty path is a no-op; the hint is
         // display-only and never mutates the body.
         if len(a.body_file.text) > 0 {
-            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text)
+            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text, a.env)
         }
         pin_tab(a)
     } else if act == "file-path-left" {
@@ -1666,6 +1674,12 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         pin_tab(a)
     } else if act == "file-path-right" {
         a.body_file.move(a.body_file.cur + 1, false)
+        pin_tab(a)
+    } else if act == "file-path-word-back" {
+        a.body_file.word_back()
+        pin_tab(a)
+    } else if act == "file-path-word-fwd" {
+        a.body_file.word_fwd()
         pin_tab(a)
     } else if act == "file-path-home" {
         a.body_file.move(0, false)
@@ -2111,6 +2125,24 @@ fn kv_move(a: mut App, d: int) {
         a.proto_paths.move(d)
     } else if w == 6 {
         a.form_kv.move(d)
+    }
+}
+
+// kv_reorder swaps the current row with its neighbor — alt+up/down
+// (WI-0026 spec §2.1). Bound only on the form_data Body tab, so other
+// KV surfaces keep alt+down → search-tabs. Commits any live cell edit
+// first, same as kv_move.
+fn kv_reorder(a: mut App, d: int) {
+    kv_commit(a)
+    w := active_kv(a)
+    if w == 0 {
+        a.headers.move_row(d)
+    } else if w == 1 {
+        a.query_kv.move_row(d)
+    } else if w == 3 {
+        a.oauth_kv.move_row(d)
+    } else if w == 6 {
+        a.form_kv.move_row(d)
     }
 }
 
@@ -2700,7 +2732,7 @@ fn part_inspect_open(a: mut App) {
     a.pi_stat = ""
     if a.pi_tab_file && len(a.pi_path.text) > 0 {
         // initial stat (spec §2.3): missing shows as a hint only.
-        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
     }
     push_modal(a, MPartInsp)
     pin_tab(a)
@@ -2722,8 +2754,30 @@ fn pi_set_file(a: mut App, on: bool) {
     }
     a.pi_stat = ""
     if on && len(a.pi_path.text) > 0 {
-        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
     }
+}
+
+// hdr_safe strips characters that would break the part-header lines
+// render_multipart interpolates verbatim (wire.oxl — core/, out of
+// this WI's scope so the guard lives editor-side): CR/LF inject
+// arbitrary headers, '"' and '\' break the quoted-string. Paths keep
+// '"' (real filenames may contain it) but lose CR/LF — impossible in
+// a real path anyway, and basename() would otherwise carry them into
+// the auto filename.
+fn hdr_safe(s: str, quoted: bool) -> str {
+    out := "" as []byte
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 13 || c == 10 || (quoted && (c == 34 || c == 92)) {
+            i = i + 1
+            continue
+        }
+        out = push(out, c)
+        i = i + 1
+    }
+    return out as str
 }
 
 // pi_commit writes the scratch fields back into the part — the
@@ -2735,13 +2789,13 @@ fn pi_commit(a: mut App) {
         return
     }
     p := a.body_parts[i]
-    p.name = a.pi_name.text
-    p.filename = a.pi_filename.text
-    p.content_type = a.pi_ctype.text
+    p.name = hdr_safe(a.pi_name.text, true)
+    p.filename = hdr_safe(a.pi_filename.text, true)
+    p.content_type = hdr_safe(a.pi_ctype.text, false)
     p.enabled = a.pi_enabled
     p.is_file = a.pi_tab_file
     if a.pi_tab_file {
-        p.file = a.pi_path.text
+        p.file = hdr_safe(a.pi_path.text, false)
         p.value = ""
     } else {
         p.value = a.pi_value.text
@@ -2917,7 +2971,7 @@ fn pi_action(a: mut App, act: str) -> int {
         // f5: File tab + non-empty path only — Text tab/empty is a
         // no-op; missing files show "missing" without disabling.
         if a.pi_tab_file && len(a.pi_path.text) > 0 {
-            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
+            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
         } else {
             a.pi_stat = ""
         }
@@ -2942,12 +2996,6 @@ fn body_locked(a: ref App) -> bool {
 fn body_nontext(a: ref App) -> bool {
     return a.preq != nil && a.preq.body != nil &&
         (a.preq.body.has_form_data || a.preq.body.has_multipart || a.preq.body.has_file)
-}
-
-// body_text_kind — the Body pane is the plain textarea editor (raw
-// content or no body loaded); the three WI-0026 kinds are not.
-fn body_text_kind(a: ref App) -> bool {
-    return a.kind == KHttp && !body_nontext(a)
 }
 
 // body editor: the S9 body area is a TextView buffer the focused

@@ -904,3 +904,85 @@ fn test_body_draft_capture_restore_roundtrip() {
     testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
     testing.expect_streq(r.body.multipart[0].name, "edited", "edit serialized")
 }
+
+fn test_form_data_body_kv_reorder() {
+    // spec §2.1: alt+up/down on the form_data Body tab swaps rows via
+    // kv-move-*; the cursor follows the row and the sentinel never
+    // participates.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: b\n      value: \"2\"\n")
+    a.form_kv.cur = 0
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_eq(a.form_kv.cur, 0, "alt+up at top no-op")
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "top row kept")
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_streq(a.form_kv.rows[0].name, "b", "alt+down swapped")
+    testing.expect_streq(a.form_kv.rows[1].name, "a", "row order swapped")
+    testing.expect_eq(a.form_kv.cur, 1, "cursor follows row")
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "alt+up swaps back")
+    testing.expect_eq(a.form_kv.cur, 0, "cursor back on row")
+    r := draft_to_request(a)
+    testing.expect_streq(r.body.form_data[0].name, "a", "order written back")
+    // sentinel row is never a reorder target
+    a.form_kv.cur = len(a.form_kv.rows) - 1
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_eq(a.form_kv.cur, len(a.form_kv.rows) - 1, "sentinel cursor pinned")
+}
+
+fn test_alt_down_non_form_kv_keeps_search_tabs() {
+    // regression (review): kv-move-* binds only on the form_data Body
+    // tab — alt+down on the Headers KV tab must still resolve to the
+    // global search-tabs binding and leave row order alone.
+    scratch_coll()
+    a := app_in(COLL_SCRATCH)
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Get users")
+    tree_open(a)
+    a.focus = FReqPane
+    a.req_tab = 0 // Headers
+    a.headers.cur = 0
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_streq(a.headers.rows[0].name, "Accept", "header row unmoved")
+    testing.expect_streq(a.headers.rows[1].name, "X-Off", "header row unmoved")
+    testing.expect_eq(a.headers.cur, 0, "cursor unmoved")
+}
+
+fn test_multipart_inspector_file_to_text() {
+    // spec §2.3 pin, reverse direction: File → Text clears the path so
+    // value|file stays exactly-one-of.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: ./f.bin\n      filename: f.bin\n")
+    part_inspect_open(a)
+    testing.expect(a.pi_tab_file, "file part opens on File tab")
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path seeded")
+    dispatch(a, knamed(term.KeyLeft)) // field 0 left → Text tab
+    testing.expect(!a.pi_tab_file, "left → Text tab")
+    testing.expect_eq(len(a.pi_path.text), 0, "path cleared on switch")
+    testing.expect_eq(len(a.pi_stat), 0, "stat hint cleared")
+    // field 2 on the Text tab is the value — tab twice to reach it
+    dispatch(a, knamed(term.KeyTab))
+    dispatch(a, knamed(term.KeyTab))
+    feed_text(a, "typed")
+    dispatch(a, knamed(term.KeyEscape))
+    p := a.body_parts[0]
+    testing.expect_streq(p.value, "typed", "value committed")
+    testing.expect_eq(len(p.file), 0, "file stays empty — invariant")
+}
+
+fn test_part_inspect_draft_roundtrip() {
+    // spec §4/§7.1: an open part inspector survives a tab switch —
+    // pi_open round-trips through draft_capture/draft_restore with its
+    // scratch fields intact.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    dispatch(a, knamed(term.KeyTab)) // field 0 → 1 (name)
+    feed_text(a, "-edited")
+    testing.expect_eq(top_modal(a), MPartInsp, "inspector open")
+    d := draft_capture(a)
+    testing.expect(d.pi_open, "pi_open captured")
+    a2 := new_app()
+    draft_restore(a2, d)
+    testing.expect_eq(top_modal(a2), MPartInsp, "inspector restored open")
+    testing.expect_streq(a2.pi_name.text, "p-edited", "name scratch survived")
+    dispatch(a2, knamed(term.KeyEscape))
+    testing.expect_streq(a2.body_parts[0].name, "p-edited", "commit after restore")
+}

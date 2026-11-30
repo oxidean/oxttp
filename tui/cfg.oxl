@@ -1565,7 +1565,7 @@ fn apply_curl(a: mut App, cmd: str) {
         }
         t = t + " " + r.url
     }
-    d := draft_from_request(r, "", a.coll_dir)
+    d := draft_from_request(r, "", a.coll_dir, a.env)
     if a.tabs[a.cur_tab].preview {
         a.tabs[a.cur_tab].draft = d
         a.tabs[a.cur_tab].title = t
