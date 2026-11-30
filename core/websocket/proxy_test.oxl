@@ -1,0 +1,310 @@
+package websocket
+
+// WebSocket-over-proxy tests (issue #35, spec W2): the ws dial's
+// proxy path is exercised end-to-end against scripted loopback
+// proxies.
+//
+//   ws:// through a proxy — no CONNECT: the request head goes out in
+//   absolute-URI form with Proxy-Authorization when the proxy URL
+//   carries creds; the fixture is the plain WsFx (it never looks at
+//   the request line, only the headers it needs).
+//
+//   wss:// through a proxy — CONNECT first: WpFx is a scripted proxy
+//   that reads the CONNECT head, answers with the script's first
+//   line ("C <code>"), and on 200 hands the SAME socket to the
+//   standard ws script — the tunnel is byte-transparent, exactly
+//   what the post-CONNECT TLS+ws bytes look like once TLS has
+//   terminated at the origin. std/net/tls is client-only, so a real
+//   wss handshake can't be staged in-process; the test drives
+//   ws_base_conn (CONNECT) then dial_finish (101 + frames) over the
+//   established tunnel, which is the same wire sequence Dial runs
+//   after WrapOwnedTLS.
+import "std/testing"
+
+import "std/errors"
+
+import "std/net"
+
+import "std/strconv"
+
+import "github.com/oxidean/oxttp/core/model"
+
+// WpFx is a scripted CONNECT proxy: accept one conn, read the
+// CONNECT head, reply per the script's first line ("C <code>"), then
+// — on 200 — run the remaining script as the ordinary ws fixture on
+// the same socket. cap records the CONNECT head followed by the ws
+// fixture's own dump.
+struct WpFx {
+    l: net.Listener,
+    port: int,
+    cap: own []str,
+}
+
+fn wp_start(script: str) -> own WpFx {
+    [l, e] = net.listen(0)
+    testing.expect(e == nil, "wpfx listen")
+    f := new(WpFx)
+    f.l = l
+    f.port = l.port()
+    f.cap = new(mkslice(str, 1))
+    s := mkslice(str, 1)
+    s[0] = script
+    spawnBlocking wp_serve(l, new(s), f.cap)
+    return f
+}
+
+fn wp_serve(l: net.Listener, script: own []str, cap: own []str) {
+    set_rcvtimo(l.rawfd(), 30)
+    [c, e] = l.accept()
+    if e != nil {
+        l.close()
+        return
+    }
+    wp_conn(c, script[0], cap)
+    l.close()
+}
+
+// wp_connect_reply renders the CONNECT response head for a status
+// code — 200 is the tunnel-established form, anything else is a
+// refusal carrying a zero Content-Length (the shape
+// connect_response_status validates).
+fn wp_connect_reply(code: int) -> str {
+    if code == 200 {
+        return "HTTP/1.1 200 Connection established\r\n\r\n"
+    }
+    return "HTTP/1.1 " + itoa(code) + " Refused\r\nProxy-Authenticate: Basic realm=\"oxttp\"\r\nContent-Length: 0\r\n\r\n"
+}
+
+fn wp_conn(c: net.Conn, script: str, cap: own []str) {
+    set_rcvtimo(c.rawfd(), 20)
+    head := ws_read_head(c)
+    // first script line: "C <code>" — the CONNECT status to answer
+    nl := find(script, "\n")
+    line := script
+    rest := ""
+    if nl >= 0 {
+        line = substr(script, 0, nl)
+        rest = substr(script, nl + 1, len(script))
+    }
+    p1 := find(line, " ")
+    code := 0
+    if p1 >= 0 {
+        [cv, _ce2] = strconv.atoi(trim(substr(line, p1 + 1, len(line))))
+        code = cv
+    }
+    ws_write_all(c, wp_connect_reply(code) as []byte)
+    if code != 200 {
+        // refusal: record the CONNECT head before the bounded drain so a
+        // silent client can't stall the fixture past the test's wait.
+        cap[0] = head
+        scratch := mkslice(byte, 512)
+        [_n, _e2] = c.read(scratch)
+        c.close()
+        return
+    }
+    // tunnel up: hand the socket to the ordinary ws fixture — its
+    // dump (request head + frame records) lands in cap[0] with the
+    // CONNECT head prefixed so one wait sees the whole exchange.
+    ws_conn(c, rest, cap, head + "-- tunnel --\n")
+}
+
+// wp_wait spins until the fixture records its dump.
+fn wp_wait(f: ref WpFx) -> str {
+    i := 0
+    for i < 400 {
+        if len(f.cap[0]) > 0 {
+            return f.cap[0]
+        }
+        i = i + 1
+        msleep(5)
+    }
+    return f.cap[0]
+}
+
+fn wp_req() -> model.Req {
+    return ws_req()
+}
+
+// wp_dial_tunnel runs the wss dial's proxy half: ws_base_conn
+// resolves the proxy and completes CONNECT, then dial_finish speaks
+// the ws handshake + frames over the tunnel — the same sequence Dial
+// performs once WrapOwnedTLS has terminated TLS at the origin.
+fn wp_dial_tunnel(u: WsUrl, rq: ref model.Req) -> [DialResult, err] {
+    [b, be] = ws_base_conn(u, rq, 30000)
+    if be != nil {
+        return DialResult{conn: badconn(), header: "", protocol: ""}, be
+    }
+    return dial_finish(as_wire(b.conn), u, "", nil, 30000, 1048576, 4194304)
+}
+
+fn test_ws_proxy_plaintext_absolute_form() {
+    // ws:// via --proxy: absolute-URI request target, origin Host,
+    // Proxy-Authorization from the proxy URL's userinfo. The target
+    // host is unresolvable — a direct dial could never succeed, so a
+    // completed handshake proves the proxy carried it.
+    f := ws_start("E\nE")
+    rq := wp_req()
+    rq.proxies = push(rq.proxies, "all:http://user:pw@127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("ws://echo.example/chat?x=1")
+    testing.expect(ue == nil, "url parse")
+    [r, de] = Dial(u, rq, "X-Test: yes\r\n", nil, 30000, 0, 0)
+    testing.expect(de == nil, "proxied ws dial: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("via proxy")
+    testing.expect(we == nil, "write_text: " + errstr(we))
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "read echo: " + errstr(re))
+    testing.expect_streq(m.data as str, "via proxy", "echo through proxy")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := ws_wait(f)
+    testing.expect_eq(find(dump, "GET http://echo.example/chat?x=1 HTTP/1.1"), 0, "absolute-form request line: " + dump)
+    testing.expect(find(dump, "Host: echo.example\r\n") >= 0, "origin host row: " + dump)
+    testing.expect(find(dump, "Proxy-Authorization: Basic dXNlcjpwdw==") >= 0, "proxy auth row: " + dump)
+    testing.expect(find(dump, "X-Test: yes") >= 0, "caller header verbatim: " + dump)
+    testing.expect(find(dump, "F 1 1 1 9 7669612070726f7879") >= 0, "masked text frame recorded: " + dump)
+    f.l.close()
+}
+
+fn test_ws_proxy_plaintext_caller_auth_wins() {
+    // a caller-supplied Proxy-Authorization is not duplicated by the
+    // proxy URL's creds (ws_proxy_form's caller_set check).
+    f := ws_start("E")
+    rq := wp_req()
+    rq.proxies = push(rq.proxies, "all:http://user:pw@127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("ws://echo.example/")
+    testing.expect(ue == nil, "url parse")
+    [r, de] = Dial(u, rq, "Proxy-Authorization: Bearer caller", nil, 30000, 0, 0)
+    testing.expect(de == nil, "dial: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("x")
+    testing.expect(we == nil, "send")
+    [_m, re] = conn.read_message()
+    testing.expect(re == nil, "echo")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := ws_wait(f)
+    testing.expect(find(dump, "Proxy-Authorization: Bearer caller") >= 0, "caller auth verbatim: " + dump)
+    testing.expect(find(dump, "Basic dXNlcjpwdw==") < 0, "proxy creds not duplicated: " + dump)
+    f.l.close()
+}
+
+fn test_ws_proxy_connect_tunnel() {
+    // wss:// via --proxy: CONNECT to the origin authority, 200 opens
+    // the tunnel, then the ws handshake + frames flow on the same
+    // socket. proxy URL creds land on CONNECT as Proxy-Authorization.
+    f := wp_start("C 200\nE\nE")
+    rq := wp_req()
+    rq.proxies = push(rq.proxies, "all:http://user:pw@127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("wss://echo.example:8443/chat?x=1")
+    testing.expect(ue == nil, "url parse")
+    [r, de] = wp_dial_tunnel(u, new(rq))
+    testing.expect(de == nil, "tunneled dial: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("hello tunnel")
+    testing.expect(we == nil, "write_text: " + errstr(we))
+    [m, re] = conn.read_message()
+    testing.expect(re == nil, "read echo: " + errstr(re))
+    testing.expect_streq(m.data as str, "hello tunnel", "echo through tunnel")
+    we = conn.write_binary(ws_unhex("0102"))
+    testing.expect(we == nil, "write_binary")
+    [m2, re2] = conn.read_message()
+    testing.expect(re2 == nil, "read binary: " + errstr(re2))
+    testing.expect_eq(m2.kind, 2, "binary kind")
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := wp_wait(f)
+    // CONNECT phase
+    testing.expect_eq(find(dump, "CONNECT echo.example:8443 HTTP/1.1"), 0, "CONNECT line: " + dump)
+    testing.expect(find(dump, "Host: echo.example:8443") >= 0, "CONNECT host: " + dump)
+    testing.expect(find(dump, "Proxy-Authorization: Basic dXNlcjpwdw==") >= 0, "CONNECT auth: " + dump)
+    testing.expect(find(dump, "User-Agent: oxttp/") >= 0, "CONNECT UA: " + dump)
+    // tunneled ws phase — split the dump so proxy headers can't leak
+    // past the CONNECT head into the origin-form handshake.
+    ti := find(dump, "-- tunnel --\n")
+    testing.expect(ti >= 0, "tunnel marker present: " + dump)
+    tunnel := ""
+    if ti >= 0 {
+        tunnel = substr(dump, ti + 13, len(dump))
+    }
+    testing.expect(find(tunnel, "GET /chat?x=1 HTTP/1.1") >= 0, "origin-form inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "Host: echo.example:8443") >= 0, "tunnel host row: " + tunnel)
+    testing.expect(find(tunnel, "Upgrade: websocket") >= 0, "upgrade inside tunnel")
+    testing.expect(find(tunnel, "Proxy-Authorization") < 0, "no proxy auth inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "Proxy-Connection") < 0, "no proxy-connection inside tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 1 1 1 12 68656c6c6f2074756e6e656c") >= 0, "text frame through tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 2 1 1 2 0102") >= 0, "binary frame through tunnel: " + tunnel)
+    testing.expect(find(tunnel, "F 8 1 1") >= 0, "close frame through tunnel: " + tunnel)
+    f.l.close()
+}
+
+fn test_ws_proxy_connect_https_env_selection() {
+    // wss maps to the https proxy slot: https_proxy in proxy_env must
+    // select the CONNECT proxy, and an unresolvable origin proves the
+    // tunnel carried the dial.
+    f := wp_start("C 200\nE")
+    rq := wp_req()
+    rq.proxy_env = push(rq.proxy_env, "https_proxy=http://127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("wss://echo.example:8443/chat")
+    testing.expect(ue == nil, "url parse")
+    [r, de] = wp_dial_tunnel(u, new(rq))
+    testing.expect(de == nil, "https_proxy env selects CONNECT proxy: " + errstr(de))
+    conn := r.conn
+    we := conn.write_text("env proxy")
+    testing.expect(we == nil, "write_text: " + errstr(we))
+    [_m, re] = conn.read_message()
+    testing.expect(re == nil, "read echo: " + errstr(re))
+    ce := conn.close(1000, "")
+    testing.expect(ce == nil, "close")
+    dump := wp_wait(f)
+    testing.expect_eq(find(dump, "CONNECT echo.example:8443 HTTP/1.1"), 0, "CONNECT sent via https_proxy: " + dump)
+    f.l.close()
+}
+
+fn test_ws_proxy_connect_407() {
+    // Proxy Authentication Required propagates as the dial error —
+    // no ws handshake is attempted on a refused tunnel.
+    f := wp_start("C 407")
+    rq := wp_req()
+    rq.proxies = push(rq.proxies, "all:http://user:pw@127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("wss://echo.example:8443/chat")
+    testing.expect(ue == nil, "url parse")
+    [_r, de] = wp_dial_tunnel(u, new(rq))
+    testing.expect(de != nil, "407 refuses the dial")
+    if de != nil {
+        testing.expect(find(errors.msg(de), "returned status 407") >= 0, "407 named: " + errors.msg(de))
+    }
+    dump := wp_wait(f)
+    testing.expect_eq(find(dump, "CONNECT echo.example:8443 HTTP/1.1"), 0, "CONNECT sent: " + dump)
+    testing.expect(find(dump, "Proxy-Authorization: Basic dXNlcjpwdw==") >= 0, "auth attempted: " + dump)
+    testing.expect(find(dump, "GET /chat") < 0, "no ws handshake after refusal: " + dump)
+    f.l.close()
+}
+
+fn test_ws_proxy_connect_non_200() {
+    // a non-200 CONNECT reply fails the dial regardless of 2xx-ness —
+    // upstream accepts only the literal 200 (reqwest tunnel parity).
+    f := wp_start("C 502")
+    rq := wp_req()
+    rq.proxies = push(rq.proxies, "all:http://127.0.0.1:" + itoa(f.port))
+    [u, ue] = ParseWsUrl("wss://echo.example:8443/")
+    testing.expect(ue == nil, "url parse")
+    [_r, de] = wp_dial_tunnel(u, new(rq))
+    testing.expect(de != nil, "502 refuses the dial")
+    if de != nil {
+        testing.expect(find(errors.msg(de), "returned status 502") >= 0, "502 named: " + errors.msg(de))
+    }
+    dump := wp_wait(f)
+    testing.expect_eq(find(dump, "CONNECT echo.example:8443 HTTP/1.1"), 0, "CONNECT sent: " + dump)
+    f.l.close()
+    // 204 is 2xx but still not a tunnel — same refusal shape.
+    f2 := wp_start("C 204")
+    rq2 := wp_req()
+    rq2.proxies = push(rq2.proxies, "all:http://127.0.0.1:" + itoa(f2.port))
+    [_r2, de2] = wp_dial_tunnel(u, new(rq2))
+    testing.expect(de2 != nil, "204 refuses the dial")
+    if de2 != nil {
+        testing.expect(find(errors.msg(de2), "returned status 204") >= 0, "204 named: " + errors.msg(de2))
+    }
+    f2.l.close()
+}

@@ -102,7 +102,7 @@ fn ws_serve(l: net.Listener, script: own []str, cap: own []str) {
         l.close()
         return
     }
-    ws_conn(c, script[0], cap)
+    ws_conn(c, script[0], cap, "")
     l.close()
 }
 
@@ -279,12 +279,14 @@ fn ws_drain(c: net.Conn, dump: str) -> str {
 }
 
 // ws_conn runs the server side: request head, upgrade (or the "!"
-// response), then the frame script.
-fn ws_conn(c: net.Conn, script: str, cap: own []str) {
+// response), then the frame script. pre prefixes the dump — the
+// CONNECT-proxy fixture (proxy_test) uses it to record the tunnel
+// setup ahead of the ws exchange on the same socket.
+fn ws_conn(c: net.Conn, script: str, cap: own []str, pre: str) {
     defer c.close()
     set_rcvtimo(c.rawfd(), 20)
     head := ws_read_head(c)
-    dump := head
+    dump := pre + head
     rest := script
     if len(rest) > 0 && byteat(rest, 0) == 33 {
         nl := find(rest, "\n")
