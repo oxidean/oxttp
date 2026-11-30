@@ -184,6 +184,13 @@ fn is_empty(v: ref yaml.YNode) -> bool {
     return v == nil || (v.kind == 0 && len(v.s) == 0)
 }
 
+// present_block reports a credential sub-block that carries shape — a
+// null/empty scalar or an empty map counts as absent so `basic:` and
+// `basic: {}` can't bypass the planner's requires-block errors.
+fn present_block(v: ref yaml.YNode) -> bool {
+    return !is_empty(v) && !(v.kind == 1 && len(v.pairs) == 0)
+}
+
 // scal reads a scalar node's text; containers error.
 fn scal(v: ref yaml.YNode, what: str) -> [str, err] {
     if v == nil {
@@ -753,7 +760,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         return nil, cerr("auth.type must be basic|digest|bearer_token|oauth2")
     }
     bi := ym_idx(v, "basic")
-    if bi >= 0 {
+    if bi >= 0 && present_block(v.pairs[bi].val) {
         [b, be] = basic_dec(v.pairs[bi].val, "auth.basic")
         if be != nil {
             return nil, be
@@ -761,7 +768,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.basic = b
     }
     di := ym_idx(v, "digest")
-    if di >= 0 {
+    if di >= 0 && present_block(v.pairs[di].val) {
         [d2, de] = basic_dec(v.pairs[di].val, "auth.digest")
         if de != nil {
             return nil, de
@@ -769,7 +776,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.digest = d2
     }
     ki := ym_idx(v, "bearer_token")
-    if ki >= 0 {
+    if ki >= 0 && present_block(v.pairs[ki].val) {
         [k, ke] = bearer_dec(v.pairs[ki].val)
         if ke != nil {
             return nil, ke
@@ -777,12 +784,15 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.bearer_token = k
     }
     oi := ym_idx(v, "oauth2")
-    if oi >= 0 {
+    if oi >= 0 && present_block(v.pairs[oi].val) {
         [o, oe] = oauth_dec(v.pairs[oi].val)
         if oe != nil {
             return nil, oe
         }
         a.oauth2 = o
+    }
+    if len(a.type) == 0 && (a.basic != nil || a.digest != nil || a.bearer_token != nil || a.oauth2 != nil) {
+        return nil, cerr("auth.type must be basic|digest|bearer_token|oauth2")
     }
     return a, nil
 }
@@ -1154,9 +1164,146 @@ fn ystr_list(xs: []str) -> own yaml.YNode {
     return n
 }
 
-// encode renders a PRequest into a YNode DOM — corpus key order,
-// omitempty throughout (only non-defaults written).
-fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
+// cred_name_start/cred_name_char mirror env.is_name_start/is_name_char —
+// $NAME refs take ASCII identifier chars at substitution time.
+fn cred_name_start(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn cred_name_char(c: int) -> bool {
+    return cred_name_start(c) || (c >= 48 && c <= 57)
+}
+
+// cred_ref_names returns the variable names s references under
+// env.substitute semantics: $$ escapes, ${...} takes any text up to the
+// first }, $NAME takes identifier chars. model.find_variables is stricter
+// (identifier-only braced names) — redaction must match what substitution
+// actually resolves, or a ${weird-name} secret leaks via variable_scope.
+fn cred_ref_names(s: str) -> []str {
+    names := mkslice(str, 0)
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) != 36 {
+            i = i + 1
+            continue
+        }
+        if i + 1 >= len(s) {
+            break
+        }
+        c1 := byteat(s, i + 1)
+        if c1 == 36 {
+            i = i + 2
+            continue
+        }
+        if c1 == 123 {
+            close := find(substr(s, i + 2, len(s)), "}")
+            if close < 0 {
+                i = i + 1
+                continue
+            }
+            name := substr(s, i + 2, i + 2 + close)
+            // env.substitute lookups even the empty name (${}) — keep
+            // parity so an empty-named variable can't bypass redaction.
+            names = push(names, name)
+            i = i + 2 + close + 1
+            continue
+        }
+        if cred_name_start(c1) {
+            j := i + 1
+            for j < len(s) && cred_name_char(byteat(s, j)) {
+                j = j + 1
+            }
+            names = push(names, substr(s, i + 1, j))
+            i = j
+            continue
+        }
+        i = i + 1
+    }
+    return names
+}
+
+// has_var_ref reports whether s carries a $-variable reference —
+// redacted snapshots keep such templates (they name a variable, not the
+// secret) while dropping literal credential values.
+fn has_var_ref(s: str) -> bool {
+    return len(cred_ref_names(s)) > 0
+}
+
+// secret_cred_vars returns the variable names reachable from auth
+// credential fields — directly, and transitively through
+// variable_scope.templates ($A whose value is $B exposes B's literal at
+// send time). Redacted snapshots drop the matching
+// variable_scope.variables entries so a `$SECRET` chain cannot smuggle
+// literal credentials into history.
+fn secret_cred_vars(r: ref PRequest) -> []str {
+    names := mkslice(str, 0)
+    if r.auth == nil || len(r.auth.type) == 0 {
+        return names
+    }
+    if r.auth.basic != nil {
+        names = collect_var_names(names, r.auth.basic.password)
+    }
+    if r.auth.digest != nil {
+        names = collect_var_names(names, r.auth.digest.password)
+    }
+    if r.auth.bearer_token != nil {
+        names = collect_var_names(names, r.auth.bearer_token.token)
+    }
+    if r.auth.oauth2 != nil {
+        names = collect_var_names(names, r.auth.oauth2.client_secret)
+    }
+    if r.variable_scope == nil {
+        return names
+    }
+    // fixpoint: a variable's template may reference a name defined later
+    // in the ordered list, so rescan until no new names appear.
+    for true {
+        before := len(names)
+        i := 0
+        for i < len(r.variable_scope.variables) {
+            kv2 := r.variable_scope.variables[i]
+            if name_listed(names, kv2.name) {
+                names = collect_var_names(names, kv2.value)
+            }
+            i = i + 1
+        }
+        if len(names) == before {
+            break
+        }
+    }
+    return names
+}
+
+fn collect_var_names(names: []str, s: str) -> []str {
+    if len(s) == 0 {
+        return names
+    }
+    refs := cred_ref_names(s)
+    i := 0
+    for i < len(refs) {
+        if !name_listed(names, refs[i]) {
+            names = push(names, refs[i])
+        }
+        i = i + 1
+    }
+    return names
+}
+
+fn name_listed(names: []str, n: str) -> bool {
+    i := 0
+    for i < len(names) {
+        if names[i] == n {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// encode_mode renders a PRequest into a YNode DOM — corpus key order,
+// omitempty throughout (only non-defaults written). redact omits auth
+// credential fields for history snapshots.
+fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
     ve0 := capture.validate(r.captures)
     if ve0 != nil {
         return nil, ve0
@@ -1280,20 +1427,26 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
             bm2 := new(yaml.YNode)
             bm2.kind = 1
             yput_str(bm2, "username", r.auth.basic.username)
-            yput_str(bm2, "password", r.auth.basic.password)
+            if !redact || has_var_ref(r.auth.basic.password) {
+                yput_str(bm2, "password", r.auth.basic.password)
+            }
             yput(am, "basic", bm2)
         }
         if r.auth.digest != nil {
             dm := new(yaml.YNode)
             dm.kind = 1
             yput_str(dm, "username", r.auth.digest.username)
-            yput_str(dm, "password", r.auth.digest.password)
+            if !redact || has_var_ref(r.auth.digest.password) {
+                yput_str(dm, "password", r.auth.digest.password)
+            }
             yput(am, "digest", dm)
         }
         if r.auth.bearer_token != nil {
             tm := new(yaml.YNode)
             tm.kind = 1
-            yput_str(tm, "token", r.auth.bearer_token.token)
+            if !redact || has_var_ref(r.auth.bearer_token.token) {
+                yput_str(tm, "token", r.auth.bearer_token.token)
+            }
             yput(am, "bearer_token", tm)
         }
         if r.auth.oauth2 != nil {
@@ -1312,7 +1465,7 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
             }
-            if len(o2.client_secret) > 0 {
+            if len(o2.client_secret) > 0 && (!redact || has_var_ref(o2.client_secret)) {
                 yput_str(om, "client_secret", o2.client_secret)
             }
             if len(o2.scope) > 0 {
@@ -1384,10 +1537,17 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
         vm.kind = 1
         inner := new(yaml.YNode)
         inner.kind = 1
+        cred_vars := mkslice(str, 0)
+        if redact {
+            cred_vars = secret_cred_vars(r)
+        }
         i := 0
         for i < len(r.variable_scope.variables) {
             kv2 := r.variable_scope.variables[i]
             i = i + 1
+            if redact && name_listed(cred_vars, kv2.name) {
+                continue
+            }
             yput_str(inner, kv2.name, kv2.value)
         }
         yput(vm, "variables", inner)
@@ -1396,9 +1556,26 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
     return root, nil
 }
 
+// encode renders a request with secrets intact — file saves and tests.
+fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
+    return encode_mode(r, false)
+}
+
 // marshal renders a request to .posting.yaml text.
 fn marshal(r: ref PRequest) -> [str, err] {
     [n, e] = encode(r)
+    if e != nil {
+        return "", e
+    }
+    return yaml.emit(n), nil
+}
+
+// marshal_redacted renders a request for history: auth credential
+// fields (passwords, bearer token, oauth2 client_secret) are omitted so
+// the stored YAML never carries secret material. Non-secret auth shape
+// (type, usernames, client_id, urls) is preserved for reopen-as-draft.
+fn marshal_redacted(r: ref PRequest) -> [str, err] {
+    [n, e] = encode_mode(r, true)
     if e != nil {
         return "", e
     }
@@ -2360,10 +2537,21 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             b = model.Body.FileBody{path: fp, ctype: ct2, filename: ""}
         }
     }
+    // An auth block carrying credential material but no type would be
+    // dropped silently — decode rejects bad type values, but a bare
+    // `auth:` with only sub-blocks still reaches the planner.
+    if r.auth != nil && len(r.auth.type) == 0 && (r.auth.basic != nil || r.auth.digest != nil || r.auth.bearer_token != nil || r.auth.oauth2 != nil) {
+        sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
+        return sp
+    }
     // OAuth planning is independent of explicit Authorization rows: OAuth
     // execution later replaces those rows on the wire without mutating the
     // saved request. Non-OAuth explicit-header precedence is unchanged.
-    if r.auth != nil && r.auth.type == "oauth2" && r.auth.oauth2 != nil {
+    if r.auth != nil && r.auth.type == "oauth2" {
+        if r.auth.oauth2 == nil {
+            sp.err = "auth.type oauth2 requires an oauth2 block"
+            return sp
+        }
         [op, oe] = plan_oauth(r.auth.oauth2, es, u, coll_dir, verify, proxy, validate_oauth)
         if oe != nil {
             sp.err = errors.msg(oe)
@@ -2371,10 +2559,34 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
         }
         sp.oauth = op
     }
+    // Structural auth validation runs even when an explicit Authorization
+    // header wins the wire — a malformed block is still a config error.
+    if r.auth != nil && len(r.auth.type) > 0 && r.auth.type != "oauth2" {
+        if r.auth.type == "basic" && r.auth.basic == nil {
+            sp.err = "auth.type basic requires a basic block"
+            return sp
+        }
+        if r.auth.type == "bearer_token" && r.auth.bearer_token == nil {
+            sp.err = "auth.type bearer_token requires a bearer_token block"
+            return sp
+        }
+        if r.auth.type == "digest" && r.auth.digest == nil {
+            sp.err = "auth.type digest requires a digest block"
+            return sp
+        }
+        if r.auth.type != "basic" && r.auth.type != "bearer_token" && r.auth.type != "digest" {
+            sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
+            return sp
+        }
+    }
     // auth — an explicit enabled Authorization row wins over the non-OAuth
     // block (OAuth is carried on SendPlan and authorized later).
     if r.auth != nil && len(r.auth.type) > 0 && r.auth.type != "oauth2" && !hdr_named(hdrs, "Authorization") {
-        if r.auth.type == "basic" && r.auth.basic != nil {
+        if r.auth.type == "basic" {
+            if r.auth.basic == nil {
+                sp.err = "auth.type basic requires a basic block"
+                return sp
+            }
             [usr, uer] = env.substitute(r.auth.basic.username, es, false)
             if uer != nil {
                 sp.err = errors.msg(uer)
@@ -2387,7 +2599,11 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             }
             cred := usr + ":" + pw
             hdrs = push(hdrs, model.Header{name: "Authorization", value: "Basic " + base64.encode(cred as []byte)})
-        } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil {
+        } else if r.auth.type == "bearer_token" {
+            if r.auth.bearer_token == nil {
+                sp.err = "auth.type bearer_token requires a bearer_token block"
+                return sp
+            }
             [tk, tke] = env.substitute(r.auth.bearer_token.token, es, false)
             if tke != nil {
                 sp.err = errors.msg(tke)
@@ -2416,6 +2632,9 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
                 return sp
             }
             sp.digest = new(PBasic{username: du, password: dp})
+        } else {
+            sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
+            return sp
         }
     }
     // jar cookies — an explicit enabled Cookie row wins

@@ -196,6 +196,23 @@ fn test_exec_send_installs_response() {
     testing.expect(len(a.history[0].req_yaml) > 0, "entry keeps request yaml")
 }
 
+fn test_history_req_yaml_redacts_auth_secrets() {
+    a := new_app()
+    stage_send(a, "http://x/users")
+    a.pending_preq.auth = new(collection.PAuth)
+    a.pending_preq.auth.type = "basic"
+    a.pending_preq.auth.basic = new(collection.PBasic)
+    a.pending_preq.auth.basic.username = "u"
+    a.pending_preq.auth.basic.password = "s3cret-pw"
+    r := fake_resp(200, "application/json", "{\"ok\":true}", nil)
+    install_resp(a, r, "http://x/users")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    y := a.history[0].req_yaml
+    testing.expect(find(y, "s3cret-pw") < 0, "password not persisted: " + y)
+    testing.expect(find(y, "password:") < 0, "no password key: " + y)
+    testing.expect(find(y, "username: u") >= 0, "username kept: " + y)
+}
+
 fn test_install_resp_hops_and_nojson() {
     a := new_app()
     stage_send(a, "http://x")

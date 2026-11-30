@@ -1058,3 +1058,30 @@ fn test_max_body_bytes_chunked_cap_and_uncapped_legacy() {
         testing.expect_streq(resp2.body as str, "abcdef", "uncapped body unchanged")
     }
 }
+
+fn test_max_body_bytes_deflate_decoded_cap() {
+    // zlib.compress(b"A"*1000) is 17 wire bytes — far under the raw cap —
+    // while the decoded plaintext is 1000 bytes. The decompressed ceiling
+    // must fire end-to-end through the transport, not just in decode_body_cap.
+    zl := "78da73741c05a360140c770000890cfde9"
+    s := "HTTP/1.1 200 OK\r\nContent-Encoding: deflate\r\nContent-Length: 17\r\n\r\n" + hx_b(zl)
+    f := fx_start(one(s))
+    defer f.stop()
+    r := rq("GET", f.url() + "/")
+    r.max_body_bytes = 100
+    [_resp, e] = request(r)
+    testing.expect(e != nil, "deflate decoded body over cap fails")
+    if e != nil {
+        testing.expect(find(errors.msg(e), "response body exceeds 100 byte limit") >= 0, "decoded cap text: " + errors.msg(e))
+    }
+    // The same payload under the decoded ceiling still decodes.
+    f2 := fx_start(one(s))
+    defer f2.stop()
+    r2 := rq("GET", f2.url() + "/")
+    r2.max_body_bytes = 2000
+    [resp2, e2] = request(r2)
+    testing.expect(e2 == nil, "deflate under cap decodes")
+    if e2 == nil {
+        testing.expect_eq(len(resp2.body), 1000, "decoded length")
+    }
+}

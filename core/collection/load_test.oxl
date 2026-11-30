@@ -573,7 +573,7 @@ fn test_plan_req_oauth_client_credentials_plan() {
     if sp.oauth != nil {
         testing.expect_streq(sp.oauth.cfg.client_id, "cid", "client id substituted")
         testing.expect_streq(sp.oauth.cfg.client_secret, "sec", "secret substituted")
-        testing.expect_streq(sp.oauth.cfg.scope, "read write", "scope normalized")
+        testing.expect_streq(sp.oauth.cfg.scope, "read write read", "scope normalized upstream fields order")
         testing.expect_streq(sp.oauth.cfg.client_auth, "client_secret_post", "client auth default")
         testing.expect_streq(sp.oauth.identity.resource_url, "https://api.example.test/x", "resource identity")
         testing.expect_streq(sp.oauth.identity.collection_root, "/tmp/wi22-coll", "collection root preserved")
@@ -617,4 +617,148 @@ fn test_plan_req_oauth_explicit_authorization_still_plans() {
     testing.expect(sp.oauth != nil, "oauth plan attached with explicit header")
     testing.expect_eq(len(sp.req.headers), 1, "saved explicit row remains in planned request pre-authorization")
     testing.expect_streq(sp.req.headers[0].value, "Custom abc", "explicit row unchanged until execution")
+}
+
+fn test_plan_req_auth_block_diagnostics() {
+    es := plan_env()
+    // A recognized type without its credential block decodes fine but
+    // must not be dropped silently at plan time.
+    [r1, e1] = decode_src("url: https://api.example.test/x\nauth:\n  type: basic\n")
+    testing.expect(e1 == nil, "bare basic type decodes")
+    sp1 := plan_req(r1, es, nil, "d")
+    testing.expect_streq(sp1.err, "auth.type basic requires a basic block", "missing basic block errors")
+
+    [r2, e2] = decode_src("url: https://api.example.test/x\nauth:\n  type: bearer_token\n")
+    testing.expect(e2 == nil, "bare bearer type decodes")
+    sp2 := plan_req(r2, es, nil, "d")
+    testing.expect_streq(sp2.err, "auth.type bearer_token requires a bearer_token block", "missing bearer block errors")
+
+    [r3, e3] = decode_src("url: https://api.example.test/x\nauth:\n  type: oauth2\n")
+    testing.expect(e3 == nil, "bare oauth2 type decodes")
+    sp3 := plan_req(r3, es, nil, "d")
+    testing.expect_streq(sp3.err, "auth.type oauth2 requires an oauth2 block", "missing oauth2 block errors")
+
+    // Credential blocks without a type are rejected at decode — encode
+    // would otherwise drop them silently on the next save.
+    [r4, e4] = decode_src("url: https://api.example.test/x\nauth:\n  basic:\n    username: u\n    password: p\n")
+    testing.expect(e4 != nil, "typeless auth block rejected at decode")
+    if e4 != nil {
+        testing.expect(find(errors.msg(e4), "auth.type must be basic|digest|bearer_token|oauth2") >= 0, "typeless auth decode error: " + errors.msg(e4))
+    }
+
+    // Non-file construction (importers, editor drafts) can carry a type
+    // decode would reject; the planner surfaces the same diagnostic.
+    r5 := new(PRequest{name: "N", description: "", kind: "", method: "GET", url: "https://api.example.test/x", headers: nil, params: nil, path_params: nil, body: nil, graphql: nil, grpc: nil, websocket: nil, auth: nil, scripts: nil, options: nil, captures: nil, variable_scope: nil})
+    r5.auth = new(PAuth)
+    r5.auth.type = "ntlm"
+    sp5 := plan_req(r5, es, nil, "d")
+    testing.expect_streq(sp5.err, "auth.type must be basic|digest|bearer_token|oauth2", "unknown auth.type errors")
+}
+
+fn test_plan_req_auth_validation_with_explicit_authorization() {
+    es := plan_env()
+    // An explicit Authorization row wins the wire, but a malformed auth
+    // block is still a config error — validation is not header-gated.
+    [r, e] = decode_src("url: https://api.example.test/x\nheaders:\n  - name: Authorization\n    value: Custom z\nauth:\n  type: digest\n")
+    testing.expect(e == nil, "decode")
+    sp := plan_req(r, es, nil, "d")
+    testing.expect_streq(sp.err, "auth.type digest requires a digest block", "missing digest block errors despite explicit header")
+
+    // Empty credential sub-blocks count as absent — they can't bypass
+    // the requires-block diagnostics.
+    [r2, e2] = decode_src("url: https://api.example.test/x\nauth:\n  type: basic\n  basic: {}\n")
+    testing.expect(e2 == nil, "empty basic block decodes")
+    sp2 := plan_req(r2, es, nil, "d")
+    testing.expect_streq(sp2.err, "auth.type basic requires a basic block", "empty basic block errors")
+
+    [r3, e3] = decode_src("url: https://api.example.test/x\nauth:\n  type: bearer_token\n  bearer_token:\n")
+    testing.expect(e3 == nil, "null bearer block decodes")
+    sp3 := plan_req(r3, es, nil, "d")
+    testing.expect_streq(sp3.err, "auth.type bearer_token requires a bearer_token block", "null bearer block errors")
+}
+
+fn test_marshal_redacted_omits_auth_secrets() {
+    src := "name: N\nurl: https://api.example.test/x\nauth:\n  type: basic\n  basic:\n    username: u-basic\n    password: p-basic\n  digest:\n    username: u-digest\n    password: p-digest\n  bearer_token:\n    token: tok-bearer\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: sec-oauth\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "auth fixture decodes")
+    [full, fe] = marshal(r)
+    testing.expect(fe == nil, "full marshal")
+    testing.expect(find(full, "p-basic") >= 0, "full marshal keeps basic password")
+    testing.expect(find(full, "sec-oauth") >= 0, "full marshal keeps client_secret")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "p-basic") < 0, "basic password omitted")
+    testing.expect(find(red, "p-digest") < 0, "digest password omitted")
+    testing.expect(find(red, "tok-bearer") < 0, "bearer token omitted")
+    testing.expect(find(red, "sec-oauth") < 0, "client_secret omitted")
+    testing.expect(find(red, "password:") < 0, "no password keys")
+    testing.expect(find(red, " token: ") < 0, "no bearer token key")
+    testing.expect(find(red, "client_secret:") < 0, "no client_secret key")
+    testing.expect(find(red, "u-basic") >= 0, "username kept")
+    testing.expect(find(red, "u-digest") >= 0, "digest username kept")
+    testing.expect(find(red, "cid") >= 0, "client_id kept")
+    testing.expect(find(red, "https://issuer.example.test/token") >= 0, "token_url kept")
+    // the redacted YAML still decodes back into a usable draft shape.
+    [rn, pe] = yaml.parse(red)
+    testing.expect(pe == nil, "redacted yaml parses")
+    if pe == nil {
+        [_rd, de] = decode(rn)
+        testing.expect(de == nil, "redacted yaml decodes")
+    }
+}
+
+fn test_marshal_redacted_keeps_var_refs_drops_secret_vars() {
+    // $-references name variables, not secrets — redacted history keeps
+    // the reference so reopen-as-draft still resolves, while the local
+    // variable definition carrying the literal credential is dropped.
+    src := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    OAUTH_SECRET: literal-cred\n    OTHER: harmless\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: $OAUTH_SECRET\n  basic:\n    username: u2\n    password: $OAUTH_SECRET\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "varref fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "client_secret: $OAUTH_SECRET") >= 0, "client_secret var ref kept")
+    testing.expect(find(red, "password: $OAUTH_SECRET") >= 0, "basic password var ref kept")
+    testing.expect(find(red, "literal-cred") < 0, "secret variable value omitted")
+    testing.expect(find(red, "OAUTH_SECRET:") < 0, "secret variable name omitted")
+    testing.expect(find(red, "OTHER: harmless") >= 0, "unrelated variable kept")
+    // literal secrets still drop even when unrelated vars exist.
+    src2 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    UNUSED_VAR: keepme\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: literal-cred\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "literal fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "literal redacted marshal")
+    testing.expect(find(red2, "client_secret:") < 0, "literal client_secret omitted")
+    testing.expect(find(red2, "literal-cred") < 0, "literal credential absent")
+    testing.expect(find(red2, "keepme") >= 0, "unreferenced variable kept")
+}
+
+fn test_marshal_redacted_braced_and_transitive_vars() {
+    // env.substitute accepts any ${...} name — redaction must too, or a
+    // non-identifier variable name leaks its literal into history.
+    src := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    MY-SECRET: braced-cred\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: ${MY-SECRET}\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "braced fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "braced redacted marshal")
+    testing.expect(find(red, "client_secret: ${MY-SECRET}") >= 0, "braced var ref kept")
+    testing.expect(find(red, "braced-cred") < 0, "braced secret value omitted")
+    testing.expect(find(red, "MY-SECRET:") < 0, "braced var name omitted")
+    // transitive alias: password $A where A: $B and B holds the literal —
+    // both A and B must leave the snapshot.
+    src2 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    B: transitive-cred\n    A: $B\nauth:\n  type: basic\n  basic:\n    username: u\n    password: $A\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "transitive fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "transitive redacted marshal")
+    testing.expect(find(red2, "password: $A") >= 0, "alias ref kept")
+    testing.expect(find(red2, "transitive-cred") < 0, "transitive secret value omitted")
+    testing.expect(find(red2, "A:") < 0 && find(red2, "B:") < 0, "alias chain vars omitted")
+    // empty braced name: substitute resolves ${} against a variable
+    // literally named "" — redaction must drop that definition too.
+    src3 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    \"\": empty-cred\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: ${}\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "empty-name fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "empty-name redacted marshal")
+    testing.expect(find(red3, "empty-cred") < 0, "empty-name secret value omitted")
 }

@@ -30,24 +30,33 @@ fn opener_run(name: str, url: str) -> err {
     return nil
 }
 
+// opener_posix tries xdg-open then open; the first success ends the
+// attempt. It runs detached — interface methods cannot suspend, so the
+// caller cannot wait on the outcome anyway (upstream runs openURL in a
+// goroutine and never waits for it either).
+fn opener_posix(url: str) {
+    if opener_run("xdg-open", url) == nil {
+        return
+    }
+    opener_run("open", url)
+}
+
+fn opener_windows(url: str) {
+    args := mkslice(str, 2)
+    args[0] = "url.dll,FileProtocolHandler"
+    args[1] = url
+    c := exec.cmd("rundll32.exe", args)
+    [_st, _e] = c.run()
+}
+
 fn (o ArgvBrowserOpener) open(url: str) -> err {
+    // Detached spawn: a wedged or missing OS opener can no longer stall
+    // the flow — wait_callback's deadline bounds the authorization wait,
+    // exactly as upstream's goroutine + context does.
     if rt_is_windows() != 0 {
-        args := mkslice(str, 2)
-        args[0] = "url.dll,FileProtocolHandler"
-        args[1] = url
-        c := exec.cmd("rundll32.exe", args)
-        [st, e] = c.run()
-        if e != nil {
-            return e
-        }
-        if st != 0 {
-            return errors.new("browser opener exited nonzero")
-        }
-        return nil
+        spawnBlocking opener_windows(url)
+    } else {
+        spawnBlocking opener_posix(url)
     }
-    e := opener_run("xdg-open", url)
-    if e == nil {
-        return nil
-    }
-    return opener_run("open", url)
+    return nil
 }

@@ -312,6 +312,25 @@ fn test_decode_body_cap_bounds_compressed_output() {
     small := "1f8b08000000000002ffcb48cdc9c957c8af28292900007692580c0b000000"
     [d2, e2] = decode_body_cap(hx_b(small) as []byte, "gzip", 1024)
     testing.expect(e2 == nil && d2 as str == "hello oxttp", "small gzip still decodes")
+
+    // deflate branch: zlib-wrapped and raw-flate forms of
+    // b"A"*100000 (121/115 wire bytes) must hit the decoded ceiling.
+    zlbig := "78daedc13101000000c2a06ceb5fca1a1e4001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000af06e20c346e"
+    [_dd, ed] = decode_body_cap(hx_b(zlbig) as []byte, "deflate", 1024)
+    testing.expect(ed != nil, "zlib deflate plaintext cap errors")
+    if ed != nil {
+        testing.expect(find(errors.msg(ed), "response body exceeds") >= 0, "zlib cap error text: " + errors.msg(ed))
+    }
+    flbig := "edc13101000000c2a06ceb5fca1a1e4001000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000af06"
+    [_df, ef] = decode_body_cap(hx_b(flbig) as []byte, "deflate", 1024)
+    testing.expect(ef != nil, "raw flate plaintext cap errors")
+    if ef != nil {
+        testing.expect(find(errors.msg(ef), "response body exceeds") >= 0, "flate cap error text: " + errors.msg(ef))
+    }
+    [ds, es] = decode_body_cap(hx_b("789c4b494dcb492c4955c84d0500156003c8") as []byte, "deflate", 1024)
+    testing.expect(es == nil && ds as str == "deflate me", "small zlib deflate decodes")
+    [ds2, es2] = decode_body_cap(hx_b("4b494dcb492c4955c84d0500") as []byte, "x-compress", 1024)
+    testing.expect(es2 == nil && ds2 as str == "deflate me", "small raw flate decodes via x-compress")
 }
 
 fn test_redirect_helpers() {

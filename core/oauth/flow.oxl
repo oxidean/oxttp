@@ -101,6 +101,9 @@ fn (f OAuthBrowserFlow) run(cfg: Config, resource: ref model.Req, tr: http.Trans
     if f.opener == nil {
         return browser_fail(BrowserOpenError, "browser_open")
     }
+    // Production ArgvBrowserOpener spawns detached and always returns nil
+    // (upstream never waits on openURL either), so this error path serves
+    // injected openers that report synchronous failures.
     oe := f.opener.open(authorization_url(c, actual, state, verifier))
     if oe != nil {
         return browser_fail(BrowserOpenError, "browser_open")
