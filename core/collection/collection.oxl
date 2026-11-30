@@ -1838,13 +1838,16 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
                 if ai > 0 {
                     ns = ns_refs(ns, substr(dv, 0, ai), true)
                 }
+                // not URL-shaped, but it can still carry credential
+                // positions the urlish checks above miss — a
+                // '?'-tail (?next=a@b.com?token=$K), a '/'-path, or
+                // bare k=v pairs — row_cred_refs runs the same
+                // value_url_kind classification the redaction side
+                // uses. Inside the else only: urlish/decoded-urlish
+                // values already recursed above, and a second walk
+                // here would double the work per nesting level.
+                ns = row_cred_refs(ns, v, svars)
             }
-            // not URL-shaped, but it can still carry credential
-            // positions the urlish checks above miss — a '?'-tail
-            // (?next=a@b.com?token=$K), a '/'-path, or bare k=v
-            // pairs — row_cred_refs runs the same value_url_kind
-            // classification the redaction side uses.
-            ns = row_cred_refs(ns, v, svars)
         }
         i = sc.next
     }
