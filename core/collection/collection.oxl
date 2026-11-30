@@ -1243,7 +1243,60 @@ fn auth_header(n: str) -> bool {
 // kept.
 fn secret_var_name(n: str) -> bool {
     l := ascii_lower(n)
-    return find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "pass") >= 0 || find(l, "key") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0
+    // unambiguous credential terms match as substrings so glued
+    // compounds (mytoken, apikey, accessToken) still classify; the
+    // short ambiguous terms pass/key are segment-matched below so
+    // passenger_id, keyboard, monkey, compass stay ordinary.
+    if find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0 || find(l, "password") >= 0 || find(l, "passwd") >= 0 || find(l, "passphrase") >= 0 || find(l, "passcode") >= 0 || find(l, "apikey") >= 0 || find(l, "accesskey") >= 0 || find(l, "privatekey") >= 0 || find(l, "secretkey") >= 0 || find(l, "sessionkey") >= 0 || find(l, "encryptionkey") >= 0 || find(l, "signingkey") >= 0 || find(l, "sshkey") >= 0 {
+        return true
+    }
+    // pass/key match only as whole segments of the ORIGINAL name —
+    // boundaries are non-alphanumerics, alpha<->digit flips, and
+    // camelCase humps including acronym tails (user_pass, api_key,
+    // myKey, key2, APIKey, session.Key hit; passenger_id, keyboard,
+    // monkey, compass stay ordinary).
+    i := 0
+    start := 0
+    for i <= len(n) {
+        boundary := false
+        cur_alnum := false
+        if i < len(n) {
+            c := byteat(n, i)
+            cur_alnum = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            if !cur_alnum {
+                boundary = true
+            } else if i > start {
+                p := byteat(n, i - 1)
+                p_alpha := (p >= 97 && p <= 122) || (p >= 65 && p <= 90)
+                c_alpha := (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                if p_alpha != c_alpha {
+                    boundary = true
+                } else if c >= 65 && c <= 90 {
+                    if p >= 97 && p <= 122 || p >= 48 && p <= 57 {
+                        boundary = true
+                    } else if p >= 65 && p <= 90 && i + 1 < len(n) && byteat(n, i + 1) >= 97 && byteat(n, i + 1) <= 122 {
+                        boundary = true
+                    }
+                }
+            }
+        } else {
+            boundary = true
+        }
+        if boundary {
+            if i > start {
+                seg := ascii_lower(substr(n, start, i))
+                if seg == "pass" || seg == "key" {
+                    return true
+                }
+            }
+            start = i
+            if !cur_alnum {
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
 }
 
 // cred_header reports whether a header name marks credential material —
@@ -1410,8 +1463,11 @@ fn tpl_skip(u: str, i: int) -> int {
 // query_region returns u's query string span — empty (qs < 0) when
 // there is no '?' before the fragment. A '?' or '#' inside a ${...}
 // reference is reference text, not a delimiter; a '?' inside the
-// fragment is fragment text, not a query start.
-fn query_region(u: str) -> QRegion {
+// fragment is fragment text, not a query start. A template whose
+// variable_scope value contains '?' supplies the delimiter itself
+// (h/x${SEP}token=demo with SEP='?') — the region then opens just
+// past the reference; unresolved or env-only templates leave qs < 0.
+fn query_region(u: str, svars: []model.KV) -> QRegion {
     qr := QRegion{qs: -1, qe: -1}
     qi := -1
     hi := -1
@@ -1419,12 +1475,36 @@ fn query_region(u: str) -> QRegion {
     for i < len(u) {
         ni := tpl_skip(u, i)
         if ni != i {
+            // ${...} span ($$ collapses to a literal dollar and can
+            // never carry '?'): resolve through variable_scope — a
+            // resolved value containing '?' makes the ref the query
+            // delimiter, so literal pairs after it still classify.
+            if qi < 0 && ni > i + 2 && byteat(u, i + 1) == 123 {
+                tsrc := substr(u, i, ni)
+                tv := subst_iter(tsrc, svars)
+                if tv != tsrc && find(tv, "?") >= 0 {
+                    qi = ni - 1
+                }
+            }
             i = ni
             continue
         }
         c := byteat(u, i)
         if c == 63 && qi < 0 {
             qi = i
+        } else if c == 36 && qi < 0 && i + 1 < len(u) && cred_name_start(byteat(u, i + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — same rule.
+            j := i + 1
+            for j < len(u) && cred_name_char(byteat(u, j)) {
+                j = j + 1
+            }
+            tsrc := substr(u, i, j)
+            tv := subst_iter(tsrc, svars)
+            if tv != tsrc && find(tv, "?") >= 0 {
+                qi = j - 1
+            }
+            i = j
+            continue
         }
         if c == 35 {
             hi = i
@@ -1606,7 +1686,7 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
         }
         i = i + 1
     }
-    qr := query_region(u)
+    qr := query_region(u, svars)
     if qr.qs < 0 {
         return ns
     }
@@ -1623,7 +1703,7 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
             v := substr(pair, eq + 1, len(pair))
             dv := v
             if find(v, "%") >= 0 {
-                [d2, de2] = url.queryunescape(v)
+                [d2, de2] = dec_keep_dollar(v)
                 if de2 == nil {
                     dv = d2
                 }
@@ -1664,6 +1744,56 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
         i = j + 1
     }
     return ns
+}
+
+// DOLLAR_SENT stands in for a literal '$' decoded from %24 so the
+// decoded text can't be mistaken for a $-template — only a '$'
+// written in the draft is a reference. \x7f is inert to every scan
+// here (not a URL structural byte, not a ref char) and re-encodes
+// through queryescape back to %24.
+let DOLLAR_SENT = "\x7f"
+
+// byte_replace swaps every occurrence of old for new in s.
+fn byte_replace(s: str, old: str, new: str) -> str {
+    if len(old) == 0 || find(s, old) < 0 {
+        return s
+    }
+    out := mkslice(byte, 0)
+    i := 0
+    n := len(old)
+    for i < len(s) {
+        if i + n <= len(s) && substr(s, i, i + n) == old {
+            j := 0
+            for j < len(new) {
+                out = push(out, byteat(new, j))
+                j = j + 1
+            }
+            i = i + n
+        } else {
+            out = push(out, byteat(s, i))
+            i = i + 1
+        }
+    }
+    return out as str
+}
+
+// dec_keep_dollar decodes a percent-encoded query value while
+// preserving '$' provenance: %24 becomes the sentinel before decode so
+// an encoded literal dollar stays literal through redaction. Falls
+// back to plain queryunescape when the sentinel could collide — an
+// encoded (%7f) or raw DEL byte already present.
+fn dec_keep_dollar(v: str) -> [str, err] {
+    if find(ascii_lower(v), "%7f") >= 0 || find(v, DOLLAR_SENT) >= 0 {
+        return url.queryunescape(v)
+    }
+    return url.queryunescape(byte_replace(v, "%24", DOLLAR_SENT))
+}
+
+// dollar_out restores sentinel bytes to '$' after redaction so
+// queryescape re-encodes them as %24 — wire-equivalent to the draft's
+// literal dollar, never a template.
+fn dollar_out(s: str) -> str {
+    return byte_replace(s, DOLLAR_SENT, "$")
 }
 
 // urlish reports whether s carries an absolute or protocol-relative URL
@@ -1718,7 +1848,7 @@ fn redact_url(u: str) -> str {
 
 fn redact_url_sv(u: str, svars: []model.KV) -> str {
     u = strip_url_userinfo(u)
-    qr := query_region(u)
+    qr := query_region(u, svars)
     if qr.qs < 0 {
         return u
     }
@@ -1749,9 +1879,9 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
             // wire-equivalent.
             v := substr(pair, eq + 1, len(pair))
             if find(v, "%") >= 0 {
-                [dv, de] = url.queryunescape(v)
+                [dv, de] = dec_keep_dollar(v)
                 if de == nil && dv != v && urlish(dv) {
-                    out = out + substr(pair, 0, eq + 1) + url.queryescape(redact_url_sv(dv, svars))
+                    out = out + substr(pair, 0, eq + 1) + url.queryescape(dollar_out(redact_url_sv(dv, svars)))
                     i = j + 1
                     continue
                 }
@@ -1851,10 +1981,14 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             kv := r.body.form_data[i]
             i = i + 1
             fnm := kv.name
-            if subbody_on(r) {
+            sub_on := subbody_on(r)
+            if sub_on {
                 fnm = scope_resolve(kv.name, r)
             }
-            if secret_var_name(fnm) {
+            // with body substitution off the value is literal text —
+            // '$'-shaped content names no variable, so it roots no
+            // dependency (and the encoder keeps the row verbatim).
+            if secret_var_name(fnm) && sub_on {
                 ns = ns_refs(ns, kv.value, true)
             }
         }
@@ -1862,7 +1996,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         for i < len(r.body.multipart) {
             mp := r.body.multipart[i]
             i = i + 1
-            if secret_var_name(mp.name) {
+            if secret_var_name(mp.name) && subbody_on(r) {
                 ns = ns_refs(ns, mp.value, true)
                 ns = ns_refs(ns, mp.file, true)
             }
@@ -2030,10 +2164,14 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     kv := b.form_data[i]
                     i = i + 1
                     fnm := kv.name
-                    if subbody_on(r) {
+                    sub_on := subbody_on(r)
+                    if sub_on {
                         fnm = scope_resolve(kv.name, r)
                     }
-                    if secret_var_name(fnm) && !has_var_ref(kv.value) {
+                    // substitution off → the value is literal text, so
+                    // '$'-shaped content is credential material, not a
+                    // template — drop the row like any literal secret.
+                    if secret_var_name(fnm) && !(sub_on && has_var_ref(kv.value)) {
                         continue
                     }
                     kept = push(kept, kv)
@@ -2052,7 +2190,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 for i < len(b.multipart) {
                     mp := b.multipart[i]
                     i = i + 1
-                    if secret_var_name(mp.name) && !has_var_ref(mp.value) && !has_var_ref(mp.file) {
+                    if secret_var_name(mp.name) && !(subbody_on(r) && (has_var_ref(mp.value) || has_var_ref(mp.file))) {
                         continue
                     }
                     kept = push(kept, mp)
