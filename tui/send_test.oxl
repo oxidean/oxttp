@@ -213,6 +213,21 @@ fn test_history_req_yaml_redacts_auth_secrets() {
     testing.expect(find(y, "username: u") >= 0, "username kept: " + y)
 }
 
+fn test_history_url_redacted() {
+    // #45 follow-up: HistEnt.url persists verbatim to the history file
+    // — it must pass through the same redaction as req_yaml.
+    a := new_app()
+    stage_send(a, "http://user:pw@x/path?api_key=sekrit&ok=1")
+    r := fake_resp(200, "application/json", "{}", nil)
+    install_resp(a, r, "http://user:pw@x/path?api_key=sekrit&ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "user:pw") < 0, "history url userinfo stripped: " + hu)
+    testing.expect(find(hu, "sekrit") < 0, "history url query secret masked: " + hu)
+    testing.expect(find(hu, "api_key=***") >= 0, "history url keeps param name: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "history url keeps plain param: " + hu)
+}
+
 fn test_install_resp_hops_and_nojson() {
     a := new_app()
     stage_send(a, "http://x")
@@ -734,7 +749,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\":\"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0

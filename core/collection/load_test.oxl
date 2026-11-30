@@ -799,3 +799,34 @@ fn test_marshal_redacted_strips_headers_urls_and_secret_vars() {
     testing.expect(find(red2, "$PROXY_USER:$PROXY_PASS@") >= 0, "url userinfo template kept")
     testing.expect(find(red2, "Bearer $API_TOKEN") >= 0, "auth header template kept")
 }
+
+fn test_marshal_redacted_masks_query_and_param_rows() {
+    // query-string secrets and secret-named params/path_params rows
+    // redact the same way userinfo does; $-templates and plain rows
+    // keep their shape.
+    src := "name: N\nurl: https://api.example.test/x?api_key=sekrit&ok=1&token=$TOK#frag\nparams:\n  - name: api_key\n    value: lit-param\n  - name: q\n    value: hello\npath_params:\n  - name: session_key\n    value: lit-path\n  - name: id\n    value: '42'\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [full, fe] = marshal(r)
+    testing.expect(fe == nil, "full marshal")
+    testing.expect(find(full, "sekrit") >= 0, "full marshal keeps query secret")
+    testing.expect(find(full, "lit-param") >= 0, "full marshal keeps params row")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "sekrit") < 0, "query secret masked: " + red)
+    testing.expect(find(red, "api_key=***") >= 0, "query param keeps name: " + red)
+    testing.expect(find(red, "ok=1") >= 0, "plain query param kept")
+    testing.expect(find(red, "$TOK") >= 0, "query var template kept")
+    testing.expect(find(red, "#frag") >= 0, "fragment kept")
+    testing.expect(find(red, "lit-param") < 0, "secret params row dropped")
+    testing.expect(find(red, "hello") >= 0, "plain params row kept")
+    testing.expect(find(red, "lit-path") < 0, "secret path_params row dropped")
+    testing.expect(find(red, "path_params") >= 0, "non-secret path_params kept")
+    // redact_url standalone: userinfo + query in one pass.
+    u1 := redact_url("https://u:p@h/x?a=1&api_key=$K&b=2#f")
+    testing.expect_streq(u1, "https://h/x?a=1&api_key=$K&b=2#f", "userinfo stripped, template kept")
+    u2 := redact_url("https://u:p@h/x?a=1&api_key=lit&b=2")
+    testing.expect_streq(u2, "https://h/x?a=1&api_key=***&b=2", "literal query masked")
+    u3 := redact_url("https://h/x")
+    testing.expect_streq(u3, "https://h/x", "plain url untouched")
+}

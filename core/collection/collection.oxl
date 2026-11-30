@@ -1275,6 +1275,48 @@ fn strip_url_userinfo(u: str) -> str {
     return substr(u, 0, si + 3) + substr(u, last_at + 1, len(u))
 }
 
+// redact_url strips userinfo and masks literal values of secret-named
+// query params (api_key, access_token, ...). $-templates survive so
+// reopen-as-draft still resolves; fragments pass through untouched.
+fn redact_url(u: str) -> str {
+    u = strip_url_userinfo(u)
+    qi := find(u, "?")
+    if qi < 0 {
+        return u
+    }
+    end := len(u)
+    hi := find(u, "#")
+    if hi > qi {
+        end = hi
+    }
+    out := substr(u, 0, qi + 1)
+    i := qi + 1
+    first := true
+    for i < end {
+        j := i
+        for j < end && byteat(u, j) != 38 {
+            j = j + 1
+        }
+        pair := substr(u, i, j)
+        eq := find(pair, "=")
+        mask := false
+        if eq > 0 {
+            mask = secret_var_name(substr(pair, 0, eq)) && !has_var_ref(substr(pair, eq + 1, len(pair)))
+        }
+        if !first {
+            out = out + "&"
+        }
+        first = false
+        if mask {
+            out = out + substr(pair, 0, eq) + "=***"
+        } else {
+            out = out + pair
+        }
+        i = j + 1
+    }
+    return out + substr(u, end, len(u))
+}
+
 // secret_cred_vars returns the variable names reachable from auth
 // credential fields — directly, and transitively through
 // variable_scope.templates ($A whose value is $B exposes B's literal at
@@ -1371,7 +1413,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
     if len(r.url) > 0 {
         u := r.url
         if redact {
-            u = strip_url_userinfo(u)
+            u = redact_url(u)
         }
         yput_str(root, "url", u)
     }
@@ -1395,7 +1437,23 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         }
     }
     if len(r.params) > 0 {
-        yput(root, "params", ykv_list(r.params))
+        if redact {
+            kept := mkslice(model.KV, 0)
+            i := 0
+            for i < len(r.params) {
+                kv := r.params[i]
+                i = i + 1
+                if secret_var_name(kv.name) && !has_var_ref(kv.value) {
+                    continue
+                }
+                kept = push(kept, kv)
+            }
+            if len(kept) > 0 {
+                yput(root, "params", ykv_list(kept))
+            }
+        } else {
+            yput(root, "params", ykv_list(r.params))
+        }
     }
     if len(r.path_params) > 0 {
         pp := new(yaml.YNode)
@@ -1404,6 +1462,9 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         for i < len(r.path_params) {
             row := r.path_params[i]
             i = i + 1
+            if redact && secret_var_name(row.name) && !has_var_ref(row.value) {
+                continue
+            }
             it := new(yaml.YNode)
             it.kind = 1
             yput_str(it, "name", row.name)
@@ -1580,7 +1641,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if (o.set_mask & 16) != 0 && len(o.proxy_url) > 0 {
             pu := o.proxy_url
             if redact {
-                pu = strip_url_userinfo(pu)
+                pu = redact_url(pu)
             }
             yput_str(om2, "proxy_url", pu)
         }
@@ -1643,8 +1704,9 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // marshal_redacted renders a request for history: auth credential
 // fields (passwords, bearer token, oauth2 client_secret), credential
 // header rows (Authorization/Proxy-Authorization/Cookie literal
-// values), URL + proxy userinfo, and secret-named variable_scope
-// literals are omitted so the stored YAML never carries secret material.
+// values), URL + proxy userinfo and secret-named query params, secret
+// params/path_params rows, and secret-named variable_scope literals
+// are omitted so the stored YAML never carries secret material.
 // Non-secret auth shape (type, usernames, client_id, urls) is preserved
 // for reopen-as-draft; $-templates survive everywhere since they name
 // variables rather than secrets. Free-form surfaces (body content,
