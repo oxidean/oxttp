@@ -1243,7 +1243,7 @@ fn auth_header(n: str) -> bool {
 // kept.
 fn secret_var_name(n: str) -> bool {
     l := ascii_lower(n)
-    return find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "pass") >= 0 || find(l, "key") >= 0
+    return find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "pass") >= 0 || find(l, "key") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0
 }
 
 // cred_header reports whether a header name marks credential material —
@@ -1261,11 +1261,37 @@ fn cred_header(n: str) -> bool {
 // (everything through the last @), -1 when the authority carries none.
 struct UrlSpan { astart: int, aend: int, ustart: int, uend: int }
 
+// scheme_marker returns the index just past "://" when it introduces a
+// real scheme — an alpha lead followed by scheme chars only — else -1.
+// A "://" sitting inside a query/fragment value (h/x?next=http://u:p@y)
+// is not a scheme marker; treating it as one would anchor the authority
+// scan inside the query and corrupt the URL.
+fn scheme_marker(u: str) -> int {
+    si := find(u, "://")
+    if si <= 0 {
+        return -1
+    }
+    c0 := byteat(u, 0)
+    if !(c0 >= 65 && c0 <= 90 || c0 >= 97 && c0 <= 122) {
+        return -1
+    }
+    i := 1
+    for i < si {
+        c := byteat(u, i)
+        ok := c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 45 || c == 46
+        if !ok {
+            return -1
+        }
+        i = i + 1
+    }
+    return si + 3
+}
+
 fn url_spans(u: str) -> UrlSpan {
     sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1}
-    si := find(u, "://")
-    if si >= 0 {
-        sp.astart = si + 3
+    sm := scheme_marker(u)
+    if sm >= 0 {
+        sp.astart = sm
     } else if len(u) > 1 && byteat(u, 0) == 47 && byteat(u, 1) == 47 {
         sp.astart = 2
     }
@@ -1312,20 +1338,42 @@ fn strip_url_userinfo(u: str) -> str {
 // url_cred_refs collects $-refs from the credential-carrying parts of
 // a URL: the userinfo span and secret-named query param values — the
 // surfaces redact_url masks or keeps as templates.
+// QRegion carries a URL's query-string bounds — qs < 0 when there is
+// no '?' before the fragment.
+struct QRegion { qs: int, qe: int }
+
+// query_region returns u's query string span — empty (qs < 0) when
+// there is no '?' before the fragment. A '?' inside the fragment is
+// fragment text, not a query start.
+fn query_region(u: str) -> QRegion {
+    qr := QRegion{qs: -1, qe: -1}
+    qi := find(u, "?")
+    if qi < 0 {
+        return qr
+    }
+    hi := find(u, "#")
+    if hi >= 0 && hi < qi {
+        return qr
+    }
+    qr.qs = qi
+    qr.qe = len(u)
+    if hi > qi {
+        qr.qe = hi
+    }
+    return qr
+}
+
 fn url_cred_refs(names: []str, u: str) -> []str {
     sp := url_spans(u)
     if sp.uend > sp.ustart {
         names = collect_var_names(names, substr(u, sp.ustart, sp.uend))
     }
-    qi := find(u, "?")
-    if qi < 0 {
+    qr := query_region(u)
+    if qr.qs < 0 {
         return names
     }
-    end := len(u)
-    hi := find(u, "#")
-    if hi > qi {
-        end = hi
-    }
+    qi := qr.qs
+    end := qr.qe
     i := qi + 1
     for i < end {
         j := i
@@ -1336,26 +1384,47 @@ fn url_cred_refs(names: []str, u: str) -> []str {
         eq := find(pair, "=")
         if eq > 0 && secret_var_name(substr(pair, 0, eq)) {
             names = collect_var_names(names, substr(pair, eq + 1, len(pair)))
+        } else if eq > 0 && urlish(substr(pair, eq + 1, len(pair))) {
+            names = url_cred_refs(names, substr(pair, eq + 1, len(pair)))
         }
         i = j + 1
     }
     return names
 }
 
+// urlish reports whether s carries an absolute or protocol-relative URL
+// — the shapes redact_url can safely parse. Scheme-less authority text
+// (user:pw@host, a@b) is excluded so plain values are never mangled.
+fn urlish(s: str) -> bool {
+    if find(s, "://") >= 0 {
+        return true
+    }
+    return len(s) > 1 && byteat(s, 0) == 47 && byteat(s, 1) == 47
+}
+
+// redact_url_maybe applies redact_url only to URL-shaped values —
+// variable_scope literals and similar free-ish fields where a plain
+// "user@host" must not be mistaken for authority userinfo.
+fn redact_url_maybe(s: str) -> str {
+    if urlish(s) {
+        return redact_url(s)
+    }
+    return s
+}
+
 // redact_url strips userinfo and masks literal values of secret-named
-// query params (api_key, access_token, ...). $-templates survive so
-// reopen-as-draft still resolves; fragments pass through untouched.
+// query params (api_key, access_token, ...), recursing into query
+// values that are themselves URLs (?next=https://u:p@h/). $-templates
+// survive so reopen-as-draft still resolves; fragments pass through
+// untouched.
 fn redact_url(u: str) -> str {
     u = strip_url_userinfo(u)
-    qi := find(u, "?")
-    if qi < 0 {
+    qr := query_region(u)
+    if qr.qs < 0 {
         return u
     }
-    end := len(u)
-    hi := find(u, "#")
-    if hi > qi {
-        end = hi
-    }
+    qi := qr.qs
+    end := qr.qe
     out := substr(u, 0, qi + 1)
     i := qi + 1
     first := true
@@ -1376,10 +1445,15 @@ fn redact_url(u: str) -> str {
         first = false
         if mask {
             out = out + substr(pair, 0, eq) + "=***"
+        } else if eq > 0 && urlish(substr(pair, eq + 1, len(pair))) {
+            out = out + substr(pair, 0, eq + 1) + redact_url(substr(pair, eq + 1, len(pair)))
         } else {
             out = out + pair
         }
         i = j + 1
+    }
+    if end > qi + 1 && byteat(u, end - 1) == 38 {
+        out = out + "&"
     }
     return out + substr(u, end, len(u))
 }
@@ -1591,10 +1665,42 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput_str(bm, "content", b.content)
         }
         if b.has_form_data {
-            yput(bm, "form_data", ykv_list(b.form_data))
+            if redact {
+                kept := mkslice(model.KV, 0)
+                i := 0
+                for i < len(b.form_data) {
+                    kv := b.form_data[i]
+                    i = i + 1
+                    if secret_var_name(kv.name) && !has_var_ref(kv.value) {
+                        continue
+                    }
+                    kept = push(kept, kv)
+                }
+                if len(kept) > 0 {
+                    yput(bm, "form_data", ykv_list(kept))
+                }
+            } else {
+                yput(bm, "form_data", ykv_list(b.form_data))
+            }
         }
         if b.has_multipart {
-            yput(bm, "multipart", ypart_list(b.multipart))
+            if redact {
+                kept := mkslice(model.Part, 0)
+                i := 0
+                for i < len(b.multipart) {
+                    mp := b.multipart[i]
+                    i = i + 1
+                    if secret_var_name(mp.name) && !has_var_ref(mp.value) && !has_var_ref(mp.file) {
+                        continue
+                    }
+                    kept = push(kept, mp)
+                }
+                if len(kept) > 0 {
+                    yput(bm, "multipart", ypart_list(kept))
+                }
+            } else {
+                yput(bm, "multipart", ypart_list(b.multipart))
+            }
         }
         if b.has_file {
             yput_str(bm, "file", b.file)
@@ -1694,10 +1800,18 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 yput_str(om, "grant_type", o2.grant_type)
             }
             if len(o2.authorization_url) > 0 {
-                yput_str(om, "authorization_url", o2.authorization_url)
+                au := o2.authorization_url
+                if redact {
+                    au = redact_url(au)
+                }
+                yput_str(om, "authorization_url", au)
             }
             if len(o2.token_url) > 0 {
-                yput_str(om, "token_url", o2.token_url)
+                tu := o2.token_url
+                if redact {
+                    tu = redact_url(tu)
+                }
+                yput_str(om, "token_url", tu)
             }
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
@@ -1709,7 +1823,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 yput_str(om, "scope", o2.scope)
             }
             if len(o2.redirect_uri) > 0 {
-                yput_str(om, "redirect_uri", o2.redirect_uri)
+                ru := o2.redirect_uri
+                if redact {
+                    ru = redact_url_maybe(ru)
+                }
+                yput_str(om, "redirect_uri", ru)
             }
             if len(o2.client_auth) > 0 {
                 yput_str(om, "client_auth", o2.client_auth)
@@ -1789,7 +1907,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             if redact && (name_listed(cred_vars, kv2.name) || (secret_var_name(kv2.name) && !has_var_ref(kv2.value))) {
                 continue
             }
-            yput_str(inner, kv2.name, kv2.value)
+            vv := kv2.value
+            if redact {
+                vv = redact_url_maybe(vv)
+            }
+            yput_str(inner, kv2.name, vv)
         }
         yput(vm, "variables", inner)
         yput(root, "variable_scope", vm)

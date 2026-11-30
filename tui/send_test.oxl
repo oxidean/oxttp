@@ -1278,3 +1278,29 @@ fn test_curlx_scroll_bound_and_hscroll() {
     dispatch(a, knamed(term.KeyPgDown))
     testing.expect_eq(a.curlx_top, count_lines(a.curlx_text) - 4, "top bound uses real vis not 10")
 }
+
+fn test_history_url_uses_draft_not_wire() {
+    // #47 review: pending.url is the resolved wire URL — $VARS
+    // substituted, :path_params filled — so resolved secrets would
+    // persist verbatim. History stores the draft URL instead: templates
+    // and :param placeholders survive, literals never reach disk.
+    a := new_app()
+    stage_send(a, "http://x/items/:item_id?ok=1")
+    a.pending.url = "http://x/items/s3cr3t-lit?ok=1"
+    r := fake_resp(200, "application/json", "{}", nil)
+    install_resp(a, r, "http://x/items/s3cr3t-lit?ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "s3cr3t-lit") < 0, "resolved path secret absent: " + hu)
+    testing.expect(find(hu, ":item_id") >= 0, "draft placeholder kept: " + hu)
+    // a $VAR left in the draft url stays a template, not the resolved
+    // literal the wire URL would carry.
+    a2 := new_app()
+    stage_send(a2, "http://x/items/$ITEM?ok=1")
+    a2.pending.url = "http://x/items/resolved-secret?ok=1"
+    install_resp(a2, fake_resp(200, "application/json", "{}", nil), "http://x/items/resolved-secret?ok=1")
+    testing.expect_eq(len(a2.history), 1, "history entry 2")
+    hu2 := a2.history[0].url
+    testing.expect(find(hu2, "resolved-secret") < 0, "resolved var secret absent: " + hu2)
+    testing.expect(find(hu2, "$ITEM") >= 0, "var template kept: " + hu2)
+}

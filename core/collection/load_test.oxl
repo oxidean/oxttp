@@ -865,3 +865,65 @@ fn test_marshal_redacted_credential_dependency_walk() {
     testing.expect(find(red, "C: plain") >= 0, "unrelated var kept")
     testing.expect(find(red, "ok=1") >= 0, "plain query param kept")
 }
+
+fn test_redact_url_edge_cases() {
+    // "://" inside a query value is not a scheme marker — the authority
+    // scan must not anchor there and eat the nested userinfo.
+    u1 := redact_url("h/x?next=http://u:p@y")
+    testing.expect_streq(u1, "h/x?next=http://y", "nested url userinfo stripped, outer intact")
+    u2 := redact_url("https://h/x?next=http://u:p@y/z")
+    testing.expect_streq(u2, "https://h/x?next=http://y/z", "absolute outer + nested userinfo")
+    // fragment-boundary: a '?' inside '#...' is fragment text; a secret
+    // query name there must not be masked as a query pair.
+    u3 := redact_url("https://h/p#f?api_key=lit")
+    testing.expect_streq(u3, "https://h/p#f?api_key=lit", "fragment question mark untouched")
+    u4 := redact_url("https://h/p?api_key=lit#f?x=1")
+    testing.expect_streq(u4, "https://h/p?api_key=***#f?x=1", "query masked, fragment kept")
+    // trailing '&' survives the pair rebuild.
+    u5 := redact_url("https://h/x?a=1&")
+    testing.expect_streq(u5, "https://h/x?a=1&", "trailing ampersand kept")
+    // bare userinfo-looking query values that are not URLs stay put.
+    u6 := redact_url("https://h/x?email=a@b.com&ok=1")
+    testing.expect_streq(u6, "https://h/x?email=a@b.com&ok=1", "non-url at-value untouched")
+}
+
+fn test_marshal_redacted_oauth_urls_and_body_rows() {
+    // oauth2 endpoint URLs carry the same userinfo/query-secret surface
+    // as the request URL; form_data/multipart rows are name-bearing like
+    // params and redact the same way.
+    src := "name: N\nurl: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: authorization_code\n    authorization_url: https://u:p@issuer.example.test/auth?client_secret=cs&ok=1\n    token_url: https://issuer.example.test/token?api_key=tk\n    redirect_uri: https://app.example.test/cb\n    client_id: cid\n    client_secret: $CS\nbody:\n  form_data:\n    - name: api_key\n      value: lit-form\n    - name: q\n      value: hi\n  content_type: application/x-www-form-urlencoded\nvariable_scope:\n  variables:\n    CS: cs-lit\n    CB: https://cbuser:cbpw@app.example.test/x?token=t1\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "u:p@") < 0, "authorization_url userinfo stripped: " + red)
+    testing.expect(find(red, "client_secret=cs") < 0, "authorization_url query secret masked")
+    testing.expect(find(red, "client_secret=***") >= 0, "authorization_url keeps param name")
+    testing.expect(find(red, "api_key=tk") < 0, "token_url query secret masked")
+    testing.expect(find(red, "api_key=***") >= 0, "token_url keeps param name")
+    testing.expect(find(red, "https://app.example.test/cb") >= 0, "redirect_uri kept")
+    testing.expect(find(red, "client_secret: $CS") >= 0, "client_secret template kept")
+    testing.expect(find(red, "cs-lit") < 0, "CS literal dropped")
+    testing.expect(find(red, "lit-form") < 0, "secret form_data row dropped")
+    testing.expect(find(red, "q: hi") >= 0 || find(red, "value: hi") >= 0, "plain form row kept")
+    testing.expect(find(red, "cbuser:cbpw") < 0, "variable_scope url userinfo stripped")
+    testing.expect(find(red, "token=t1") < 0, "variable_scope url query secret masked")
+    testing.expect(find(red, "https://app.example.test/x") >= 0, "variable_scope url host kept")
+}
+
+fn test_marshal_redacted_multipart_and_heuristic_names() {
+    // multipart parts share the {name,value} shape — secret-named parts
+    // drop like params rows; $-refs keep the row. Widened heuristic
+    // names (session/jwt/bearer/credential) redact too.
+    src := "name: N\nurl: https://api.example.test/x\nbody:\n  multipart:\n    - name: file\n      value: content\n    - name: session_id\n      value: lit-sess\n    - name: jwt\n      value: $JWT_VAR\nvariable_scope:\n  variables:\n    SESSION_KEY: sess-lit\n    JWT_VAR: jwt-lit\n    BEARER_VAL: bearer-lit\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "lit-sess") < 0, "secret-named multipart part dropped")
+    testing.expect(find(red, "jwt-lit") < 0, "jwt var literal dropped")
+    testing.expect(find(red, "sess-lit") < 0, "session var literal dropped")
+    testing.expect(find(red, "bearer-lit") < 0, "bearer var literal dropped")
+    testing.expect(find(red, "value: $JWT_VAR") >= 0, "multipart var template kept")
+    testing.expect(find(red, "content") >= 0, "plain part kept")
+}
