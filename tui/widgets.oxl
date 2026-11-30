@@ -645,7 +645,7 @@ fn parent_of(nodes: []TreeNode, i: int) -> int {
 // half-page, search, visual select.
 
 fn new_text_view(text: str) -> TextView {
-    v := TextView{lines: mkslice(str, 0), cx: 0, cy: 0, top: 0,
+    v := TextView{lines: mkslice(str, 0), cx: 0, cy: 0, top: 0, vis_h: 0,
         anchor_x: -1, anchor_y: -1, search: "", search_hits: mkslice(int, 0), search_idx: 0}
     // split on \n — slice each line once; byte-wise concat is O(n²)
     // and hangs on large single-line bodies.
@@ -683,6 +683,11 @@ fn (v mut TextView) clamp() {
     }
     if v.top > v.cy {
         v.top = v.cy
+    }
+    // vis_h keeps search hits/navigation on-screen in both directions —
+    // without it a hit below the viewport moves an invisible cursor.
+    if v.vis_h > 0 && v.cy >= v.top + v.vis_h {
+        v.top = v.cy - v.vis_h + 1
     }
 }
 

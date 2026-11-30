@@ -144,6 +144,7 @@ struct Resp {
     stream_error: str, // interrupted-stream explanation; "" when clean
     trailers: []Header, // gRPC trailers block (grpc-status/grpc-message first)
     grpc_code: int, // gRPC status code; meaningful only for grpc-kind responses
+    challenge: own Hop, // auth-challenge exchange that preceded this response (401 Digest); nil normally
 }
 
 // status_class: <300 success(0), <400 redirect(1), else error(2) —

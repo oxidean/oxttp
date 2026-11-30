@@ -140,7 +140,7 @@ fn (t H1) send(req: ref model.Req) -> [model.Resp, err] {
     if req.timeout_ms > 0 {
         deadline = now_ms() + req.timeout_ms
     }
-    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     last := bad
     for true {
         if deadline > 0 {
@@ -342,7 +342,7 @@ fn WrapOwnedTLS(c: net.Conn, server_name: str, req: ref model.Req, tmo_ms: int) 
 // roundtrip performs one request/response exchange on a fresh
 // connection and fills the stage timings on the way out.
 fn (t H1) roundtrip(req: ref model.Req, cap: mut model.Hop) -> [model.Resp, err] {
-    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", hops: nil, req_head: "", trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     t0 := now_ms()
     tr := new(model.Trace)
     [u, ue] = check_url(req.url)
@@ -769,7 +769,7 @@ fn finish_roundtrip(req: ref model.Req, br: own bufio.Reader, dlcell: shared, ca
     }
     tr.closed_ms = itof(now_ms() - c0)
     serr := ""
-    resp := model.Resp{status: h.status, reason: h.reason, headers: h.headers, body: bodyb, elapsed_ms: itof(now_ms() - t0), remote: remote, version: h.version, hops: nil, req_head: "", trace: tr, tls_ver: tls_ver, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    resp := model.Resp{status: h.status, reason: h.reason, headers: h.headers, body: bodyb, elapsed_ms: itof(now_ms() - t0), remote: remote, version: h.version, hops: nil, req_head: "", trace: tr, tls_ver: tls_ver, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     if sse {
         dec_trunc := raw_trunc
         if len(bodyb) > sse_max_body {
@@ -1107,7 +1107,7 @@ fn h2_exchange(req: ref model.Req, rw: io.ReadWriter, fd: int, hdrs: []model.Hea
     // SSE over h2 parses events identically; the deadline is NOT
     // lifted here (ADR-0055 D6 — h2 keeps the request budget).
     serr := ""
-    resp := model.Resp{status: status, reason: "", headers: rh, body: bodyb, elapsed_ms: itof(now_ms() - t0), remote: remote, version: "2.0", hops: nil, req_head: "", trace: tr, tls_ver: tls_ver, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    resp := model.Resp{status: status, reason: "", headers: rh, body: bodyb, elapsed_ms: itof(now_ms() - t0), remote: remote, version: "2.0", hops: nil, req_head: "", trace: tr, tls_ver: tls_ver, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     if is_sse {
         over := sse_raw_over || decoded_over
         if len(bodyb) > sse_max_body {

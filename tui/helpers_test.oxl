@@ -1,0 +1,96 @@
+package main
+
+import "std/os"
+import "github.com/oxidean/oxttp/core/term"
+
+let COLL_FIXTURE = "tests/tui-fixtures/small-app"
+let COLL_SCRATCH = "/tmp/oxttp-tui-coll-test"
+let DATA_SCRATCH = "/tmp/oxttp-tui-data-test"
+
+fn scratch_coll() {
+    os.mkdir_all(COLL_SCRATCH + "/requests/nested")
+    os.writefile_(COLL_SCRATCH + "/requests/get-users.posting.yaml",
+        "name: Get users\ndescription: list\nmethod: GET\nurl: http://localhost:9/users\nheaders:\n  - name: Accept\n    value: application/json\n  - name: X-Off\n    value: skip\n    enabled: false\nparams:\n  - name: limit\n    value: \"10\"\n")
+    os.writefile_(COLL_SCRATCH + "/requests/nested/create-user.posting.yaml",
+        "name: Create user\nmethod: post\nurl: $BASE/users\nheaders:\n  - name: Content-Type\n    value: application/json\nbody:\n  content: |\n    {\"name\": \"ada\"}\noptions:\n  follow_redirects: false\n  timeout: 2.5\n")
+    os.writefile_(COLL_SCRATCH + "/requests/aaa-first.posting.yaml",
+        "name: First req\nmethod: GET\nurl: http://localhost:9/first\n")
+    os.writefile_(COLL_SCRATCH + "/requests/zzz-bad.posting.yaml", "name: [broken\n")
+    os.writefile_(COLL_SCRATCH + "/posting.env", "BASE=http://example.test\nAPI_SECRET=tok123\n")
+    os.writefile_(COLL_SCRATCH + "/dev.env", "WHO=dev\n")
+    os.writefile_(COLL_SCRATCH + "/dev.local.env", "WHO=devlocal\n")
+    // stale artifacts from earlier runs must not leak into assertions
+    rm_quiet(COLL_SCRATCH + "/requests/get-users (copy).posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/requests/get-users (copy 2).posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/requests/aaa-first (copy).posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/requests/nested/create-user (copy).posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/my-new-req.posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/sub/deep.posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/sub")
+    // env-memory + history live under the data dir — wipe so
+    // earlier runs cannot leak remembered state into assertions
+    os.remove_all(DATA_SCRATCH)
+}
+
+fn rm_quiet(p: str) {
+    if os.exists(p) {
+        os.remove(p)
+    }
+}
+
+fn app_in(dir: str) -> own App {
+    a := new_app()
+    a.coll_dir = dir
+    // upstream loads the implicit env base from the launch cwd only —
+    // tests launch "inside" the collection so its posting.env applies.
+    a.cwd = dir
+    a.data_dir = DATA_SCRATCH
+    // isolate the config dir — a developer's real config env files
+    // must not leak into fixture assertions.
+    a.cfg_dir = DATA_SCRATCH + "/cfg-empty"
+    load_collection(a)
+    a.toasts = mkslice(Toast, 0) // scan warns are not under test here
+    return a
+}
+
+fn node_idx(a: ref App, name: str) -> int {
+    i := 0
+    for i < len(a.coll.nodes) {
+        if a.coll.nodes[i].name == name {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn env_app(dir: str, specs: []str) -> own App {
+    a := new_app()
+    a.coll_dir = dir
+    a.cwd = dir
+    a.data_dir = DATA_SCRATCH
+    a.cfg_dir = DATA_SCRATCH + "/cfg-empty"
+    let av: []str = nil
+    av = push(av, "posting")
+    i := 0
+    for i < len(specs) {
+        av = push(av, "-e")
+        av = push(av, specs[i])
+        i = i + 1
+    }
+    av = push(av, dir)
+    parse_argv_args(a, av)
+    load_collection(a)
+    return a
+}
+fn kev(ch: str, ctrl: bool, alt: bool, shift: bool) -> term.KeyEvent {
+    return term.KeyEvent{key: term.Key.Rune{ch: ch}, ctrl: ctrl, alt: alt, shift: shift, meta: false, sup: false}
+}
+
+fn knamed(code: int) -> term.KeyEvent {
+    return term.KeyEvent{key: term.Key.Named{code: code}, ctrl: false, alt: false, shift: false, meta: false, sup: false}
+}
+
+fn knamed_mod(code: int, ctrl: bool, alt: bool, shift: bool) -> term.KeyEvent {
+    return term.KeyEvent{key: term.Key.Named{code: code}, ctrl: ctrl, alt: alt, shift: shift, meta: false, sup: false}
+}

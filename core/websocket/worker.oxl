@@ -257,7 +257,7 @@ fn ws_stream_main(conn: own Conn, header: str, send_ch: chan own model.StreamIte
     } else {
         sset(state, model.STREAM_ENDED)
     }
-    resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: stream_error, trailers: nil, grpc_code: 0}
+    resp := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: stream_error, trailers: nil, grpc_code: 0, challenge: nil}
     hs := ParseHeadStatus(header)
     // W7: the exchange's status line is the close code/reason — the
     // upgrade head's 101 stays visible through the headers rows.
