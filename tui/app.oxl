@@ -1713,16 +1713,16 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
     } else if act == "copy-body" || act == "copy-val" || act == "copy-name" || act == "copy-both" {
         a.degrade("clipboard copy — no clipboard API in std")
     } else if act == "json-expand" {
-        if a.resp_tree && a.tree != nil {
+        if tree_ensure(a) == TE_READY {
             tree_expand_all(a.tree)
         } else {
-            a.degrade("JSON tree lands S10 with responses")
+            a.degrade("no JSON tree to expand")
         }
     } else if act == "json-collapse" {
-        if a.resp_tree && a.tree != nil {
+        if tree_ensure(a) == TE_READY {
             tree_collapse_all(a.tree)
         } else {
-            a.degrade("JSON tree lands S10 with responses")
+            a.degrade("no JSON tree to collapse")
         }
     } else if act == "json-copy-path" {
         a.degrade("clipboard copy — no clipboard API in std")

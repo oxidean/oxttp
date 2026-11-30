@@ -2280,6 +2280,10 @@ fn hist_open(a: mut App) {
     d.resp_class = model.status_class(ent.status)
     d.resp_size = ent.size
     d.elapsed_ms = ent.elapsed_ms
+    // WI-0024: restored JSON bodies re-enter tree mode like fresh
+    // responses; tree_ensure lazily rebuilds and drops the flag for
+    // non-JSON/stream bodies (ADR-0072).
+    d.resp_tree = true
     a.tabs = push(a.tabs, RTab{title: t, preview: true, draft: d})
     tab_select(a, len(a.tabs) - 1)
     a.resp_rows = new_list(resp_row_count(a))

@@ -10,7 +10,6 @@ import "github.com/oxidean/oxttp/core/capture"
 import "std/sort"
 
 let TREE_NODE_CAP = 100000
-let TREE_DEFAULT_DEPTH = 1
 let TREE_FILTER_HIT_CAP = 4096
 
 // tree_ensure status codes.
@@ -602,15 +601,6 @@ fn tree_collapse_sel(t: mut JTree) {
             t.top = t.sel
         }
     }
-}
-
-// tree_sel_path renders the selected row's JSONPath for the Y copy
-// action (clipboard itself stays degraded — no oxl clipboard API).
-fn tree_sel_path(t: ref JTree) -> str {
-    if t.sel < 0 || t.sel >= len(t.rows) {
-        return "$"
-    }
-    return capture.jpath_str(t.rows[t.sel].path)
 }
 
 // tree_row_text renders one JNode for the Body pane: depth indent,

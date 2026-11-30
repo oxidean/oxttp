@@ -7,6 +7,8 @@ package main
 import "std/testing"
 
 import "github.com/oxidean/oxttp/core/capture"
+import "github.com/oxidean/oxttp/core/model"
+import "github.com/oxidean/oxttp/core/term"
 
 fn tree_from(text: str) -> own JTree {
     [jv, je] = capture.parse_json(text)
@@ -146,4 +148,122 @@ fn test_tree_mode_survives_draft_restore() {
     tree_ensure(a)
     testing.expect(a.tree != nil, "lazy rebuild")
     testing.expect_eq(len(a.tree.rows), 1, "rebuilt rows")
+}
+
+fn test_jtree_dispatch_keys() {
+    a := new_app()
+    stage_send(a, "http://x/j")
+    install_resp(a, fake_resp(200, "application/json", "{\"a\":{\"b\":1},\"c\":2}", nil), "http://x/j")
+    a.focus = FRespPane
+    testing.expect(a.resp_tree, "tree mode on")
+    testing.expect(a.tree != nil, "tree built")
+    dispatch(a, kev("j", false, false, false))
+    testing.expect_eq(a.tree.sel, 1, "j moves down")
+    dispatch(a, kev("k", false, false, false))
+    testing.expect_eq(a.tree.sel, 0, "k moves up")
+    // h/left collapses the expanded "a" container
+    dispatch(a, kev("h", false, false, false))
+    testing.expect_eq(len(a.tree.rows), 2, "h collapses a")
+    // l/right re-expands it
+    dispatch(a, kev("l", false, false, false))
+    testing.expect_eq(len(a.tree.rows), 3, "l expands a")
+    // e/E expand/collapse all
+    dispatch(a, kev("E", false, false, false))
+    testing.expect_eq(len(a.tree.rows), 2, "E collapses all")
+    dispatch(a, kev("e", false, false, false))
+    testing.expect_eq(len(a.tree.rows), 3, "e expands all")
+    // G/end jumps to last row
+    dispatch(a, kev("G", false, false, false))
+    testing.expect_eq(a.tree.sel, len(a.tree.rows) - 1, "G selects last")
+    // escape clears an active JSONPath filter
+    tree_apply_filter(a.tree, "$.a.b")
+    testing.expect(len(a.tree.filter) > 0, "filter applied")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.tree.filter), 0, "escape clears filter")
+}
+
+fn test_tree_exclusions_and_resets() {
+    // gRPC kind stays on the text/messages path even with a JSON body
+    a := new_app()
+    stage_send(a, "http://x/g")
+    a.pending_preq.kind = "grpc"
+    install_resp(a, fake_resp(200, "application/json", "{\"k\":1}", nil), "http://x/g")
+    testing.expect(!a.resp_tree, "grpc kind stays text")
+    testing.expect(a.tree == nil, "no tree for grpc")
+    // a response carrying a stream event log stays text too
+    a2 := new_app()
+    stage_send(a2, "http://x/e")
+    r2 := fake_resp(200, "application/json", "{\"k\":1}", nil)
+    es := mkslice(model.StreamEvent, 0)
+    es = push(es, model.StreamEvent{at_ms: 0, kind: 0, title: "m", body: nil, content_type: "", event: "", id: ""})
+    r2.events = new(es)
+    install_resp(a2, r2, "http://x/e")
+    testing.expect(!a2.resp_tree, "event log stays text")
+    testing.expect(a2.tree == nil, "no tree with events")
+    // send_failed and stream_pane_reset clear tree state
+    a3 := new_app()
+    stage_send(a3, "http://x/j")
+    install_resp(a3, fake_resp(200, "application/json", "{\"k\":1}", nil), "http://x/j")
+    testing.expect(a3.resp_tree, "tree on before fail")
+    send_failed(a3, "boom")
+    testing.expect(!a3.resp_tree, "send_failed clears tree mode")
+    testing.expect(a3.tree == nil, "send_failed drops tree")
+    a4 := new_app()
+    stage_send(a4, "http://x/j")
+    install_resp(a4, fake_resp(200, "application/json", "{\"k\":1}", nil), "http://x/j")
+    testing.expect(a4.resp_tree, "tree on before reset")
+    stream_pane_reset(a4)
+    testing.expect(!a4.resp_tree, "pane reset clears tree mode")
+    testing.expect(a4.tree == nil, "pane reset drops tree")
+}
+
+fn test_tree_node_cap_falls_back_to_text() {
+    // >TREE_NODE_CAP (100k) DOM nodes → capped build, install_resp
+    // keeps the text view and toasts once.
+    prefix := "{\"a\":["
+    bb := mkslice(byte, 0)
+    i := 0
+    for i < len(prefix) {
+        bb = push(bb, byteat(prefix, i))
+        i = i + 1
+    }
+    i = 0
+    for i < 100001 {
+        bb = push(bb, 48) // '0'
+        if i < 100000 {
+            bb = push(bb, 44) // ','
+        }
+        i = i + 1
+    }
+    bb = push(bb, 93) // ']'
+    bb = push(bb, 125) // '}'
+    body := bb as str
+    a := new_app()
+    stage_send(a, "http://x/big")
+    install_resp(a, fake_resp(200, "application/json", body, nil), "http://x/big")
+    testing.expect(!a.resp_tree, "capped doc stays text")
+    testing.expect(a.tree == nil || a.tree.capped, "tree capped or absent")
+}
+
+fn test_hist_open_restores_tree_mode() {
+    a := new_app()
+    stage_send(a, "http://x/j")
+    install_resp(a, fake_resp(200, "application/json", "{\"k\":{\"n\":1}}", nil), "http://x/j")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    a.hist.sel = 0
+    hist_open(a)
+    testing.expect(a.resp_tree, "restored JSON body enters tree mode")
+    tree_ensure(a)
+    testing.expect(a.tree != nil, "tree rebuilt for restored body")
+    testing.expect_eq(len(a.tree.rows), 1, "restored rows")
+}
+
+fn test_render_tree_body_smoke() {
+    a := new_app()
+    stage_send(a, "http://x/j")
+    install_resp(a, fake_resp(200, "application/json", "{\"alpha\":{\"beta\":1},\"gamma\":2}", nil), "http://x/j")
+    scr := term.new_ansi(80, 24)
+    render_tree_body(a, scr, 0, 0, 80, 24, true)
+    testing.expect(has_text(scr, 2, "alpha"), "tree row alpha rendered")
+    testing.expect(has_text(scr, 4, "gamma"), "tree row gamma rendered")
 }
