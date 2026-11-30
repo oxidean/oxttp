@@ -327,6 +327,7 @@ struct SugSession {
     provider: int,   // SugP* owning the session
     anchor: int,     // byte index in field text where the replace span starts
     sel: int,
+    top: int,        // scroll offset — first painted candidate row
     visible: int,    // MaxVisible cap for this provider
     cands: []SugCand,
     lst_dir: str,    // file-path provider: dir the cached listing came from

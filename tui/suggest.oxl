@@ -484,7 +484,7 @@ fn sug_cands_env(a: ref App, an: SugAnchor) -> []SugCand {
         j := 0
         for j < len(ly.vars) {
             n := ly.vars[j].name
-            if prefix_match_ci(n, pre) && !sug_cand_has(out, n) {
+            if sug_name_safe(n) && prefix_match_ci(n, pre) && !sug_cand_has(out, n) {
                 out = push(out, SugCand{label: n, insert: "$" + n})
             }
             j = j + 1
@@ -633,7 +633,7 @@ fn sug_cands_urlseg(a: ref App, an: SugAnchor, text: str) -> []SugCand {
     i := 0
     for i < len(n.kids) {
         seg := a.url_segs.nodes[n.kids[i]].seg
-        if subseq_match(an.token, seg) && !sug_cand_has(out, seg) {
+        if sug_name_safe(seg) && subseq_match(an.token, seg) && !sug_cand_has(out, seg) {
             out = push(out, SugCand{label: seg, insert: seg})
         }
         i = i + 1
@@ -686,7 +686,7 @@ fn sug_cands_header(a: ref App, an: SugAnchor) -> []SugCand {
     i = 0
     for i < len(names) {
         n := names[i]
-        if len(n) > 0 && prefix_match_ci(n, an.token) && !sug_cand_has(out, n) {
+        if len(n) > 0 && sug_name_safe(n) && prefix_match_ci(n, an.token) && !sug_cand_has(out, n) {
             out = push(out, SugCand{label: n, insert: n})
         }
         i = i + 1
@@ -780,7 +780,7 @@ fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
 
 fn sug_close(a: mut App) {
     a.sug = SugSession{on: false, field: SugFNone, aux: 0, provider: SugPNone,
-        anchor: -1, sel: 0, visible: 0, cands: nil, lst_dir: "", lst_ents: nil}
+        anchor: -1, sel: 0, top: 0, visible: 0, cands: nil, lst_dir: "", lst_ents: nil}
 }
 
 // sug_cands dispatches to the owning provider, then drops identity
@@ -842,24 +842,45 @@ fn sug_refresh(a: mut App) -> bool {
     return true
 }
 
-// sug_clamp_sel keeps sel inside the painted window — sug_paint
-// draws at most `visible` rows with no scroll offset, so a sel past
-// that would apply an unseen candidate on enter.
+// sug_clamp_sel keeps sel inside the candidate list and the scroll
+// window tracking it — sug_paint draws rows [top, top+visible) so a
+// sel past the window scrolls into view instead of applying an
+// unseen candidate on enter.
 fn sug_clamp_sel(a: mut App) {
     n := len(a.sug.cands)
     if n == 0 {
         a.sug.sel = 0
+        a.sug.top = 0
         return
+    }
+    if a.sug.sel >= n {
+        a.sug.sel = n - 1
+    }
+    if a.sug.sel < 0 {
+        a.sug.sel = 0
     }
     vmax := a.sug.visible
     if vmax > n {
         vmax = n
     }
-    if a.sug.sel >= vmax {
-        a.sug.sel = vmax - 1
+    if vmax < 1 {
+        vmax = 1
     }
-    if a.sug.sel < 0 {
-        a.sug.sel = 0
+    if a.sug.sel < a.sug.top {
+        a.sug.top = a.sug.sel
+    }
+    if a.sug.sel >= a.sug.top + vmax {
+        a.sug.top = a.sug.sel - vmax + 1
+    }
+    max_top := n - vmax
+    if max_top < 0 {
+        max_top = 0
+    }
+    if a.sug.top > max_top {
+        a.sug.top = max_top
+    }
+    if a.sug.top < 0 {
+        a.sug.top = 0
     }
 }
 
@@ -904,7 +925,7 @@ fn sug_try_open(a: mut App, allow_env: bool) {
             cs := sug_cands(a, p, an, text, cur)
             if len(cs) > 0 {
                 a.sug = SugSession{on: true, field: f.field, aux: f.aux,
-                    provider: p, anchor: an.start, sel: 0,
+                    provider: p, anchor: an.start, sel: 0, top: 0,
                     visible: sug_visible_for(p), cands: cs,
                     lst_dir: "", lst_ents: nil}
                 return
@@ -955,6 +976,10 @@ fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
         return false
     }
     if nc.code == term.KeyUp || nc.code == term.KeyDown {
+        // While a session is live the popup owns up/down for candidate
+        // selection — including on MSaveReq fields, whose modal binds
+        // up/down to save-field nav. Tab (not a grammar key) still
+        // cycles fields and kills the session via sug_field_live.
         cs := a.sug.cands
         if len(cs) == 0 {
             sug_close(a)

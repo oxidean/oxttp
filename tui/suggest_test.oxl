@@ -402,12 +402,22 @@ fn test_sug_sel_clamped_to_visible_window() {
     testing.expect(a.sug.on, "open")
     testing.expect_eq(len(a.sug.cands), 10, "ten candidates")
     testing.expect_eq(a.sug.visible, 8, "visible window 8")
+    // sel walks the whole list; the scroll window follows it into
+    // view instead of clamping sel to the painted rows.
     j := 0
     for j < 12 {
         dispatch(a, knamed(term.KeyDown))
         j = j + 1
     }
-    testing.expect_eq(a.sug.sel, 7, "sel clamped to painted window")
+    testing.expect_eq(a.sug.sel, 9, "sel reaches last candidate")
+    testing.expect_eq(a.sug.top, 2, "window scrolled to keep sel painted")
+    j = 0
+    for j < 12 {
+        dispatch(a, knamed(term.KeyUp))
+        j = j + 1
+    }
+    testing.expect_eq(a.sug.sel, 0, "sel back to top")
+    testing.expect_eq(a.sug.top, 0, "window scrolled back")
 }
 
 fn test_sug_filepath_dir_insert_gets_slash() {
