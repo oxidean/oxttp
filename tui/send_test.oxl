@@ -228,6 +228,23 @@ fn test_history_url_redacted() {
     testing.expect(find(hu, "ok=1") >= 0, "history url keeps plain param: " + hu)
 }
 
+fn test_history_url_redacts_scope_resolved_secret_param() {
+    a := new_app()
+    stage_send(a, "https://h/x?${QN}=sekrit&ok=1")
+    // ${QN} resolves through variable_scope to the secret name "token" —
+    // the persisted URL must mask the literal value just like req_yaml.
+    a.pending_preq.variable_scope = new(collection.PVarScope)
+    a.pending_preq.variable_scope.variables = push(a.pending_preq.variable_scope.variables,
+        model.KV{name: "QN", value: "token", enabled: true})
+    r := fake_resp(200, "application/json", "{\"ok\":true}", nil)
+    install_resp(a, r, "https://h/x?${QN}=sekrit&ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "sekrit") < 0, "literal value masked: " + hu)
+    testing.expect(find(hu, "${QN}=***") >= 0, "template name kept, value masked: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "non-secret param kept: " + hu)
+}
+
 fn test_install_resp_hops_and_nojson() {
     a := new_app()
     stage_send(a, "http://x")
@@ -749,7 +766,7 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
         if f.fail_token {
             return oauth_fake_resp(""), errors.new("dial secret-token-material")
         }
-        return oauth_fake_resp("{\"access_token\":\"oauth-access\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
+        return oauth_fake_resp("{\"access_token\": \"***\",\"token_type\":\"Bearer\",\"expires_in\":3600}"), nil
     }
     sadd(f.resource_hits, 1)
     auths := 0

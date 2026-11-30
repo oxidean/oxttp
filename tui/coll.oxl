@@ -1719,7 +1719,14 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         // names, not values. The draft keeps $-templates and :param
         // placeholders, which are safe to store.
         u = a.pending_preq.url
-        u = collection.redact_url(u)
+        // Scope-aware redact: ${QN}-style template names resolve through
+        // variable_scope so a secret-named param still masks its literal
+        // value in the persisted URL (matches req_yaml's redact_url_sv).
+        svars := mkslice(model.KV, 0)
+        if a.pending_preq.variable_scope != nil {
+            svars = a.pending_preq.variable_scope.variables
+        }
+        u = collection.redact_url_sv(u, svars)
         [req_yaml, rye] = collection.marshal_redacted(a.pending_preq)
         if rye != nil {
             req_yaml = ""
