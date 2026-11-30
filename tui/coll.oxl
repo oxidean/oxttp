@@ -1709,7 +1709,6 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     }
     if a.pending_preq != nil {
         m := a.method
-        u := a.url.text
         if a.pending != nil {
             m = a.pending.method
         }
@@ -1718,7 +1717,7 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         // resolved secrets would persist verbatim — redact_url only sees
         // names, not values. The draft keeps $-templates and :param
         // placeholders, which are safe to store.
-        u = a.pending_preq.url
+        u := a.pending_preq.url
         // Scope-aware redact: ${QN}-style template names resolve through
         // variable_scope so a secret-named param still masks its literal
         // value in the persisted URL (matches req_yaml's redact_url_sv).

@@ -2322,7 +2322,10 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // are unknowable to a file-local snapshot, and free-form surfaces
 // (body content, graphql variables, scripts) carry no reliable secret
 // signal and stay verbatim — captures are response selectors, not
-// credentials.
+// credentials. URL fragments pass through unredacted (implicit-flow
+// #access_token persists verbatim), and reopening a redacted history
+// entry resends with empty credential fields — history is a record,
+// not a credential store; the user re-enters secrets on resend.
 fn marshal_redacted(r: ref PRequest) -> [str, err] {
     [n, e] = encode_mode(r, true)
     if e != nil {
