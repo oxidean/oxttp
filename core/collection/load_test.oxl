@@ -1299,3 +1299,28 @@ fn test_marshal_redacted_review_round7() {
     ns6 = url_cred_refs(ns6, "https://h.test/x?${EQ}token=$TOK&ok=1", svars6)
     testing.expect(name_listed(ns6.names, "TOK"), "TOK rooted via empty-name pair")
 }
+
+fn test_marshal_redacted_review_round8() {
+    // '?'-carrying kept values must not take the URL-authority path:
+    // prose keeps its '@' verbatim and pair-text masks only secret
+    // pairs — the pre-'?' span is never eaten as userinfo.
+    src1 := "name: N\nurl: https://h.test/x\nparams:\n  - name: note\n    value: \"Contact a@b.com?ref=1\"\n  - name: cb\n    value: \"a@b.com?token=sekrit\"\n  - name: rel\n    value: \"h/x?next=https://u:p@inner.test\"\nvariable_scope:\n  variables:\n    CONFIG: \"token=abc123?x=1\"\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "a@b.com?ref=1") >= 0, "prose @ kept verbatim: " + red1)
+    testing.expect(find(red1, "a@b.com?token=***") >= 0, "query-tail masked, prefix kept: " + red1)
+    testing.expect(find(red1, "sekrit") < 0, "tail secret gone: " + red1)
+    testing.expect(find(red1, "abc123") < 0, "pair-text secret masked: " + red1)
+    testing.expect(find(red1, "u:p@inner.test") < 0, "nested url userinfo stripped: " + red1)
+    // multipart file/filename/content_type ride the same classifier.
+    src2 := "name: N\nurl: https://h.test/x\nbody:\n  multipart:\n    - name: upload\n      file: \"https://u:p@files.test/x\"\n      filename: report.pdf\n      content_type: application/pdf\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "u:p@files.test") < 0, "file url userinfo stripped: " + red2)
+    testing.expect(find(red2, "report.pdf") >= 0, "filename kept: " + red2)
+    testing.expect(find(red2, "application/pdf") >= 0, "content_type kept: " + red2)
+}
