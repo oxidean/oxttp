@@ -98,7 +98,10 @@ fn test_install_resp_json_opens_tree() {
     install_resp(a, r, "http://x/j")
     testing.expect(a.resp_tree, "JSON body opens tree")
     testing.expect(a.tree != nil, "tree built")
-    testing.expect_eq(len(a.tree.rows), 1, "root member row")
+    // depth-0 container "k" auto-expands → rows: k, n
+    testing.expect_eq(len(a.tree.rows), 2, "root member + child rows")
+    testing.expect_streq(a.tree.rows[0].key, "k", "row0 key")
+    testing.expect_streq(a.tree.rows[1].key, "n", "row1 key")
     // scalar JSON doc is not a tree — stays text
     a2 := new_app()
     stage_send(a2, "http://x/s")
@@ -147,7 +150,7 @@ fn test_tree_mode_survives_draft_restore() {
     testing.expect(a.tree == nil, "JVal not serialized")
     tree_ensure(a)
     testing.expect(a.tree != nil, "lazy rebuild")
-    testing.expect_eq(len(a.tree.rows), 1, "rebuilt rows")
+    testing.expect_eq(len(a.tree.rows), 2, "rebuilt rows")
 }
 
 fn test_jtree_dispatch_keys() {
@@ -167,13 +170,13 @@ fn test_jtree_dispatch_keys() {
     // l/right re-expands it
     dispatch(a, kev("l", false, false, false))
     testing.expect_eq(len(a.tree.rows), 3, "l expands a")
-    // e/E expand/collapse all
-    dispatch(a, kev("E", false, false, false))
+    // e/E expand/collapse all (uppercase runes arrive shifted)
+    dispatch(a, kev("E", false, false, true))
     testing.expect_eq(len(a.tree.rows), 2, "E collapses all")
     dispatch(a, kev("e", false, false, false))
     testing.expect_eq(len(a.tree.rows), 3, "e expands all")
-    // G/end jumps to last row
-    dispatch(a, kev("G", false, false, false))
+    // G/end jumps to last row (shifted, like a real terminal)
+    dispatch(a, kev("G", false, false, true))
     testing.expect_eq(a.tree.sel, len(a.tree.rows) - 1, "G selects last")
     // escape clears an active JSONPath filter
     tree_apply_filter(a.tree, "$.a.b")
@@ -255,7 +258,7 @@ fn test_hist_open_restores_tree_mode() {
     testing.expect(a.resp_tree, "restored JSON body enters tree mode")
     tree_ensure(a)
     testing.expect(a.tree != nil, "tree rebuilt for restored body")
-    testing.expect_eq(len(a.tree.rows), 1, "restored rows")
+    testing.expect_eq(len(a.tree.rows), 2, "restored rows")
 }
 
 fn test_render_tree_body_smoke() {
