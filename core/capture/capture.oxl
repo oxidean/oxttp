@@ -181,10 +181,10 @@ fn jdesc_paths(root: ref JVal, p: JPath) -> []JPath {
     out = push(out, p)
     kids := jchild_paths(root, p)
     i := 0
-    for i < len(kids) {
+    for i < len(kids) && len(out) < JPATH_EVAL_CAP {
         sub := jdesc_paths(root, kids[i])
         j := 0
-        for j < len(sub) {
+        for j < len(sub) && len(out) < JPATH_EVAL_CAP {
             out = push(out, sub[j])
             j = j + 1
         }
@@ -1901,16 +1901,19 @@ fn jq_eval(q: ref JPQuery, cur: JPath, root: ref JVal) -> []JPath {
 fn jseg_eval(seg: ref JPSeg, ins: []JPath, root: ref JVal) -> []JPath {
     out := mkslice(JPath, 0)
     i := 0
-    for i < len(ins) {
+    for i < len(ins) && len(out) < JPATH_EVAL_CAP {
         if seg.desc {
             cands := jdesc_paths(root, ins[i])
             j := 0
-            for j < len(cands) {
+            for j < len(cands) && len(out) < JPATH_EVAL_CAP {
                 out = jsel_union_eval(seg.sels, cands[j], out, root)
                 j = j + 1
             }
         } else {
             out = jsel_union_eval(seg.sels, ins[i], out, root)
+            if len(out) > JPATH_EVAL_CAP {
+                out = out[0:JPATH_EVAL_CAP]
+            }
         }
         i = i + 1
     }
@@ -2780,16 +2783,38 @@ fn jemit_path_into(root: ref JVal, p: JPath, b: []byte) -> []byte {
 
 // ---------- public query/tree entries (WI-0024 JSON tree) ----------
 
+// JPATH_EVAL_CAP bounds filter evaluation: descendant scans stop
+// collecting and segment fan-out halts past the cap, so a `..`-heavy
+// query on a large document can't burn unbounded CPU or allocate an
+// unbounded result set. The TUI hit cap sits below this; the bound
+// protects the evaluator itself.
+let JPATH_EVAL_CAP = 65536
+
 // eval_jsonpath parses query and evaluates it from the document root,
-// returning matching paths. Paths may repeat across union branches —
-// callers dedupe or tolerate; the tree filter only marks hits, so
-// duplicates are harmless. Errors carry the JSONPath parser's message.
+// returning deduplicated matching paths (union branches can emit the
+// same path twice — callers mark hits, so each hit is reported once).
+// Errors carry the JSONPath parser's message.
 fn eval_jsonpath(root: ref JVal, query: str) -> [[]JPath, err] {
     [q, e] = parse_path(query)
     if e != nil {
         return nil, e
     }
-    return jq_eval(q, jpath_root(root), root), nil
+    paths := jq_eval(q, jpath_root(root), root)
+    if len(paths) > JPATH_EVAL_CAP {
+        paths = paths[0:JPATH_EVAL_CAP]
+    }
+    seen := collections.map_new()
+    out := mkslice(JPath, 0)
+    i := 0
+    for i < len(paths) {
+        s := jpath_str(paths[i])
+        if !collections.map_has(seen, s) {
+            collections.map_set(seen, s, i)
+            out = push(out, paths[i])
+        }
+        i = i + 1
+    }
+    return out, nil
 }
 
 // jpath_str renders a JPath as upstream-style $-path text for the

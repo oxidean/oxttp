@@ -1545,6 +1545,8 @@ fn send_failed(a: mut App, msg: str) {
     a.resp_class = 2
     a.resp_rows = new_list(resp_row_count(a))
     a.pending_preq = nil
+    a.resp_tree = false
+    a.tree = nil
     a.toast(2, "request failed: " + msg)
 }
 
@@ -1578,7 +1580,7 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     // on HTTP/graphql kinds; parse failure or stream kinds keep text.
     a.resp_tree = false
     a.tree = nil
-    if kind == "" || kind == "graphql" {
+    if (kind == "" || kind == "graphql") && len(resp.events) == 0 {
         [jv, je] = capture.parse_json(resp.body as str)
         if je == nil && (jv.kind == 4 || jv.kind == 5) {
             tr := tree_build(jv)

@@ -183,6 +183,9 @@ struct JTree {
     node_count: int,
     capped: bool,
     vis_h: int,        // visible rows window — set by render each frame
+    exp_keys: []str,   // flatten index: jpath_str of expanded containers
+    hit_exact: []str,  // flatten index: jpath_str of filter matches
+    hit_anc: []str,    // flatten index: jpath_str of match ancestors
 }
 
 // HistEnt is one in-memory history record (corpus §5.3 — S10 keeps
