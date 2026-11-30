@@ -1,0 +1,352 @@
+package http
+
+// Digest auth (RFC-2617) challenge/response math — shared by the
+// posting send paths via send_authed (ADR-0069/0070). Ported from
+// cli/exec.oxl: same param grammar, same degrade texts, MD5/MD5-sess +
+// qop=auth only.
+
+import "std/crypto/md5"
+import "std/crypto/rand"
+import "std/encoding/hex"
+import "std/errors"
+import "std/net/url"
+
+import "github.com/oxidean/oxttp/core/model"
+
+// digest_challenge returns the Digest params text when the response
+// carries "WWW-Authenticate: Digest ..." (else ""). A header value may
+// hold a challenge list ("Basic realm=\"b\", Digest realm=\"r\"") —
+// scan for the Digest scheme at a token boundary and cut its params
+// at the next challenge in the same value.
+fn digest_challenge(hs: []model.Header) -> str {
+    first := ""
+    i := 0
+    for i < len(hs) {
+        if lwr(hs[i].name) == "www-authenticate" {
+            v := trim_ows(hs[i].value)
+            j := 0
+            inq := false
+            for j + 6 < len(v) {
+                c := byteat(v, j)
+                if inq {
+                    if c == 92 {
+                        j = j + 1
+                    } else if c == 34 {
+                        inq = false
+                    }
+                } else if c == 34 {
+                    inq = true
+                } else if lwr(substr(v, j, j + 6)) == "digest" && (byteat(v, j + 6) == 32 || byteat(v, j + 6) == 9) && (j == 0 || scheme_boundary(v, j)) {
+                    cs := substr(v, j + 7, challenge_end(v, j + 7))
+                    if digest_supported(cs) {
+                        return cs
+                    }
+                    if len(first) == 0 {
+                        first = cs
+                    }
+                }
+                j = j + 1
+            }
+        }
+        i = i + 1
+    }
+    return first
+}
+
+// digest_supported reports whether digest_authorization can answer
+// this challenge — RFC 7616 selection picks the first offered
+// challenge we can compute, not the first offered.
+fn digest_supported(ch: str) -> bool {
+    params := dig_params(ch)
+    algo := dig_get(params, "algorithm")
+    if len(algo) > 0 && lwr(algo) != "md5" && lwr(algo) != "md5-sess" {
+        return false
+    }
+    qopv := trim_ows(dig_get(params, "qop"))
+    if len(qopv) > 0 {
+        qp := dig_splitq(qopv)
+        qi := 0
+        ok := false
+        for qi < len(qp) {
+            if lwr(qp[qi]) == "auth" {
+                ok = true
+            }
+            qi = qi + 1
+        }
+        return ok
+    }
+    return true
+}
+
+// scheme_boundary reports whether a scheme word at position p starts a
+// new challenge — the preceding non-OWS byte is a comma.
+fn scheme_boundary(v: str, p: int) -> bool {
+    p = p - 1
+    for p >= 0 && (byteat(v, p) == 32 || byteat(v, p) == 9) {
+        p = p - 1
+    }
+    return p >= 0 && byteat(v, p) == 44
+}
+
+// challenge_end finds where a challenge's params stop inside a list:
+// the next comma whose following token is a scheme word (token then
+// space/tab — auth-params take `name=` instead). Quote state is
+// tracked so commas inside quoted strings don't split.
+fn challenge_end(v: str, s: int) -> int {
+    i := s
+    inq := false
+    for i < len(v) {
+        c := byteat(v, i)
+        if inq {
+            if c == 92 {
+                i = i + 1
+            } else if c == 34 {
+                inq = false
+            }
+            i = i + 1
+            continue
+        }
+        if c == 34 {
+            inq = true
+            i = i + 1
+            continue
+        }
+        if c == 44 {
+            j := i + 1
+            for j < len(v) && (byteat(v, j) == 32 || byteat(v, j) == 9) {
+                j = j + 1
+            }
+            k := j
+            for k < len(v) && tok_char(byteat(v, k)) {
+                k = k + 1
+            }
+            if k > j && k < len(v) && (byteat(v, k) == 32 || byteat(v, k) == 9) {
+                return i
+            }
+        }
+        i = i + 1
+    }
+    return len(v)
+}
+
+fn tok_char(c: int) -> bool {
+    return c >= 48 && c <= 57 || c >= 65 && c <= 90 || c >= 97 && c <= 122 || c == 45 || c == 46 || c == 95 || c == 126 || c == 33 || c == 43 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 94 || c == 96 || c == 124
+}
+
+// EffReq is the challenged exchange's effective method + request-
+// target for digest HA2 — after redirects, what the wire actually
+// sent, which is not what the draft named.
+struct EffReq { method: str, target: str }
+
+// eff_digest_req recovers the challenged exchange from resp.req_head
+// (the wire request line `METHOD SP target SP ver` — hops record the
+// URL that produced each redirect; the challenged exchange is never a
+// hop, it is resp itself). Origin-form targets pass through verbatim;
+// absolute-form (proxy) targets reduce to path+query. Falls back to
+// the draft method + request_uri when req_head is empty or malformed.
+fn eff_digest_req(resp: model.Resp, method: str, urlstr: str) -> own EffReq {
+    tgt := "/"
+    [pu, pe] = url.parse(urlstr)
+    if pe == nil {
+        tgt = pu.request_uri()
+    }
+    r := new(EffReq{method: method, target: tgt})
+    if len(resp.req_head) == 0 {
+        return r
+    }
+    eol := find(resp.req_head, "\r")
+    if eol < 0 {
+        eol = len(resp.req_head)
+    }
+    rl := substr(resp.req_head, 0, eol)
+    sp := find(rl, " ")
+    if sp <= 0 {
+        return r
+    }
+    r.method = substr(rl, 0, sp)
+    rest := substr(rl, sp + 1, len(rl))
+    sp2 := find(rest, " ")
+    if sp2 <= 0 {
+        return r
+    }
+    t2 := substr(rest, 0, sp2)
+    if len(t2) > 0 && byteat(t2, 0) == 47 {
+        r.target = t2
+        return r
+    }
+    if len(t2) > 0 {
+        r.target = t2
+    }
+    return r
+}
+
+// digest_authorization builds the Authorization value or a degrade
+// reason (non-MD5 algorithms and qop lists without auth are out of
+// scope — same rejection texts the CLI emits).
+fn digest_authorization(user: str, pass: str, cnonce: str, challenge: str, method: str, uri: str) -> [str, err] {
+    params := dig_params(challenge)
+    realm := dig_get(params, "realm")
+    nonce := dig_get(params, "nonce")
+    opaque := dig_get(params, "opaque")
+    algo := dig_get(params, "algorithm")
+    qopv := trim_ows(dig_get(params, "qop"))
+    if len(algo) > 0 && lwr(algo) != "md5" && lwr(algo) != "md5-sess" {
+        return "", errors.new("digest algorithm " + algo + " is unsupported in this build")
+    }
+    qop := ""
+    if len(qopv) > 0 {
+        qp := dig_splitq(qopv)
+        qi := 0
+        for qi < len(qp) {
+            if lwr(qp[qi]) == "auth" {
+                qop = "auth"
+            }
+            qi = qi + 1
+        }
+        if len(qop) == 0 {
+            return "", errors.new("digest qop " + qopv + " is unsupported in this build")
+        }
+    }
+    if len(cnonce) == 0 {
+        // crypto-random cnonce — a timestamp seed collides for
+        // back-to-back retries inside the same millisecond.
+        [cb, rerr] = rand.bytes(16)
+        if rerr != nil {
+            return "", rerr
+        }
+        cnonce = hex.encode(cb)
+    }
+    ha1 := md5.hexdigest((user + ":" + realm + ":" + pass) as []byte)
+    if lwr(algo) == "md5-sess" {
+        // RFC 2617 sess variant — A1' = H(H(u:r:p):nonce:cnonce).
+        ha1 = md5.hexdigest((ha1 + ":" + nonce + ":" + cnonce) as []byte)
+    }
+    ha2 := md5.hexdigest((method + ":" + uri) as []byte)
+    resp := ""
+    if len(qop) > 0 {
+        resp = md5.hexdigest((ha1 + ":" + nonce + ":00000001:" + cnonce + ":auth:" + ha2) as []byte)
+    } else {
+        resp = md5.hexdigest((ha1 + ":" + nonce + ":" + ha2) as []byte)
+    }
+    out := "Digest username=\"" + dqs(user) + "\", realm=\"" + dqs(realm) + "\", nonce=\"" + dqs(nonce) + "\", uri=\"" + dqs(uri) + "\", response=\"" + resp + "\""
+    if len(opaque) > 0 {
+        out = out + ", opaque=\"" + dqs(opaque) + "\""
+    }
+    if len(algo) > 0 {
+        out = out + ", algorithm=" + algo
+    }
+    if len(qop) > 0 {
+        out = out + ", qop=auth, nc=00000001, cnonce=\"" + dqs(cnonce) + "\""
+    } else if lwr(algo) == "md5-sess" {
+        // sess hashing needs the cnonce on the wire — the server
+        // cannot reconstruct A1' = H(H(u:r:p):nonce:cnonce) without it.
+        out = out + ", cnonce=\"" + dqs(cnonce) + "\""
+    }
+    return out, nil
+}
+
+// dqs escapes a value for emission inside a quoted-string — without
+// it a backslash or quote in e.g. "DOMAIN\alice" decodes differently
+// at the server than in the HA1 hash.
+fn dqs(s: str) -> str {
+    b := mkslice(byte, 0)
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 92 || c == 34 {
+            b = push(b, 92)
+        }
+        b = push(b, c)
+        i = i + 1
+    }
+    return b as str
+}
+
+// dig_params splits the challenge into "key<0x01>value" pairs —
+// handles quoted and bare values; malformed tails stop the scan.
+fn dig_params(s: str) -> []str {
+    let out: []str = nil
+    i := 0
+    n := len(s)
+    for i < n {
+        for i < n && (byteat(s, i) == 32 || byteat(s, i) == 44 || byteat(s, i) == 9) {
+            i = i + 1
+        }
+        k0 := i
+        for i < n && byteat(s, i) != 61 && byteat(s, i) != 44 {
+            i = i + 1
+        }
+        if i >= n || byteat(s, i) != 61 {
+            return out
+        }
+        k := trim_ows(lwr(substr(s, k0, i)))
+        i = i + 1
+        // OWS is legal between '=' and the value — skip it before
+        // the quoted-or-bare check or the quotes get kept verbatim.
+        for i < n && (byteat(s, i) == 32 || byteat(s, i) == 9) {
+            i = i + 1
+        }
+        v := ""
+        if i < n && byteat(s, i) == 34 {
+            i = i + 1
+            vb := mkslice(byte, 0)
+            for i < n && byteat(s, i) != 34 {
+                // a quoted-pair keeps the escaped byte verbatim and
+                // can't close the string.
+                if byteat(s, i) == 92 && i + 1 < n {
+                    i = i + 1
+                }
+                vb = push(vb, byteat(s, i))
+                i = i + 1
+            }
+            v = vb as str
+            if i < n {
+                i = i + 1
+            }
+        } else {
+            v0 := i
+            for i < n && byteat(s, i) != 44 {
+                i = i + 1
+            }
+            v = trim_ows(substr(s, v0, i))
+        }
+        out = push(out, k + charat(1) + v)
+    }
+    return out
+}
+
+fn dig_get(params: []str, key: str) -> str {
+    i := 0
+    for i < len(params) {
+        sp := find(params[i], charat(1))
+        if substr(params[i], 0, sp) == key {
+            return substr(params[i], sp + 1, len(params[i]))
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// dig_splitq splits a possibly-quoted qop list into tokens.
+fn dig_splitq(v: str) -> []str {
+    let out: []str = nil
+    i := 0
+    for i < len(v) {
+        i0 := i
+        for i < len(v) && byteat(v, i) != 44 {
+            i = i + 1
+        }
+        t := trim_ows(substr(v, i0, i))
+        if len(t) > 0 {
+            out = push(out, t)
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn charat(c: int) -> str {
+    b := mkslice(byte, 1)
+    b[0] = c
+    return b as str
+}

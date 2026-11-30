@@ -1,0 +1,9 @@
+schema_version: 1
+request_id: IN-0021
+work_item_id: WI-0023
+run_id: run_1795944758966_cb7f09
+kind: clarification
+question: 'Merge approval for PR #38 (feat(tui,http,collection): v0.1 residual parity and polish). Approve merge when CI is green — on approval, merge transitions WI-0023 to shipped and closes the v0.1 residual-parity wave.'
+status: pending
+created_by: ox-agent
+created_at: "2026-11-29T09:32:41Z"

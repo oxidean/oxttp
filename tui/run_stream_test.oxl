@@ -53,7 +53,7 @@ fn fake_ws_worker(resp_ch: chan own model.Resp, evt_ch: chan own model.StreamEve
         time.sleep_ms(delay_ms)
     }
     if !silent {
-        r := model.Resp{status: code, reason: "", headers: nil, body: nil, elapsed_ms: 1.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+        r := model.Resp{status: code, reason: "", headers: nil, body: nil, elapsed_ms: 1.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
         send(resp_ch, new(r))
     }
     close(evt_ch)
@@ -79,7 +79,7 @@ fn stream_run(content: str, name: str, st: FakeStream) -> own RunRep {
 // and the request reports FAILED with the status text (W8/run R2).
 fn test_run_ws_rejected_upgrade() {
     yaml := "name: wsrej\nkind: websocket\nurl: ws://x.test/socket\nwebsocket:\n  message: hi\n"
-    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "websocket: server did not return HTTP/1.1 101", ws_header: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nX-Denied: yes\r\n\r\n", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "websocket: server did not return HTTP/1.1 101", ws_header: "HTTP/1.1 403 Forbidden\r\nContent-Type: text/plain\r\nX-Denied: yes\r\n\r\n", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "wsrej.posting.yaml", st)
     testing.expect(rep.code == 1, "rejected upgrade fails the run")
     testing.expect(len(rep.lines) == 2, "failure + summary: " + itoa(len(rep.lines)))
@@ -90,7 +90,7 @@ fn test_run_ws_rejected_upgrade() {
 // ws dial failure with no response head is a plain send error.
 fn test_run_ws_dial_error() {
     yaml := "name: wsdial\nkind: websocket\nurl: ws://x.test/socket\n"
-    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "websocket: dial tcp 10.0.0.1:80: connect: connection refused", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "websocket: dial tcp 10.0.0.1:80: connect: connection refused", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "wsdial.posting.yaml", st)
     testing.expect(rep.code == 1, "dial error fails")
     testing.expect(find(rep.lines[0], "FAILED wsdial.posting.yaml: websocket: dial tcp") == 0, "err text: " + rep.lines[0])
@@ -100,7 +100,7 @@ fn test_run_ws_dial_error() {
 // Resp (close 1000) passes run_resp_failed's W7 rule.
 fn test_run_ws_clean_close() {
     yaml := "name: wsok\nkind: websocket\nurl: ws://x.test/socket\nwebsocket:\n  message: hi\n"
-    st := FakeStream{ws_res: fake_ws_result(0, 1000, false), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: fake_ws_result(0, 1000, false), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "wsok.posting.yaml", st)
     testing.expect(rep.code == 0, "clean close passes: " + rep.err)
     testing.expect(find(rep.lines[0], "PASSED wsok.posting.yaml: 1000") == 0, "pass line: " + rep.lines[0])
@@ -111,7 +111,7 @@ fn test_run_ws_clean_close() {
 // the arrived-messages-keep contract (run_ws's second select).
 fn test_run_ws_cancel_grace() {
     yaml := "name: wscancel\nkind: websocket\nurl: ws://x.test/socket\noptions:\n  timeout: 0.05\n"
-    st := FakeStream{ws_res: fake_ws_result(300, 1006, false), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: fake_ws_result(300, 1006, false), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "wscancel.posting.yaml", st)
     testing.expect(rep.code == 1, "abnormal close fails")
     testing.expect(find(rep.lines[0], "FAILED wscancel.posting.yaml: 1006") == 0, "grace-delivered status: " + rep.lines[0])
@@ -121,17 +121,17 @@ fn test_run_ws_cancel_grace() {
 // run_ws reports the missing terminal Resp.
 fn test_run_ws_worker_silent() {
     yaml := "name: wssilent\nkind: websocket\nurl: ws://x.test/socket\noptions:\n  timeout: 0.05\n"
-    st := FakeStream{ws_res: fake_ws_result(0, 0, true), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: fake_ws_result(0, 0, true), ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "wssilent.posting.yaml", st)
     testing.expect(rep.code == 1, "silent worker fails")
-    testing.expect(find(rep.lines[0], "FAILED wssilent.posting.yaml: websocket: worker exited without a response") == 0, "grace expiry: " + rep.lines[0])
+    testing.expect(find(rep.lines[0], "FAILED wssilent.posting.yaml: websocket: cancel grace elapsed without a terminal response") == 0, "grace expiry: " + rep.lines[0])
 }
 
 // grpc send failure — the shape a reflection/dial failure surfaces
 // as (send_grpc errors before Begin land verbatim on the report).
 fn test_run_grpc_send_error() {
     yaml := "name: grpcref\nkind: grpc\nurl: grpc://x.test:50051\ngrpc:\n  method: test.Service/Call\n"
-    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: "grpc: reflection dial: dial tcp: connection refused"}
+    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: "grpc: reflection dial: dial tcp: connection refused"}
     rep := stream_run(yaml, "grpcref.posting.yaml", st)
     testing.expect(rep.code == 1, "grpc failure fails the run")
     testing.expect(find(rep.lines[0], "FAILED grpcref.posting.yaml: grpc: reflection dial") == 0, "err text: " + rep.lines[0])
@@ -141,7 +141,7 @@ fn test_run_grpc_send_error() {
 // run_resp_failed's grpc rule.
 fn test_run_grpc_ok() {
     yaml := "name: grpcok\nkind: grpc\nurl: grpc://x.test:50051\ngrpc:\n  method: test.Service/Call\n"
-    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 200, reason: "OK", headers: nil, body: nil, elapsed_ms: 3.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}, grpc_err: ""}
+    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 200, reason: "OK", headers: nil, body: nil, elapsed_ms: 3.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "grpcok.posting.yaml", st)
     testing.expect(rep.code == 0, "grpc OK passes: " + rep.err)
     testing.expect(find(rep.lines[0], "PASSED grpcok.posting.yaml: 200 OK") == 0, "pass line: " + rep.lines[0])
@@ -151,7 +151,7 @@ fn test_run_grpc_ok() {
 // (upstream runRequest's Code+Text shape via resp.reason).
 fn test_run_grpc_status_error() {
     yaml := "name: grpcstat\nkind: grpc\nurl: grpc://x.test:50051\ngrpc:\n  method: test.Service/Call\n"
-    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 200, reason: "NOT_FOUND", headers: nil, body: nil, elapsed_ms: 3.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 5}, grpc_err: ""}
+    st := FakeStream{ws_res: websocket.StreamOpenResult{handle: nil, header: "", protocol: ""}, ws_err: "", ws_header: "", grpc_resp: model.Resp{status: 200, reason: "NOT_FOUND", headers: nil, body: nil, elapsed_ms: 3.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 5, challenge: nil}, grpc_err: ""}
     rep := stream_run(yaml, "grpcstat.posting.yaml", st)
     testing.expect(rep.code == 1, "grpc status error fails")
     testing.expect(find(rep.lines[0], "FAILED grpcstat.posting.yaml: 200 NOT_FOUND") == 0, "status text: " + rep.lines[0])

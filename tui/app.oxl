@@ -69,6 +69,7 @@ fn new_app() -> own App {
     a.stream_kind = 0
     a.proto_sel = 0
     a.grpcurl_text = ""
+    a.curlx_text = ""
     a.resp_title = "response"
     a.resp_class = -1
     a.env = nil
@@ -377,6 +378,12 @@ fn push_modal(a: mut App, m: int) {
     }
     if m == MCurl {
         a.curl_in = new_line_edit("")
+    }
+    if m == MSearch {
+        a.resp_search = new_line_edit(a.resp_view.search)
+    }
+    if m == MBodyCT {
+        a.ct_sel = a.body_ct
     }
     if m == MSaveResp {
         a.sresp_in = new_line_edit(sresp_default(a))
@@ -1010,6 +1017,16 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("end", "mline-end"))
         return bs
     }
+    if m == MSearch {
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("enter", "tvsearch-commit"))
+        bs = push(bs, bind("backspace", "mline-backspace"))
+        bs = push(bs, bind("left", "mline-left"))
+        bs = push(bs, bind("right", "mline-right"))
+        bs = push(bs, bind("home", "mline-home"))
+        bs = push(bs, bind("end", "mline-end"))
+        return bs
+    }
     if m == MGrpcurl {
         // read-only export dialog — upstream copies to clipboard; no
         // clipboard API in std, so the text is shown for manual copy.
@@ -1020,7 +1037,35 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("k", "gurl-up"))
         bs = push(bs, bind("j", "gurl-down"))
         bs = push(bs, bind("pgup", "gurl-pgup"))
-        bs = push(bs, bind("pgdn", "gurl-pgdn"))
+        bs = push(bs, bind("pgdown", "gurl-pgdn"))
+        bs = push(bs, bind("left", "gurl-left"))
+        bs = push(bs, bind("right", "gurl-right"))
+        bs = push(bs, bind("h", "gurl-left"))
+        bs = push(bs, bind("l", "gurl-right"))
+        return bs
+    }
+    if m == MBodyCT {
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("up", "ct-up"))
+        bs = push(bs, bind("down", "ct-down"))
+        bs = push(bs, bind("k", "ct-up"))
+        bs = push(bs, bind("j", "ct-down"))
+        bs = push(bs, bind("enter", "ct-pick"))
+        return bs
+    }
+    if m == MCurlX {
+        bs = push(bs, bind("escape", "modal-close"))
+        bs = push(bs, bind("enter", "modal-close"))
+        bs = push(bs, bind("up", "cxurl-up"))
+        bs = push(bs, bind("down", "cxurl-down"))
+        bs = push(bs, bind("k", "cxurl-up"))
+        bs = push(bs, bind("j", "cxurl-down"))
+        bs = push(bs, bind("pgup", "cxurl-pgup"))
+        bs = push(bs, bind("pgdown", "cxurl-pgdn"))
+        bs = push(bs, bind("left", "cxurl-left"))
+        bs = push(bs, bind("right", "cxurl-right"))
+        bs = push(bs, bind("h", "cxurl-left"))
+        bs = push(bs, bind("l", "cxurl-right"))
         return bs
     }
     return bs
@@ -1178,6 +1223,12 @@ fn fixed_action(a: mut App, act: str) -> int {
         }
         // an open stream consumes escape first (G5 cancel / W4 close)
         if stream_escape(a) {
+            return ENone
+        }
+        // response-pane escape clears a committed body search — the
+        // sidebar's two-level pattern (corpus §4.14).
+        if (a.focus == FRespPane || a.focus == FRespTabs) && (len(a.resp_view.search_hits) > 0 || len(a.resp_view.search) > 0) {
+            a.resp_view.do_search("")
             return ENone
         }
         if a.focus == FSidebar {
@@ -1528,6 +1579,10 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         pin_tab(a)
     } else if act == "export-grpcurl" {
         grpcurl_export(a)
+    } else if act == "export-curl" {
+        curl_export(a)
+    } else if act == "body-ct" {
+        push_modal(a, MBodyCT)
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -1587,7 +1642,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
     } else if act == "tv-half-down" {
         a.resp_view.move(0, 5, false)
     } else if act == "tv-search" {
-        a.degrade("response search input — lands S10 with responses")
+        push_modal(a, MSearch)
     } else if act == "tv-search-next" {
         a.resp_view.search_next(1)
     } else if act == "tv-search-prev" {
@@ -2396,7 +2451,7 @@ fn gql_text_move(a: mut App, dx: int, dy: int) {
 // --- modal actions ---
 
 fn modal_wants_text(a: ref App, m: int) -> bool {
-    if m == MCurl || m == MSaveResp || m == MVarEdit {
+    if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         return true
     }
     if m == MPalette || m == MSaveReq {
@@ -2412,7 +2467,7 @@ fn modal_wants_text(a: ref App, m: int) -> bool {
 }
 
 fn modal_text_char(a: mut App, m: int, ch: str) {
-    if m == MCurl || m == MSaveResp || m == MVarEdit {
+    if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         mline_char(a, m, ch)
         return
     }
@@ -2504,6 +2559,9 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     if m == MMethodMenu {
         return method_action(a, act)
     }
+    if m == MBodyCT {
+        return ct_action(a, act)
+    }
     if m == MPalette {
         return palette_action(a, act)
     }
@@ -2576,6 +2634,34 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         return ENone
     }
+    if m == MSearch {
+        if act == "tvsearch-commit" {
+            a.resp_view.do_search(a.resp_search.text)
+            // land on the first hit at/after the cursor (vim semantics),
+            // not blindly on hits[0]; wrap when none follows.
+            si := -1
+            i := 0
+            for i < len(a.resp_view.search_hits) {
+                if a.resp_view.search_hits[i] >= a.resp_view.cy {
+                    si = i
+                    break
+                }
+                i = i + 1
+            }
+            if si < 0 && len(a.resp_view.search_hits) > 0 {
+                si = 0
+            }
+            if si >= 0 {
+                a.resp_view.search_idx = si
+                a.resp_view.cy = a.resp_view.search_hits[si]
+                a.resp_view.clamp()
+            }
+            pop_modal(a)
+        } else {
+            mline_action(a, m, act)
+        }
+        return ENone
+    }
     if m == MHelp {
         if act == "tv-up" {
             a.resp_view.move(0, -1, false)
@@ -2598,8 +2684,16 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
             a.grpcurl_top = a.grpcurl_top - 10
         } else if act == "gurl-pgdn" {
             a.grpcurl_top = a.grpcurl_top + 10
+        } else if act == "gurl-left" {
+            a.grpcurl_off = a.grpcurl_off - 4
+        } else if act == "gurl-right" {
+            a.grpcurl_off = a.grpcurl_off + 4
         }
-        mt := n - 10
+        vh := a.grpcurl_vis
+        if vh <= 0 {
+            vh = 10
+        }
+        mt := n - vh
         if mt < 0 {
             mt = 0
         }
@@ -2608,6 +2702,43 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
         }
         if a.grpcurl_top > mt {
             a.grpcurl_top = mt
+        }
+        if a.grpcurl_off < 0 {
+            a.grpcurl_off = 0
+        }
+        return ENone
+    }
+    if m == MCurlX {
+        n := count_lines(a.curlx_text)
+        if act == "cxurl-up" {
+            a.curlx_top = a.curlx_top - 1
+        } else if act == "cxurl-down" {
+            a.curlx_top = a.curlx_top + 1
+        } else if act == "cxurl-pgup" {
+            a.curlx_top = a.curlx_top - 10
+        } else if act == "cxurl-pgdn" {
+            a.curlx_top = a.curlx_top + 10
+        } else if act == "cxurl-left" {
+            a.curlx_off = a.curlx_off - 4
+        } else if act == "cxurl-right" {
+            a.curlx_off = a.curlx_off + 4
+        }
+        vh := a.curlx_vis
+        if vh <= 0 {
+            vh = 10
+        }
+        mt := n - vh
+        if mt < 0 {
+            mt = 0
+        }
+        if a.curlx_top < 0 {
+            a.curlx_top = 0
+        }
+        if a.curlx_top > mt {
+            a.curlx_top = mt
+        }
+        if a.curlx_off < 0 {
+            a.curlx_off = 0
         }
         return ENone
     }
@@ -2785,8 +2916,9 @@ fn palette_items() -> []PItem {
     t = push(t, PItem{name: "gRPC stream open/end", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Disconnect WebSocket", action: "stream", degrade: ""})
     t = push(t, PItem{name: "Import curl command…", action: "import-curl", degrade: ""})
+    t = push(t, PItem{name: "Body content type…", action: "body-ct", degrade: ""})
     t = push(t, PItem{name: "Import curl from clipboard", action: "", degrade: "no clipboard API in std"})
-    t = push(t, PItem{name: "Export as curl", action: "", degrade: "export lands S10"})
+    t = push(t, PItem{name: "Export as curl", action: "export-curl", degrade: ""})
     t = push(t, PItem{name: "Export as grpcurl", action: "export-grpcurl", degrade: ""})
     t = push(t, PItem{name: "Export as YAML", action: "", degrade: "no clipboard API in std"})
     t = push(t, PItem{name: "Toggle collection sidebar", action: "toggle-collection", degrade: ""})
@@ -2895,6 +3027,22 @@ fn run_named_action(a: mut App, act: str) -> int {
     }
     if act == "import-curl" {
         push_modal(a, MCurl)
+        return ENone
+    }
+    if act == "export-curl" {
+        curl_export(a)
+        return ENone
+    }
+    if act == "export-grpcurl" {
+        grpcurl_export(a)
+        return ENone
+    }
+    if act == "body-ct" {
+        if a.kind == KHttp {
+            push_modal(a, MBodyCT)
+        } else {
+            a.toast(0, "Body content type applies to HTTP requests")
+        }
         return ENone
     }
     if act == "save-response" {
@@ -3117,4 +3265,35 @@ fn feed_text(a: mut App, s: str) {
         dispatch(a, ev)
         i = i + gl
     }
+}
+
+// ct_names is the corpus §4.7 raw-body content-type selector's fixed
+// four-slot list; indices mirror body_ct (0 json 1 text 2 xml 3 html).
+fn ct_names() -> []str {
+    t := mkslice(str, 0)
+    t = push(t, "JSON")
+    t = push(t, "Text")
+    t = push(t, "XML")
+    t = push(t, "HTML")
+    return t
+}
+
+fn ct_action(a: mut App, act: str) -> int {
+    if act == "ct-up" {
+        a.ct_sel = a.ct_sel - 1
+        if a.ct_sel < 0 {
+            a.ct_sel = 3
+        }
+        return ENone
+    }
+    if act == "ct-down" {
+        a.ct_sel = (a.ct_sel + 1) - ((a.ct_sel + 1) / 4) * 4
+        return ENone
+    }
+    if act == "ct-pick" {
+        a.body_ct = a.ct_sel
+        pin_tab(a)
+        pop_modal(a)
+    }
+    return ENone
 }

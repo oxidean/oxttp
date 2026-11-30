@@ -1382,7 +1382,7 @@ fn run_exec_t(o: ref RunOpts, t: http.Transport, st: StreamTransport) -> own Run
             ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
             sp.req.headers = ohs
         }
-        [resp, se] = run_send_t(n.req.kind, sp.req, n.req, es, coll_dir, t, st)
+        [resp, se] = run_send_t(n.req.kind, sp.req, n.req, es, coll_dir, t, sp.digest, st)
         rts := time.unix_ms()
         if se != nil {
             msg := errors.msg(se)
@@ -1709,7 +1709,7 @@ fn (r RealStreamTransport) grpc_send(o: ref grpc.GRPCSend) -> [model.Resp, err] 
 // gRPC sends all messages then reads to end-of-stream; WebSocket
 // connects, sends the draft when non-empty, then reads until close
 // or the request timeout — the worker's bounded close handles both.
-fn run_send_t(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport, st: StreamTransport) -> [model.Resp, err] {
+fn run_send_t(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport, digest: ref collection.PBasic, st: StreamTransport) -> [model.Resp, err] {
     if kind == "websocket" {
         return run_ws_t(req, preq, es, st)
     }
@@ -1738,14 +1738,14 @@ fn run_send_t(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: 
         o := new(grpc.GRPCSend{url: req.url, req: req_clone(req), method: meth, message: msg, authority: auth, proto_files: pfiles, proto_paths: ppaths, root: coll_dir, interactive: false})
         return st.grpc_send(o)
     }
-    return t.send(req)
+    return collection.send_authed(t, req, digest)
 }
 
 // run_ws_t is the headless WebSocket exchange: open, send the draft
 // when non-empty, bounded close, read until the terminal response or
 // the request timeout (cancel on timeout — arrived messages keep).
 fn run_ws_t(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, st: StreamTransport) -> [model.Resp, err] {
-    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
+    bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}
     [u, pe] = websocket.ParseWsUrl(req.url)
     if pe != nil {
         return bad, pe
@@ -1756,7 +1756,7 @@ fn run_ws_t(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSe
         if len(r.header) > 0 {
             // W8: a rejected upgrade renders the HTTP-flavored head.
             hs := websocket.ParseHeadStatus(r.header)
-            return model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(r.header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errors.msg(e), trailers: nil, grpc_code: 0}, nil
+            return model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(r.header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errors.msg(e), trailers: nil, grpc_code: 0, challenge: nil}, nil
         }
         return bad, e
     }
@@ -1809,7 +1809,8 @@ fn run_ws_t(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSe
         }
     }
     if !got {
-        // cancelled — the worker still delivers its terminal Resp.
+        // cancelled — the worker still delivers its terminal Resp,
+        // bounded by a fixed grace so a wedged worker can't hang run.
         select {
             rr2 := recv(rch) => {
                 if rr2 != nil {
@@ -1821,9 +1822,9 @@ fn run_ws_t(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSe
         }
     }
     if !got {
-        return bad, errors.new("websocket: worker exited without a response")
+        return bad, errors.new("websocket: cancel grace elapsed without a terminal response")
     }
-    return model.Resp{status: out.status, reason: out.reason, headers: out.headers, body: out.body, elapsed_ms: out.elapsed_ms, remote: out.remote, version: out.version, req_head: out.req_head, hops: out.hops, trace: out.trace, tls_ver: out.tls_ver, events: out.events, stream_error: out.stream_error, trailers: out.trailers, grpc_code: out.grpc_code}, nil
+    return model.Resp{status: out.status, reason: out.reason, headers: out.headers, body: out.body, elapsed_ms: out.elapsed_ms, remote: out.remote, version: out.version, req_head: out.req_head, hops: out.hops, trace: out.trace, tls_ver: out.tls_ver, events: out.events, stream_error: out.stream_error, trailers: out.trailers, grpc_code: out.grpc_code, challenge: out.challenge}, nil
 }
 
 fn events_json(evs: own []model.StreamEvent) -> str {

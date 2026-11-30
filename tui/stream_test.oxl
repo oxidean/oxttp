@@ -202,7 +202,7 @@ fn test_drain_stream_installs_grpc() {
     // install replaces the live-drained pane copy with it.
     evs := mkslice(model.StreamEvent, 0)
     evs = push(evs, model.StreamEvent{at_ms: 10, kind: 1, title: "pkg.Svc/Call", body: "resp" as []byte, content_type: "application/json", event: "", id: ""})
-    send(h.resp_ch, new(model.Resp{status: 0, reason: "OK", headers: nil, body: nil, elapsed_ms: 5.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: tl, grpc_code: 0}))
+    send(h.resp_ch, new(model.Resp{status: 0, reason: "OK", headers: nil, body: nil, elapsed_ms: 5.0, remote: "", version: "2.0", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: tl, grpc_code: 0, challenge: nil}))
     a.stream = h
     changed := drain_stream(a)
     testing.expect(changed, "drain reports pane change")
@@ -223,7 +223,7 @@ fn test_drain_stream_installs_ws() {
     sset(h.code, 1000)
     evs := mkslice(model.StreamEvent, 0)
     evs = push(evs, model.StreamEvent{at_ms: 1, kind: 2, title: "WebSocket disconnected: 1000", body: nil, content_type: "", event: "", id: ""})
-    send(h.resp_ch, new(model.Resp{status: 1000, reason: "", headers: nil, body: nil, elapsed_ms: 1.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: nil, grpc_code: 0}))
+    send(h.resp_ch, new(model.Resp{status: 1000, reason: "", headers: nil, body: nil, elapsed_ms: 1.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: new(evs), stream_error: "", trailers: nil, grpc_code: 0, challenge: nil}))
     a.stream = h
     drain_stream(a)
     testing.expect_streq(a.resp_title, "response · 1000", "ws title carries close code")

@@ -1381,6 +1381,7 @@ fn begin_send_preq(a: mut App) -> int {
     }
     a.pending = sp.req
     a.pending_oauth = sp.oauth
+    a.pending_digest = sp.digest
     if sp.oauth != nil {
         // main.oxl paints one Sending frame before exec_send blocks. Seed the
         // Auth status here so a browser-required wait is visible in that frame;
@@ -1389,6 +1390,8 @@ fn begin_send_preq(a: mut App) -> int {
         a.oauth_status = "authorizing OAuth… browser authorization may wait up to three minutes"
     }
     if !fold_ssl(a) {
+        a.pending_oauth = nil
+        a.pending_digest = nil
         return ENone
     }
     if len(a.pending_name) == 0 {
@@ -1470,12 +1473,15 @@ fn exec_send_t(a: mut App, t: http.Transport) {
         oe := oauth_preflight(a, t)
         if len(oe) > 0 {
             a.pending = nil
+            a.pending_oauth = nil
+            a.pending_digest = nil
             send_failed(a, oe)
             return
         }
     }
-    [resp, e] = t.send(a.pending)
+    [resp, e] = collection.send_authed(t, a.pending, a.pending_digest)
     a.pending = nil
+    a.pending_digest = nil
     if e != nil {
         send_failed(a, errors.msg(e))
         return
@@ -1568,6 +1574,8 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         }
     }
     a.resp_view = new_text_view(text)
+    // header/cookie/trailer rows render in received order — the
+    // corpus (§4.14 tables, §7.1) pins no sort.
     hs := mkslice(str, 0)
     i = 0
     for i < len(resp.headers) {
@@ -1578,6 +1586,19 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     attach := true
     if a.pending_preq != nil && a.pending_preq.options != nil {
         attach = a.pending_preq.options.attach_cookies
+    }
+    // digest-challenge exchange (401) may carry Set-Cookie — jar it
+    // under the challenged origin BEFORE the retry's own pairs so a
+    // newer same-named cookie still replaces it.
+    if attach && resp.challenge != nil && len(resp.challenge.url) > 0 {
+        corg := url_origin(resp.challenge.url)
+        ci2 := 0
+        for ci2 < len(resp.challenge.headers) {
+            if ascii_eq(resp.challenge.headers[ci2].name, "set-cookie") {
+                jar_set(a, corg, cookie_nv(resp.challenge.headers[ci2].value))
+            }
+            ci2 = ci2 + 1
+        }
     }
     cks := mkslice(str, 0)
     i = 0

@@ -422,7 +422,7 @@ fn drain_stream(a: mut App) -> bool {
 // render as a synchronous response plus kind-specific status text:
 // gRPC status by name (G8), WebSocket close code/reason (W7).
 fn install_stream_resp(a: mut App, r: own model.Resp) {
-    resp := model.Resp{status: r.status, reason: r.reason, headers: r.headers, body: r.body, elapsed_ms: r.elapsed_ms, remote: r.remote, version: r.version, req_head: r.req_head, hops: r.hops, trace: r.trace, tls_ver: r.tls_ver, events: r.events, stream_error: r.stream_error, trailers: r.trailers, grpc_code: r.grpc_code}
+    resp := model.Resp{status: r.status, reason: r.reason, headers: r.headers, body: r.body, elapsed_ms: r.elapsed_ms, remote: r.remote, version: r.version, req_head: r.req_head, hops: r.hops, trace: r.trace, tls_ver: r.tls_ver, events: r.events, stream_error: r.stream_error, trailers: r.trailers, grpc_code: r.grpc_code, challenge: r.challenge}
     install_resp(a, resp, a.url.text)
     if a.stream_kind == KGrpc {
         // reason carries the status name (OK/NOT_FOUND); status is the
@@ -452,8 +452,9 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
         }
         return
     }
-    // WebSocket — W7: the status line is the close code/reason.
-    code := sget(a.stream.code)
+    // WebSocket — W7: the status line is the close code/reason,
+    // already carried on the terminal Resp — no shared-cell re-read.
+    code := resp.status
     reason := ""
     if len(resp.events) > 0 {
         t := resp.events[len(resp.events) - 1].title
@@ -486,7 +487,7 @@ fn install_stream_resp(a: mut App, r: own model.Resp) {
 // HTTP-flavored response — status + headers + the captured head (W8).
 fn install_ws_reject(a: mut App, header: str, errmsg: str) {
     hs := websocket.ParseHeadStatus(header)
-    resp := model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errmsg, trailers: nil, grpc_code: 0}
+    resp := model.Resp{status: hs.code, reason: hs.reason, headers: websocket.ParseHeadHeaders(header), body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: errmsg, trailers: nil, grpc_code: 0, challenge: nil}
     install_resp(a, resp, a.url.text)
 }
 
@@ -535,6 +536,7 @@ fn grpcurl_export(a: mut App) {
     r := grpc.Export(pr.url, meth, msg, auth, hdrs, timeout, verify, a.ssl_ca, a.ssl_cert, a.ssl_key, pfiles, ppaths, a.coll_dir)
     a.grpcurl_text = r.text
     a.grpcurl_top = 0
+    a.grpcurl_off = 0
     if r.unix {
         a.grpcurl_text = a.grpcurl_text + "\n\n(note: oxttp can't dial unix sockets — the command still works for grpcurl)"
     }
