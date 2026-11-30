@@ -1070,7 +1070,14 @@ fn dir_name(p: str) -> str {
 // run.go), file → single .posting.yaml. Returns rel-path-sorted
 // node indexes via an owned copy list (CollNodes can't be copied
 // out of the scan struct, so callers re-derive per node).
+// run_exec is the production entry — http rides t, streams ride the
+// real dials. run_exec_t is the test-seam form (issue #34): the same
+// shape exec_send_t uses for the interactive send path.
 fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
+    return run_exec_t(o, t, RealStreamTransport{})
+}
+
+fn run_exec_t(o: ref RunOpts, t: http.Transport, st: StreamTransport) -> own RunRep {
     rep := new(RunRep)
     rep.code = 0
     rep.lines = nil
@@ -1375,7 +1382,7 @@ fn run_exec(o: ref RunOpts, t: http.Transport) -> own RunRep {
             ohs = push(ohs, model.Header{name: "Authorization", value: "Bearer " + ar.bearer})
             sp.req.headers = ohs
         }
-        [resp, se] = run_send(n.req.kind, sp.req, n.req, es, coll_dir, t)
+        [resp, se] = run_send_t(n.req.kind, sp.req, n.req, es, coll_dir, t, st)
         rts := time.unix_ms()
         if se != nil {
             msg := errors.msg(se)
@@ -1677,13 +1684,34 @@ fn req_clone(req: ref model.Req) -> own model.Req {
     return new(model.Req{method: req.method, url: req.url, headers: req.headers, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
 }
 
-// run_send routes the planned request by kind (WI-0021 P8, spec R2):
+// StreamTransport is the run-mode stream seam (issue #34) — the
+// ws/grpc counterpart of the http.Transport port run_exec already
+// injects, the same shape exec_send_t uses on the interactive path.
+// RealStreamTransport{} is the production dial; tests substitute a
+// fake so the headless grpc/ws error paths run without sockets.
+interface StreamTransport {
+    ws_open(u: websocket.WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [websocket.StreamOpenResult, err],
+    grpc_send(o: ref grpc.GRPCSend) -> [model.Resp, err],
+}
+
+// RealStreamTransport dials the live ws/grpc transports.
+struct RealStreamTransport { }
+
+fn (r RealStreamTransport) ws_open(u: websocket.WsUrl, req: ref model.Req, extra: str, subs: []str, timeout_ms: int, max_frame: int, max_message: int) -> [websocket.StreamOpenResult, err] {
+    return websocket.StreamOpen(u, req, extra, subs, timeout_ms, max_frame, max_message)
+}
+
+fn (r RealStreamTransport) grpc_send(o: ref grpc.GRPCSend) -> [model.Resp, err] {
+    return grpc.send_grpc(o, nil)
+}
+
+// run_send_t routes the planned request by kind (WI-0021 P8, spec R2):
 // gRPC sends all messages then reads to end-of-stream; WebSocket
 // connects, sends the draft when non-empty, then reads until close
 // or the request timeout — the worker's bounded close handles both.
-fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport) -> [model.Resp, err] {
+fn run_send_t(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, coll_dir: str, t: http.Transport, st: StreamTransport) -> [model.Resp, err] {
     if kind == "websocket" {
-        return run_ws(req, preq, es)
+        return run_ws_t(req, preq, es, st)
     }
     if kind == "grpc" {
         msg := ""
@@ -1708,22 +1736,22 @@ fn run_send(kind: str, req: ref model.Req, preq: ref collection.PRequest, es: re
             }
         }
         o := new(grpc.GRPCSend{url: req.url, req: req_clone(req), method: meth, message: msg, authority: auth, proto_files: pfiles, proto_paths: ppaths, root: coll_dir, interactive: false})
-        return grpc.send_grpc(o, nil)
+        return st.grpc_send(o)
     }
     return t.send(req)
 }
 
-// run_ws is the headless WebSocket exchange: open, send the draft
+// run_ws_t is the headless WebSocket exchange: open, send the draft
 // when non-empty, bounded close, read until the terminal response or
 // the request timeout (cancel on timeout — arrived messages keep).
-fn run_ws(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet) -> [model.Resp, err] {
+fn run_ws_t(req: ref model.Req, preq: ref collection.PRequest, es: ref env.EnvSet, st: StreamTransport) -> [model.Resp, err] {
     bad := model.Resp{status: 0, reason: "", headers: nil, body: nil, elapsed_ms: 0.0, remote: "", version: "WebSocket", req_head: "", hops: nil, trace: nil, tls_ver: 0, events: nil, stream_error: "", trailers: nil, grpc_code: 0}
     [u, pe] = websocket.ParseWsUrl(req.url)
     if pe != nil {
         return bad, pe
     }
     wx := ws_extra(req)
-    [r, e] = websocket.StreamOpen(u, req, wx.extra, wx.subs, req.timeout_ms, 0, 0)
+    [r, e] = st.ws_open(u, req, wx.extra, wx.subs, req.timeout_ms, 0, 0)
     if e != nil {
         if len(r.header) > 0 {
             // W8: a rejected upgrade renders the HTTP-flavored head.
