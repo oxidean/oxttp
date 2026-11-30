@@ -381,7 +381,7 @@ fn existing_base(dir: str) -> own BaseOut {
         pos := 0
         lineno := 0
         skipq := 0
-        skipbody := ""
+        skipesc := false
         for pos <= len(text) {
             eol := pos
             for eol < len(text) && byteat(text, eol) != 10 {
@@ -392,10 +392,18 @@ fn existing_base(dir: str) -> own BaseOut {
             lineno = lineno + 1
             if skipq != 0 {
                 // inside a quoted value that ran past its first line:
-                // consume whole lines until the closing quote (or EOF)
-                skipbody = skipbody + "\n" + raw
-                if env.closing_quote(skipbody, skipq) >= 0 {
+                // consume whole lines until the closing quote (or EOF).
+                // Scan only this line — a trailing unescaped backslash
+                // escapes the "\n" joiner, never the next line's first
+                // byte, so escape state carries as a single flag.
+                if skipesc {
+                    skipesc = false
+                }
+                sc := salvage_scan_line(raw, skipq)
+                skipesc = sc == 1
+                if sc == 2 {
                     skipq = 0
+                    skipesc = false
                 }
                 continue
             }
@@ -415,7 +423,7 @@ fn existing_base(dir: str) -> own BaseOut {
                 qo := salvage_quote_open(raw)
                 if qo.quote != 0 {
                     skipq = qo.quote
-                    skipbody = qo.body
+                    skipesc = salvage_trailing_bs_odd(qo.body)
                 }
             }
         }
@@ -482,4 +490,40 @@ fn salvage_quote_open(raw: str) -> own SalvageQuote {
     qo.body = body
     qo.quote = q
     return qo
+}
+
+// salvage_scan_line scans one continuation line for the closing quote,
+// honoring backslash escapes like env.closing_quote. Returns 2 when a
+// closing quote was found, 1 when the line ends with an unescaped
+// backslash (which escapes the "\n" joiner before the next line), 0
+// otherwise.
+fn salvage_scan_line(raw: str, quote: int) -> int {
+    i := 0
+    for i < len(raw) {
+        c := byteat(raw, i)
+        if c == 92 {
+            i = i + 2
+            continue
+        }
+        if c == quote {
+            return 2
+        }
+        i = i + 1
+    }
+    if salvage_trailing_bs_odd(raw) {
+        return 1
+    }
+    return 0
+}
+
+// salvage_trailing_bs_odd reports whether s ends with an odd run of
+// backslashes — an unescaped trailing '\' escapes the following char.
+fn salvage_trailing_bs_odd(s: str) -> bool {
+    n := 0
+    i := len(s)
+    for i > 0 && byteat(s, i - 1) == 92 {
+        n = n + 1
+        i = i - 1
+    }
+    return n % 2 == 1
 }
