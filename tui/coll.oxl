@@ -339,7 +339,7 @@ fn open_into_draft(a: mut App, path: str, preview: bool) {
     if len(t) == 0 {
         t = file_stem(path)
     }
-    d := draft_from_request(r, path)
+    d := draft_from_request(r, path, a.coll_dir)
     // preview-tab rule: a preview open replaces a preview tab in
     // place; anything else pushes (multi-select's later files always
     // land new non-preview tabs, corpus §4.9).
@@ -682,7 +682,7 @@ fn oauth_seed(a: mut App, r: ref collection.PRequest) {
 // editable fields fill the widgets; auth/options/info render into the
 // read-only panes; the decoded request itself stays on the draft so
 // sends and saves can carry the non-widget fields through.
-fn draft_from_request(r: own collection.PRequest, path: str) -> RDraft {
+fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str) -> RDraft {
     d := new_draft()
     d.url = new_line_edit(r.url)
     d.method = r.method
@@ -729,7 +729,7 @@ fn draft_from_request(r: own collection.PRequest, path: str) -> RDraft {
     } else if r.body != nil && r.body.has_file {
         // WI-0026: minimal path affordance + f5 stat hint.
         d.body_file = new_line_edit(r.body.file)
-        d.file_stat = file_stat_hint(r.body.file)
+        d.file_stat = file_stat_hint(coll_dir, r.body.file)
         d.body_seed = d.body_seed | 4
     }
     if d.kind == KGraphql && r.graphql != nil {
@@ -2232,25 +2232,35 @@ fn size_str(n: int) -> str {
 // std/os 0.26.0 has no stat/size API, so size comes from a chunked
 // read counter (imp_read_bounded shape, fixed 64 KiB buffer — a
 // huge part file can't balloon memory; the wire path already reads
-// the whole file on send).
-fn file_stat_hint(path: str) -> str {
+// the whole file on send). The read stops at STAT_READ_CAP bytes —
+// a special file like /dev/zero has no EOF and would otherwise loop
+// forever on the UI thread. Relative paths resolve against coll_dir,
+// the same base plan_req uses at send time.
+let STAT_READ_CAP = 67108864
+
+fn file_stat_hint(coll_dir: str, path: str) -> str {
     if len(path) == 0 {
         return ""
     }
-    if !os.exists(path) || os.isdir(path) {
+    rp := collection.resolve_rel(coll_dir, path)
+    if !os.exists(rp) || os.isdir(rp) {
         return "missing"
     }
-    [f, fe] = os.open(path)
+    [f, fe] = os.open(rp)
     if fe != nil {
         return "unreadable"
     }
     total := 0
+    capped := false
     bad := false
     buf := mkslice(byte, 65536)
-    for !bad {
+    for !bad && !capped {
         [n, re] = f.read(buf)
         if n > 0 {
             total = total + n
+            if total >= STAT_READ_CAP {
+                capped = true
+            }
         }
         if re != nil {
             if re == io.eof() {
@@ -2265,6 +2275,9 @@ fn file_stat_hint(path: str) -> str {
     ce := f.close()
     if bad || ce != nil {
         return "unreadable"
+    }
+    if capped {
+        return "exists, size≥" + itoa(STAT_READ_CAP) + " bytes"
     }
     return "exists, size=" + itoa(total) + " bytes"
 }
@@ -2377,7 +2390,7 @@ fn hist_open(a: mut App) {
     if len(t) == 0 {
         t = ent.method + " " + ent.url
     }
-    d := draft_from_request(r, "")
+    d := draft_from_request(r, "", a.coll_dir)
     d.resp_view = new_text_view(ent.resp_text)
     d.resp_body = ent.resp_text
     d.resp_hdr_rows = copy_strs(ent.resp_hdr_rows)

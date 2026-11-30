@@ -321,7 +321,12 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.pi_stat = d.pi_stat
     if d.pi_open {
         // spec §4: inspector open state round-trips — the scratch
-        // fields above already carry its cursor/values.
+        // fields above already carry its cursor/values. The modal
+        // stack is replaced, not appended to: restore only runs with
+        // no live modals today, but a stale stack would bury
+        // MPartInsp under another modal and its pop_modal would
+        // dismiss the wrong one.
+        a.modals = mkslice(int, 0)
         a.modals = push(a.modals, MPartInsp)
     }
     a.body = copy_tv(d.body)
@@ -1653,7 +1658,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         // f5 re-stat (spec §2.4): empty path is a no-op; the hint is
         // display-only and never mutates the body.
         if len(a.body_file.text) > 0 {
-            a.file_stat = file_stat_hint(a.body_file.text)
+            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text)
         }
         pin_tab(a)
     } else if act == "file-path-left" {
@@ -2695,7 +2700,7 @@ fn part_inspect_open(a: mut App) {
     a.pi_stat = ""
     if a.pi_tab_file && len(a.pi_path.text) > 0 {
         // initial stat (spec §2.3): missing shows as a hint only.
-        a.pi_stat = file_stat_hint(a.pi_path.text)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
     }
     push_modal(a, MPartInsp)
     pin_tab(a)
@@ -2717,7 +2722,7 @@ fn pi_set_file(a: mut App, on: bool) {
     }
     a.pi_stat = ""
     if on && len(a.pi_path.text) > 0 {
-        a.pi_stat = file_stat_hint(a.pi_path.text)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
     }
 }
 
@@ -2912,7 +2917,7 @@ fn pi_action(a: mut App, act: str) -> int {
         // f5: File tab + non-empty path only — Text tab/empty is a
         // no-op; missing files show "missing" without disabling.
         if a.pi_tab_file && len(a.pi_path.text) > 0 {
-            a.pi_stat = file_stat_hint(a.pi_path.text)
+            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text)
         } else {
             a.pi_stat = ""
         }
