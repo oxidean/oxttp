@@ -364,6 +364,7 @@ struct App {
     img_cells: []ImgCell, // quantized half-block grid; rebuilt per size
     img_cw: int,         // grid width the cache was built for
     img_ch: int,         // grid height the cache was built for
+    img_cb: int,         // compositing background the grid was built under (0 dark, 1 light)
     img_top: int,        // notice-pane scroll offset
     img_vis: int,        // last-rendered notice rows — clamps img_top
     resp_body: str,      // received body text — save-response writes this

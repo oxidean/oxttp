@@ -782,7 +782,7 @@ fn resp_pane_bindings(a: ref App) -> []Binding {
             bs = push(bs, bind("pgup", "img-pgup"))
             bs = push(bs, bind("ctrl+b", "img-pgup"))
             bs = push(bs, bind("pgdown", "img-pgdn"))
-            bs = push(bs, bind("ctrl+d", "img-pgdn"))
+            bs = push(bs, bind("ctrl+d", "img-half-down"))
             bs = push(bs, bind("ctrl+u", "img-half-up"))
             bs = push(bs, bind("home", "img-home"))
             bs = push(bs, bind("g", "img-home"))
