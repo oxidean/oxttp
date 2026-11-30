@@ -310,6 +310,14 @@ struct SugCand {
     insert: str,
 }
 
+// SugLsEnt is one cached directory-listing row: the bare name plus
+// the isdir flag resolved once at listing time (per-frame refreshes
+// must not re-stat — review MED).
+struct SugLsEnt {
+    name: str,
+    dir: bool,
+}
+
 // SugSession is the live suggestion state on App — replaces the
 // url-bar-specific vsug_* triple (ADR-0078).
 struct SugSession {
@@ -322,7 +330,7 @@ struct SugSession {
     visible: int,    // MaxVisible cap for this provider
     cands: []SugCand,
     lst_dir: str,    // file-path provider: dir the cached listing came from
-    lst_names: []str,// file-path provider: cached os.ls output (<=512)
+    lst_ents: []SugLsEnt, // file-path provider: cached os.ls output (<=512)
 }
 
 // SugAnchor is a provider's anchor_ok result: the replace-span start

@@ -1428,6 +1428,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.undo()
             sync_path_kv(a)
+            sug_consider(a, true)
         }
     } else if act == "edit-redo" {
         if kv_editing(a) {
@@ -1435,16 +1436,20 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.redo()
             sync_path_kv(a)
+            sug_consider(a, true)
         }
     } else if act == "edit-del-word" {
         a.url.del_word_back()
         sync_path_kv(a)
+        sug_consider(a, true)
     } else if act == "edit-del-start" {
         a.url.del_to_start()
         sync_path_kv(a)
+        sug_consider(a, true)
     } else if act == "edit-del-end" {
         a.url.del_to_end()
         sync_path_kv(a)
+        sug_consider(a, true)
     } else if act == "url-enter" {
         if is_curl_text(a.url.text) {
             apply_curl(a, a.url.text)
@@ -2106,6 +2111,7 @@ fn kv_cell_undo(a: mut App) {
         a.oauth_kv.edit.undo()
         a.oauth_kv.apply_edit()
     }
+    sug_consider(a, false)
 }
 
 fn kv_cell_redo(a: mut App) {
@@ -2123,6 +2129,7 @@ fn kv_cell_redo(a: mut App) {
         a.oauth_kv.edit.redo()
         a.oauth_kv.apply_edit()
     }
+    sug_consider(a, false)
 }
 
 // edit target resolution for text mutations: a focused KV table owns
@@ -2654,6 +2661,7 @@ fn save_field_move(a: mut App, to: int, shift: bool) {
     } else {
         a.save_desc.move(to, shift)
     }
+    sug_consider(a, false)
 }
 
 fn save_field_cur(a: ref App) -> int {

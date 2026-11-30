@@ -711,11 +711,38 @@ fn sug_cap_entries(xs: []str) -> []str {
     return out
 }
 
-// sug_ls — os.ls truncated to the corpus cap. Missing/unreadable
-// dirs yield an empty slice (rt_lsdir has no error channel — verified
-// spike: empty on error, same as an empty dir).
-fn sug_ls(dir: str) -> []str {
-    return sug_cap_entries(os.ls(dir))
+// sug_name_safe — POSIX filenames may legally carry C0/C1/DEL bytes;
+// rendered raw through sug_paint they would inject escape sequences
+// into the terminal (review MED). Drop such names at listing time.
+fn sug_name_safe(n: str) -> bool {
+    i := 0
+    for i < len(n) {
+        c := byteat(n, i)
+        if c < 32 || c == 127 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// sug_ls — os.ls truncated to the corpus cap, isdir resolved once per
+// entry so per-frame refreshes never re-stat. Names with control bytes
+// are dropped (sug_name_safe). Missing/unreadable dirs yield an empty
+// slice (rt_lsdir has no error channel — verified spike: empty on
+// error, same as an empty dir).
+fn sug_ls(dir: str) -> []SugLsEnt {
+    names := sug_cap_entries(os.ls(dir))
+    out := mkslice(SugLsEnt, 0)
+    i := 0
+    for i < len(names) {
+        n := names[i]
+        if sug_name_safe(n) {
+            out = push(out, SugLsEnt{name: n, dir: os.isdir(dir + n)})
+        }
+        i = i + 1
+    }
+    return out
 }
 
 // sug_cands_filepath — basename prefix matches over the cached
@@ -728,19 +755,18 @@ fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
     out := mkslice(SugCand, 0)
     // dir = field text through the separator before the token
     dir := substr(text, 0, an.start)
-    names := a.sug.lst_names
+    ents := a.sug.lst_ents
     if a.sug.lst_dir != dir {
-        names = sug_ls(dir)
+        ents = sug_ls(dir)
         a.sug.lst_dir = dir
-        a.sug.lst_names = names
+        a.sug.lst_ents = ents
     }
     i := 0
-    for i < len(names) {
-        n := names[i]
+    for i < len(ents) {
+        n := ents[i].name
         if substr(n, 0, len(an.token)) == an.token {
             ins := n
-            full := dir + n
-            if os.isdir(full) {
+            if ents[i].dir {
                 ins = n + "/"
             }
             out = push(out, SugCand{label: n, insert: ins})
@@ -754,7 +780,7 @@ fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
 
 fn sug_close(a: mut App) {
     a.sug = SugSession{on: false, field: SugFNone, aux: 0, provider: SugPNone,
-        anchor: -1, sel: 0, visible: 0, cands: nil, lst_dir: "", lst_names: nil}
+        anchor: -1, sel: 0, visible: 0, cands: nil, lst_dir: "", lst_ents: nil}
 }
 
 // sug_cands dispatches to the owning provider, then drops identity
@@ -880,7 +906,7 @@ fn sug_try_open(a: mut App, allow_env: bool) {
                 a.sug = SugSession{on: true, field: f.field, aux: f.aux,
                     provider: p, anchor: an.start, sel: 0,
                     visible: sug_visible_for(p), cands: cs,
-                    lst_dir: "", lst_names: nil}
+                    lst_dir: "", lst_ents: nil}
                 return
             }
         }
@@ -923,6 +949,11 @@ fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
         return false
     }
     nc := ev.key as term.Key.Named
+    // grammar keys are plain presses only — ctrl/alt chords (e.g.
+    // ctrl+enter) fall through to the widget/modal bindings.
+    if ev.ctrl || ev.alt {
+        return false
+    }
     if nc.code == term.KeyUp || nc.code == term.KeyDown {
         cs := a.sug.cands
         if len(cs) == 0 {

@@ -409,3 +409,85 @@ fn test_sug_sel_clamped_to_visible_window() {
     }
     testing.expect_eq(a.sug.sel, 7, "sel clamped to painted window")
 }
+
+fn test_sug_filepath_dir_insert_gets_slash() {
+    // review T2: a directory candidate's insert gains '/' so accept
+    // descends — pinned against the real fixture listing.
+    sug_mkdir()
+    a := new_app()
+    push_modal(a, MSaveReq)
+    a.save_field = 1
+    a.save_file = new_line_edit(SUG_DIR + "/")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open at dir boundary")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "sub" {
+            found = true
+            testing.expect_streq(a.sug.cands[i].insert, "sub/", "dir insert descends")
+        }
+        i = i + 1
+    }
+    testing.expect(found, "sub dir offered")
+}
+
+fn test_sug_filepath_control_byte_names_dropped() {
+    // review M1: POSIX names may carry C0/DEL bytes that would inject
+    // escapes through sug_paint — the listing filters them out.
+    sug_mkdir()
+    os.writefile_(SUG_DIR + "/\x1b[2Jevil", "x")
+    a := new_app()
+    push_modal(a, MSaveReq)
+    a.save_field = 1
+    a.save_file = new_line_edit(SUG_DIR + "/")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open")
+    i := 0
+    for i < len(a.sug.cands) {
+        testing.expect(byteat(a.sug.cands[i].label, 0) != 27, "no ESC-led label")
+        i = i + 1
+    }
+}
+
+fn test_sug_urlseg_subsequence_match() {
+    // review T3: "ai" is a subsequence (not prefix) of "api" — pins
+    // subseq_match against a regression to prefix-only filtering.
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "http://example.com/ai"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "api" {
+            found = true
+        }
+        i = i + 1
+    }
+    testing.expect(found, "api offered for subsequence ai")
+}
+
+fn test_sug_urlseg_tree_built_from_collection() {
+    // review T1: load_collection must feed parsed request URLs into
+    // a.url_segs — deleting the coll.oxl rebuild loop fails here.
+    scratch_coll()
+    a := app_in(COLL_SCRATCH)
+    a.focus = FUrl
+    a.url.text = "http://localhost:9/us"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "segment session from collection urls")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "users" {
+            found = true
+        }
+        i = i + 1
+    }
+    testing.expect(found, "users segment offered")
+}
