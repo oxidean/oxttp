@@ -87,7 +87,7 @@ fn test_dotenv_template_literal_dollar_and_reference() {
     sq := chr(39)
     q := chr(34)
     src := "LIT=" + sq + "${HOST}" + sq + "\nREF=" + q + "${HOST}/x" + q + "\n"
-    [p, e] = parse_dotenv_templates(src)
+    [p, e] = parse_dotenv_templates(src, 1)
     testing.expect(e == nil, "template parse")
     testing.expect_eq(len(p.vars), 2, "two template vars")
     if len(p.vars) == 2 {
