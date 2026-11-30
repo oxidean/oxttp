@@ -42,7 +42,7 @@ Updated: 2026-11-29 · pin oxl 0.26.0
 | §1/§8.3 remote | `oxl-blocked` | ADR-0066: flag grammar + `skill` + `list` surfaces work; UDS transport degrades — [oxidean/oxl#236](https://github.com/oxidean/oxl/issues/236), tracking [oxttp#36](https://github.com/oxidean/oxttp/issues/36) |
 | §2 Config 40 keys | `done` | WI-0015 S11: 40 leaf fields env-layered; honest degrades `watch_*`, `use_host_environment` ([oxidean/oxl#238](https://github.com/oxidean/oxl/issues/238)), `remote_control` |
 | §3 Keymap ~114 | `done` | S9: 164 bound actions / 277 rows, layered dispatch; degrades toasted |
-| §4 Screens / panels | `partial` | S9/S10 shell+panes+modals deep-implemented; residuals: image preview, JSON tree, multipart/form editors, autocompletion — [oxttp#30](https://github.com/oxidean/oxttp/issues/30); ctrl+z suspend — [oxttp#31](https://github.com/oxidean/oxttp/issues/31) |
+| §4 Screens / panels | `partial` | S9/S10 shell+panes+modals deep-implemented; residuals: image preview, multipart/form editors, autocompletion — [oxttp#30](https://github.com/oxidean/oxttp/issues/30); ctrl+z suspend — [oxttp#31](https://github.com/oxidean/oxttp/issues/31); JSON tree landed WI-0024 (capture JSONPath subset; copy actions degrade — no clipboard API) |
 | §4.7 body content-type selector | `done` | WI-0023: JSON/Text/XML/HTML menu on raw-body editor; sets `a.body_ct` + outgoing Content-Type |
 | §4.9 sidebar open/preview styling | `done` | WI-0023: focused-open bold, other opens dotted, preview italic |
 | §4.14 response body search | `done` | WI-0023: `ctrl+f`/`/` input, Enter commits, `n`/`N` wrap, escape clears |
