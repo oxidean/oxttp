@@ -753,4 +753,12 @@ fn test_marshal_redacted_braced_and_transitive_vars() {
     testing.expect(find(red2, "password: $A") >= 0, "alias ref kept")
     testing.expect(find(red2, "transitive-cred") < 0, "transitive secret value omitted")
     testing.expect(find(red2, "A:") < 0 && find(red2, "B:") < 0, "alias chain vars omitted")
+    // empty braced name: substitute resolves ${} against a variable
+    // literally named "" — redaction must drop that definition too.
+    src3 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    \"\": empty-cred\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: ${}\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "empty-name fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "empty-name redacted marshal")
+    testing.expect(find(red3, "empty-cred") < 0, "empty-name secret value omitted")
 }

@@ -1202,9 +1202,9 @@ fn cred_ref_names(s: str) -> []str {
                 continue
             }
             name := substr(s, i + 2, i + 2 + close)
-            if len(name) > 0 {
-                names = push(names, name)
-            }
+            // env.substitute lookups even the empty name (${}) — keep
+            // parity so an empty-named variable can't bypass redaction.
+            names = push(names, name)
             i = i + 2 + close + 1
             continue
         }
