@@ -1384,8 +1384,26 @@ fn url_cred_refs(names: []str, u: str) -> []str {
         eq := find(pair, "=")
         if eq > 0 && secret_var_name(substr(pair, 0, eq)) {
             names = collect_var_names(names, substr(pair, eq + 1, len(pair)))
-        } else if eq > 0 && urlish(substr(pair, eq + 1, len(pair))) {
-            names = url_cred_refs(names, substr(pair, eq + 1, len(pair)))
+        } else if eq > 0 {
+            v := substr(pair, eq + 1, len(pair))
+            if urlish(v) {
+                names = url_cred_refs(names, v)
+            } else {
+                // scheme-less userinfo inside a query value
+                // (?next=$U:$P@h) — collect refs before the last '@'
+                // so backing literals still drop from variable_scope.
+                ai := -1
+                k := 0
+                for k < len(v) {
+                    if byteat(v, k) == 64 {
+                        ai = k
+                    }
+                    k = k + 1
+                }
+                if ai > 0 {
+                    names = collect_var_names(names, substr(v, 0, ai))
+                }
+            }
         }
         i = j + 1
     }
@@ -1478,6 +1496,17 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         }
         if r.auth.oauth2 != nil {
             names = collect_var_names(names, r.auth.oauth2.client_secret)
+            // endpoint URLs carry userinfo/query secrets too — their
+            // $-refs root the same dependency walk as r.url's.
+            if len(r.auth.oauth2.authorization_url) > 0 {
+                names = url_cred_refs(names, r.auth.oauth2.authorization_url)
+            }
+            if len(r.auth.oauth2.token_url) > 0 {
+                names = url_cred_refs(names, r.auth.oauth2.token_url)
+            }
+            if len(r.auth.oauth2.redirect_uri) > 0 {
+                names = url_cred_refs(names, r.auth.oauth2.redirect_uri)
+            }
         }
     }
     // credential surfaces outside the auth block root the same

@@ -927,3 +927,28 @@ fn test_marshal_redacted_multipart_and_heuristic_names() {
     testing.expect(find(red, "value: $JWT_VAR") >= 0, "multipart var template kept")
     testing.expect(find(red, "content") >= 0, "plain part kept")
 }
+
+fn test_marshal_redacted_oauth_url_dep_walk() {
+    // $-refs inside oauth2 endpoint URLs root the dependency walk like
+    // r.url's — backing literals must not survive in variable_scope.
+    src := "name: N\nurl: https://api.example.test/x\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://$UT:$PT@issuer.example.test/token\n    client_id: cid\n    client_secret: $CS\nvariable_scope:\n  variables:\n    UT: user-lit\n    PT: pass-lit\n    CS: cs-lit\n    SAFE: keepme\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "user-lit") < 0, "token_url user dep dropped: " + red)
+    testing.expect(find(red, "pass-lit") < 0, "token_url pass dep dropped")
+    testing.expect(find(red, "cs-lit") < 0, "client_secret dep dropped")
+    testing.expect(find(red, "$UT:$PT@") >= 0, "token_url template kept")
+    testing.expect(find(red, "SAFE: keepme") >= 0, "unrelated var kept")
+    // scheme-less userinfo inside a query value: the template survives
+    // masking (documented residual) but its $-refs still root the walk.
+    src2 := "name: N\nurl: https://api.example.test/x?next=$U:$P@cb.example.test/h\nvariable_scope:\n  variables:\n    U: nested-user\n    P: nested-pass\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "nested-user") < 0, "nested userinfo dep dropped: " + red2)
+    testing.expect(find(red2, "nested-pass") < 0, "nested pass dep dropped")
+    testing.expect(find(red2, "$U:$P@cb.example.test") >= 0, "nested template kept")
+}
