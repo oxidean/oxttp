@@ -706,3 +706,28 @@ fn test_marshal_redacted_omits_auth_secrets() {
         testing.expect(de == nil, "redacted yaml decodes")
     }
 }
+
+fn test_marshal_redacted_keeps_var_refs_drops_secret_vars() {
+    // $-references name variables, not secrets — redacted history keeps
+    // the reference so reopen-as-draft still resolves, while the local
+    // variable definition carrying the literal credential is dropped.
+    src := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    OAUTH_SECRET: literal-cred\n    OTHER: harmless\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: $OAUTH_SECRET\n  basic:\n    username: u2\n    password: $OAUTH_SECRET\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "varref fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "client_secret: $OAUTH_SECRET") >= 0, "client_secret var ref kept")
+    testing.expect(find(red, "password: $OAUTH_SECRET") >= 0, "basic password var ref kept")
+    testing.expect(find(red, "literal-cred") < 0, "secret variable value omitted")
+    testing.expect(find(red, "OAUTH_SECRET:") < 0, "secret variable name omitted")
+    testing.expect(find(red, "OTHER: harmless") >= 0, "unrelated variable kept")
+    // literal secrets still drop even when unrelated vars exist.
+    src2 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    UNUSED_VAR: keepme\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: literal-cred\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "literal fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "literal redacted marshal")
+    testing.expect(find(red2, "client_secret:") < 0, "literal client_secret omitted")
+    testing.expect(find(red2, "literal-cred") < 0, "literal credential absent")
+    testing.expect(find(red2, "keepme") >= 0, "unreferenced variable kept")
+}

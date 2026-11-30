@@ -1164,6 +1164,72 @@ fn ystr_list(xs: []str) -> own yaml.YNode {
     return n
 }
 
+// has_var_ref reports whether s carries a $-variable reference —
+// redacted snapshots keep such templates (they name a variable, not the
+// secret) while dropping literal credential values.
+fn has_var_ref(s: str) -> bool {
+    return len(model.find_variables(s)) > 0
+}
+
+// secret_cred_vars returns the variable names referenced by auth
+// credential fields. Redacted snapshots drop the matching
+// variable_scope.variables entries so a `$SECRET` reference cannot
+// smuggle the literal credential into history.
+fn secret_cred_vars(r: ref PRequest) -> []str {
+    names := mkslice(str, 0)
+    if r.auth == nil {
+        return names
+    }
+    if r.auth.basic != nil {
+        names = collect_var_names(names, r.auth.basic.password)
+    }
+    if r.auth.digest != nil {
+        names = collect_var_names(names, r.auth.digest.password)
+    }
+    if r.auth.bearer_token != nil {
+        names = collect_var_names(names, r.auth.bearer_token.token)
+    }
+    if r.auth.oauth2 != nil {
+        names = collect_var_names(names, r.auth.oauth2.client_secret)
+    }
+    return names
+}
+
+fn collect_var_names(names: []str, s: str) -> []str {
+    if len(s) == 0 {
+        return names
+    }
+    refs := model.find_variables(s)
+    i := 0
+    for i < len(refs) {
+        n := refs[i].name
+        found := false
+        j := 0
+        for j < len(names) {
+            if names[j] == n {
+                found = true
+            }
+            j = j + 1
+        }
+        if !found {
+            names = push(names, n)
+        }
+        i = i + 1
+    }
+    return names
+}
+
+fn name_listed(names: []str, n: str) -> bool {
+    i := 0
+    for i < len(names) {
+        if names[i] == n {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
 // encode_mode renders a PRequest into a YNode DOM — corpus key order,
 // omitempty throughout (only non-defaults written). redact omits auth
 // credential fields for history snapshots.
@@ -1291,7 +1357,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             bm2 := new(yaml.YNode)
             bm2.kind = 1
             yput_str(bm2, "username", r.auth.basic.username)
-            if !redact {
+            if !redact || has_var_ref(r.auth.basic.password) {
                 yput_str(bm2, "password", r.auth.basic.password)
             }
             yput(am, "basic", bm2)
@@ -1300,7 +1366,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             dm := new(yaml.YNode)
             dm.kind = 1
             yput_str(dm, "username", r.auth.digest.username)
-            if !redact {
+            if !redact || has_var_ref(r.auth.digest.password) {
                 yput_str(dm, "password", r.auth.digest.password)
             }
             yput(am, "digest", dm)
@@ -1308,7 +1374,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if r.auth.bearer_token != nil {
             tm := new(yaml.YNode)
             tm.kind = 1
-            if !redact {
+            if !redact || has_var_ref(r.auth.bearer_token.token) {
                 yput_str(tm, "token", r.auth.bearer_token.token)
             }
             yput(am, "bearer_token", tm)
@@ -1329,7 +1395,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
             }
-            if !redact && len(o2.client_secret) > 0 {
+            if len(o2.client_secret) > 0 && (!redact || has_var_ref(o2.client_secret)) {
                 yput_str(om, "client_secret", o2.client_secret)
             }
             if len(o2.scope) > 0 {
@@ -1401,10 +1467,17 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         vm.kind = 1
         inner := new(yaml.YNode)
         inner.kind = 1
+        cred_vars := mkslice(str, 0)
+        if redact {
+            cred_vars = secret_cred_vars(r)
+        }
         i := 0
         for i < len(r.variable_scope.variables) {
             kv2 := r.variable_scope.variables[i]
             i = i + 1
+            if redact && name_listed(cred_vars, kv2.name) {
+                continue
+            }
             yput_str(inner, kv2.name, kv2.value)
         }
         yput(vm, "variables", inner)
