@@ -1324,3 +1324,30 @@ fn test_marshal_redacted_review_round8() {
     testing.expect(find(red2, "report.pdf") >= 0, "filename kept: " + red2)
     testing.expect(find(red2, "application/pdf") >= 0, "content_type kept: " + red2)
 }
+
+fn test_redact_value_kind2_edges() {
+    sv := mkslice(model.KV, 0)
+    // whitespace no longer bypasses: prose prefix kept, secret tail masked.
+    v1 := redact_value_sv("Contact a@b.com?token=sekrit", sv)
+    testing.expect(find(v1, "Contact a@b.com?token=***") == 0, "prose+secret masked: " + v1)
+    testing.expect(find(v1, "sekrit") < 0, "secret gone: " + v1)
+    // colon-userinfo in a kind-2 prefix strips; bare user@ stays.
+    v2 := redact_value_sv("u:p@b.com?x=1", sv)
+    testing.expect(v2 == "b.com?x=1", "colon userinfo stripped: " + v2)
+    v3 := redact_value_sv("a@b.com?x=1", sv)
+    testing.expect(v3 == "a@b.com?x=1", "bare user@ kept: " + v3)
+    // pair-text prefix masks secret pairs.
+    v4 := redact_value_sv("token=sekrit&x@y?z=1", sv)
+    testing.expect(find(v4, "token=***") == 0, "prefix pair masked: " + v4)
+    testing.expect(find(v4, "sekrit") < 0, "prefix secret gone: " + v4)
+    // '?' inside ${...} reference text is not a delimiter — the
+    // template survives intact and the real query still redacts.
+    sv5 := mkslice(model.KV, 0)
+    sv5 = push(sv5, model.KV{name: "X", value: "noop", enabled: true})
+    v5 := redact_value_sv("a${X?token=Y}b?token=sekrit", sv5)
+    testing.expect(find(v5, "${X?token=Y}") >= 0, "template intact: " + v5)
+    testing.expect(find(v5, "sekrit") < 0, "real query masked: " + v5)
+    // '#' before '?' means no query — fragment text stays verbatim.
+    v6 := redact_value_sv("a@b#frag?token=sekrit", sv)
+    testing.expect(find(v6, "token=sekrit") >= 0, "fragment kept: " + v6)
+}

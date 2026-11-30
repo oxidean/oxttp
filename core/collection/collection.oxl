@@ -1972,35 +1972,39 @@ fn pairtext_ok(s: str) -> bool {
 
 // value_url_kind classifies free-text values for redaction:
 //   0 — not URL-shaped: pair-text or prose keeps its own path
-//   1 — full URL path: urlish, leading '?', or '/' before '?' with
-//       no whitespace (scheme-less path/authority like h/x?next=…)
-//   2 — query-tail only: whitespace-free non-pair text with '?' but
-//       no '/' before it (a@b.com?token=…) — the prefix is kept
-//       verbatim and only the query tail is pair-redacted, so an
-//       '@'-bearing kept value is never eaten as userinfo.
-fn value_url_kind(s: str) -> int {
+//   1 — full URL path: urlish, leading '?', or whitespace-free
+//       non-pair text with '/' before the real query start
+//       (scheme-less path/authority like h/x?next=…)
+//   2 — query-tail only: any other text with a real query region —
+//       the prefix gets redact_free_prefix and only the query span
+//       is pair-redacted, so an '@'-bearing kept value is never
+//       eaten as userinfo and prose with embedded secrets still
+//       masks. The '?' position comes from query_region so '?'
+//       inside ${...} reference text or '#' fragment text can
+//       never split the value wrongly.
+fn value_url_kind(s: str, svars: []model.KV) -> int {
     if urlish(s) {
         return 1
     }
-    qi := find(s, "?")
-    if qi < 0 {
+    qr := query_region(s, svars)
+    if qr.qs < 0 {
         return 0
     }
-    if qi == 0 {
+    if qr.qs == 0 {
         return 1
-    }
-    k := 0
-    for k < len(s) {
-        if byteat(s, k) <= 32 {
-            return 0
-        }
-        k = k + 1
     }
     if find(s, "=") >= 0 && pairtext_ok(s) {
         return 0
     }
+    k := 0
+    for k < len(s) {
+        if byteat(s, k) <= 32 {
+            return 2
+        }
+        k = k + 1
+    }
     j := 0
-    for j < qi {
+    for j < qr.qs {
         if byteat(s, j) == 47 {
             return 1
         }
@@ -2009,21 +2013,54 @@ fn value_url_kind(s: str) -> int {
     return 2
 }
 
+// redact_free_prefix redacts credential material in the pre-query
+// span of a kind-2 value. Whitespace marks prose — kept verbatim.
+// Pair-shaped text masks secret-named pairs via the synthetic
+// query trick; a whitespace-free userinfo span strips only when it
+// carries ':' (password shape) — bare 'user@host' is email-plausible
+// and stays, and $-templates survive for reopen-as-draft.
+fn redact_free_prefix(p: str, svars: []model.KV) -> str {
+    if len(p) == 0 {
+        return p
+    }
+    k := 0
+    for k < len(p) {
+        if byteat(p, k) <= 32 {
+            return p
+        }
+        k = k + 1
+    }
+    if find(p, "=") >= 0 && pairtext_ok(p) {
+        out := redact_url_sv("?" + p, svars)
+        return substr(out, 1, len(out))
+    }
+    sp := url_spans(p)
+    if sp.uend >= 0 {
+        ui := substr(p, sp.ustart, sp.uend)
+        if !has_var_ref(ui) && find(ui, ":") >= 0 {
+            return substr(p, 0, sp.ustart) + substr(p, sp.uend + sp.utok, len(p))
+        }
+    }
+    return p
+}
+
 // redact_value_sv redacts credential material in a free-text value:
 // URL-shaped text goes through redact_url_sv; '?'-carrying text that
-// is not URL-shaped redacts only its query tail (kind 2) or falls to
-// bare k=v pair text (variable_scope literals, kept row values) which
-// masks secret-named pair values via a synthetic query region.
-// pairtext_ok keeps prose and JSON-shaped content untouched.
+// is not URL-shaped redacts its prefix via redact_free_prefix and
+// pair-redacts only the query_region span (kind 2), or falls to
+// bare k=v pair text (variable_scope literals, kept row values)
+// which masks secret-named pair values via a synthetic query
+// region. pairtext_ok keeps prose and JSON-shaped content
+// untouched.
 fn redact_value_sv(s: str, svars: []model.KV) -> str {
-    kind := value_url_kind(s)
+    kind := value_url_kind(s, svars)
     if kind == 1 {
         return redact_url_sv(s, svars)
     }
     if kind == 2 {
-        qi := find(s, "?")
-        tail := redact_url_sv("?" + substr(s, qi + 1, len(s)), svars)
-        return substr(s, 0, qi + 1) + substr(tail, 1, len(tail))
+        qr := query_region(s, svars)
+        tail := redact_url_sv("?" + substr(s, qr.qs + 1, qr.qe), svars)
+        return redact_free_prefix(substr(s, 0, qr.qs), svars) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + substr(s, qr.qe, len(s))
     }
     if find(s, "=") < 0 || !pairtext_ok(s) {
         return s
@@ -2071,14 +2108,14 @@ fn scope_val_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
     if len(s) == 0 {
         return ns
     }
-    kind := value_url_kind(s)
+    kind := value_url_kind(s, svars)
     if kind == 1 {
         return url_cred_refs(ns, s, svars)
     }
     if kind == 2 {
-        qi := find(s, "?")
-        ns = free_cred_refs(ns, substr(s, 0, qi), svars)
-        return url_cred_refs(ns, "?"+substr(s, qi + 1, len(s)), svars)
+        qr := query_region(s, svars)
+        ns = free_cred_refs(ns, substr(s, 0, qr.qs), svars)
+        return url_cred_refs(ns, "?"+substr(s, qr.qs + 1, qr.qe), svars)
     }
     return free_cred_refs(ns, s, svars)
 }
@@ -2091,14 +2128,14 @@ fn row_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
     if len(s) == 0 {
         return ns
     }
-    kind := value_url_kind(s)
+    kind := value_url_kind(s, svars)
     if kind == 1 {
         return url_cred_refs(ns, s, svars)
     }
     if kind == 2 {
-        qi := find(s, "?")
-        ns = free_cred_refs(ns, substr(s, 0, qi), svars)
-        return url_cred_refs(ns, "?"+substr(s, qi + 1, len(s)), svars)
+        qr := query_region(s, svars)
+        ns = free_cred_refs(ns, substr(s, 0, qr.qs), svars)
+        return url_cred_refs(ns, "?"+substr(s, qr.qs + 1, qr.qe), svars)
     }
     if find(s, "=") >= 0 && pairtext_ok(s) {
         return url_cred_refs(ns, "?"+s, svars)
