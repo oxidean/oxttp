@@ -210,6 +210,14 @@ fn cut(s: str, sep: str) -> Cut3 {
     return Cut3{a: substr(s, 0, i), b: substr(s, i + len(sep), len(s)), ok: true}
 }
 
+fn rtrim_ws(s: str) -> str {
+    b := len(s)
+    for b > 0 && (byteat(s, b - 1) == 32 || byteat(s, b - 1) == 9) {
+        b = b - 1
+    }
+    return substr(s, 0, b)
+}
+
 fn trim_ws(s: str) -> str {
     a := 0
     for a < len(s) && (byteat(s, a) == 32 || byteat(s, a) == 9) {
@@ -411,17 +419,24 @@ fn parse_curl_part(c: mut CurlAcc, v: str, literal: bool) -> err {
             p.value = spec
         }
     }
+    // curl's get_param_part: type= opens a content-type run,
+    // filename=/headers=/encoder= close it; unrecognized segments
+    // fold into the media type only while the run is open.
     si := 1
+    ct_open := false
     for si < len(segs) {
         tok := segs[si]
-        if len(tok) > 5 && substr(tok, 0, 5) == "type=" {
-            p.content_type = funq(substr(tok, 5, len(tok)))
-        } else if len(tok) > 9 && substr(tok, 0, 9) == "filename=" {
-            p.filename = funq(substr(tok, 9, len(tok)))
-        } else if len(p.content_type) > 0 {
-            // segments after type= that aren't recognized form
-            // attributes are media-type params — keep them verbatim.
-            p.content_type = p.content_type + ";" + tok
+        tt := trim_ws(tok)
+        if !ct_open && len(tt) >= 5 && substr(tt, 0, 5) == "type=" {
+            p.content_type = funq(substr(tt, 5, len(tt)))
+            ct_open = true
+        } else if len(tt) >= 9 && substr(tt, 0, 9) == "filename=" {
+            p.filename = funq(substr(tt, 9, len(tt)))
+            ct_open = false
+        } else if len(tt) >= 8 && (substr(tt, 0, 8) == "headers=" || substr(tt, 0, 8) == "encoder=") {
+            ct_open = false
+        } else if ct_open {
+            p.content_type = p.content_type + ";" + rtrim_ws(tok)
         }
         si = si + 1
     }

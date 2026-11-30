@@ -817,6 +817,20 @@ fn test_curl_import_auth() {
     testing.expect_streq(r5.auth.bearer_token.token, "tk", "bearer kept")
 }
 
+fn test_curl_import_form_type_params() {
+    // media-type params fold onto type= while the run is open —
+    // filename= closes it (curl get_param_part semantics).
+    r := curl_ok("curl http://ex.test/a -F 'p=v;type=text/plain; charset=utf-8'")
+    testing.expect_streq(r.body.multipart[0].content_type, "text/plain; charset=utf-8", "param folds")
+    r2 := curl_ok("curl http://ex.test/b -F 'p=v;type=t;filename=f.txt;param=1'")
+    testing.expect_streq(r2.body.multipart[0].content_type, "t", "filename closes run")
+    testing.expect_streq(r2.body.multipart[0].filename, "f.txt", "filename binds")
+    r3 := curl_ok("curl http://ex.test/c -F 'p=v;junk=1;type=t'")
+    testing.expect_streq(r3.body.multipart[0].content_type, "t", "pre-type unknown drops")
+    r4 := curl_ok("curl http://ex.test/d -F 'p=v;type=a;type=b'")
+    testing.expect_streq(r4.body.multipart[0].content_type, "a;type=b", "second type= folds")
+}
+
 fn test_curl_import_flags() {
     // -k relaxes verify; -L is already the default follow
     r := curl_ok("curl -k https://ex.test/k")
