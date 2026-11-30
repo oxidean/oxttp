@@ -1574,6 +1574,22 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         }
     }
     a.resp_view = new_text_view(text)
+    // WI-0024 (ADR-0071): JSON bodies open in the tree view by default
+    // on HTTP/graphql kinds; parse failure or stream kinds keep text.
+    a.resp_tree = false
+    a.tree = nil
+    if kind == "" || kind == "graphql" {
+        [jv, je] = capture.parse_json(resp.body as str)
+        if je == nil && (jv.kind == 4 || jv.kind == 5) {
+            tr := tree_build(jv)
+            if !tr.capped {
+                a.tree = tr
+                a.resp_tree = true
+            } else {
+                a.toast(0, "JSON body exceeds tree node cap — text view")
+            }
+        }
+    }
     // header/cookie/trailer rows render in received order — the
     // corpus (§4.14 tables, §7.1) pins no sort.
     hs := mkslice(str, 0)

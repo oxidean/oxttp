@@ -152,6 +152,7 @@ fn new_draft() -> RDraft {
         grpc_method: new_line_edit(""), grpc_authority: new_line_edit(""),
         proto_files: new_kv(), proto_paths: new_kv(), ws_binary: false,
         stream: nil, stream_kind: 0,
+        resp_tree: false, tree: nil,
         resp_body: "",
         resp_hdr_rows: nil, resp_ck_rows: nil, resp_tr_rows: nil,
         resp_title: "response", resp_class: -1,
@@ -241,6 +242,8 @@ fn draft_capture(a: ref App) -> RDraft {
         resp_ck_rows: copy_strs(a.resp_ck_rows),
         resp_tr_rows: copy_strs(a.resp_tr_rows),
         resp_title: a.resp_title, resp_class: a.resp_class,
+        resp_tree: a.resp_tree,
+        tree: nil, // JVal isn't draft-serializable — rebuilt lazily (ADR-0072)
         path: a.path, auth_text: a.auth_text, oauth_status: a.oauth_status, opts_text: a.opts_text,
         info_text: a.info_text, preq: a.preq,
         resp_size: a.resp_size, elapsed_ms: a.elapsed_ms}
@@ -275,6 +278,8 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.gql_op_on = d.gql_op_on
     a.resp_view = copy_tv(d.resp_view)
     a.resp_rows = d.resp_rows
+    a.resp_tree = d.resp_tree
+    a.tree = nil // JVal isn't draft-serializable — rebuilt lazily (ADR-0072)
     a.resp_events = copy_evs(d.resp_events)
     a.resp_is_sse = d.resp_is_sse
     a.resp_is_grpc = d.resp_is_grpc
@@ -750,6 +755,37 @@ fn resp_pane_bindings(a: ref App) -> []Binding {
         bs = push(bs, bind("escape", "msg-back"))
     }
     if name == "Body" {
+        if a.resp_tree && a.tree != nil {
+            // WI-0024 tree mode (spec §keys) — pushed first so
+            // find_binding's first-match shadows the text-view binds.
+            bs = push(bs, bind("up", "tree-up"))
+            bs = push(bs, bind("k", "tree-up"))
+            bs = push(bs, bind("down", "tree-down"))
+            bs = push(bs, bind("j", "tree-down"))
+            bs = push(bs, bind("left", "tree-left"))
+            bs = push(bs, bind("h", "tree-left"))
+            bs = push(bs, bind("right", "tree-right"))
+            bs = push(bs, bind("l", "tree-right"))
+            bs = push(bs, bind("enter", "tree-right"))
+            bs = push(bs, bind("e", "tree-expand-all"))
+            bs = push(bs, bind("E", "tree-collapse-all"))
+            bs = push(bs, bind("y", "tree-copy-val"))
+            bs = push(bs, bind("c", "tree-copy-val"))
+            bs = push(bs, bind("Y", "tree-copy-path"))
+            bs = push(bs, bind("home", "tree-home"))
+            bs = push(bs, bind("g", "tree-home"))
+            bs = push(bs, bind("end", "tree-end"))
+            bs = push(bs, bind("G", "tree-end"))
+            bs = push(bs, bind("pgup", "tree-pgup"))
+            bs = push(bs, bind("pgdown", "tree-pgdn"))
+            bs = push(bs, bind("ctrl+b", "tree-pgup"))
+            bs = push(bs, bind("ctrl+u", "tree-half-up"))
+            bs = push(bs, bind("ctrl+d", "tree-half-down"))
+            bs = push(bs, bind("ctrl+f", "tv-search"))
+            bs = push(bs, bind("/", "tv-search"))
+            bs = push(bs, bind("f2", "image-toggle"))
+            return bs
+        }
         // §4.14 text view keys
         bs = push(bs, bind("k", "tv-up"))
         bs = push(bs, bind("j", "tv-down"))
@@ -1668,12 +1704,87 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         a.resp_view.word_back(true)
     } else if act == "copy-body" || act == "copy-val" || act == "copy-name" || act == "copy-both" {
         a.degrade("clipboard copy — no clipboard API in std")
-    } else if act == "json-expand" || act == "json-collapse" || act == "json-copy-path" {
-        a.degrade("JSON tree lands S10 with responses")
+    } else if act == "json-expand" {
+        if a.resp_tree && a.tree != nil {
+            tree_expand_all(a.tree)
+        } else {
+            a.degrade("JSON tree lands S10 with responses")
+        }
+    } else if act == "json-collapse" {
+        if a.resp_tree && a.tree != nil {
+            tree_collapse_all(a.tree)
+        } else {
+            a.degrade("JSON tree lands S10 with responses")
+        }
+    } else if act == "json-copy-path" {
+        a.degrade("clipboard copy — no clipboard API in std")
     } else if act == "save-response" {
         push_modal(a, MSaveResp)
     } else if act == "image-toggle" {
-        a.degrade("image preview unsupported")
+        // WI-0024: f2 toggles text <-> JSON tree; WI-0025 extends the
+        // cycle with image preview. Non-JSON bodies stay text.
+        if a.resp_tree {
+            a.resp_tree = false
+        } else {
+            st := tree_ensure(a)
+            if st == 1 {
+                a.resp_tree = true
+                a.tree.sel = 0
+                a.tree.top = 0
+            } else if st == 0 {
+                a.degrade("no JSON body to tree")
+            }
+        }
+    } else if act == "tree-up" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, -1)
+        }
+    } else if act == "tree-down" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, 1)
+        }
+    } else if act == "tree-left" {
+        if a.tree != nil {
+            tree_collapse_sel(a.tree)
+        }
+    } else if act == "tree-right" {
+        if a.tree != nil {
+            tree_expand_sel(a.tree)
+        }
+    } else if act == "tree-expand-all" {
+        if a.tree != nil {
+            tree_expand_all(a.tree)
+        }
+    } else if act == "tree-collapse-all" {
+        if a.tree != nil {
+            tree_collapse_all(a.tree)
+        }
+    } else if act == "tree-copy-val" || act == "tree-copy-path" {
+        a.degrade("clipboard copy — no clipboard API in std")
+    } else if act == "tree-home" {
+        if a.tree != nil {
+            tree_sel_home(a.tree)
+        }
+    } else if act == "tree-end" {
+        if a.tree != nil {
+            tree_sel_end(a.tree)
+        }
+    } else if act == "tree-pgup" {
+        if a.tree != nil {
+            tree_page(a.tree, -1)
+        }
+    } else if act == "tree-pgdn" {
+        if a.tree != nil {
+            tree_page(a.tree, 1)
+        }
+    } else if act == "tree-half-up" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, -5)
+        }
+    } else if act == "tree-half-down" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, 5)
+        }
     } else if act == "rows-up" {
         rows_move(a, -1, false)
     } else if act == "rows-down" {
@@ -2545,6 +2656,11 @@ fn save_field_len(a: ref App) -> int {
 
 fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     if act == "modal-close" {
+        if m == MSearch && a.resp_tree && a.tree != nil && len(a.tree.filter) > 0 {
+            tree_apply_filter(a.tree, "")
+            pop_modal(a)
+            return ENone
+        }
         if m == MVariables && a.vars_filtering {
             a.vars_filtering = false
             a.vars_filter = new_line_edit("")
@@ -2636,6 +2752,16 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     }
     if m == MSearch {
         if act == "tvsearch-commit" {
+            if a.resp_tree && a.tree != nil {
+                // WI-0024: same modal doubles as the JSONPath filter —
+                // empty query clears, parse errors toast and keep text.
+                tree_apply_filter(a.tree, a.resp_search.text)
+                if a.tree.filter_bad {
+                    a.toast(2, "invalid JSONPath")
+                }
+                pop_modal(a)
+                return ENone
+            }
             a.resp_view.do_search(a.resp_search.text)
             // land on the first hit at/after the cursor (vim semantics),
             // not blindly on hits[0]; wrap when none follows.

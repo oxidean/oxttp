@@ -703,6 +703,16 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
         }
         return
     }
+    if a.resp_tree {
+        // WI-0024: JSON tree body view — lazily rebuild when the draft
+        // restore dropped the JVal (ADR-0072).
+        tree_ensure(a)
+        if a.tree != nil {
+            render_tree_body(a, scr, x, y, w, h, focused)
+            return
+        }
+        a.resp_tree = false
+    }
     i := 0
     for i < h - 3 && a.resp_view.top + i < len(a.resp_view.lines) {
         ln := a.resp_view.lines[a.resp_view.top + i]
@@ -715,6 +725,47 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
     }
     if len(a.resp_view.lines) == 0 {
         put_str_max(scr, x + 2, y + 3, "(no response yet)", w - 4, 7, term.AttrDim)
+    }
+}
+
+// render_tree_body paints the flattened JTree window for the Body tab
+// (WI-0024). Selection mirrors the text view's reverse-video cursor;
+// filter hits render bold on top of the default face.
+fn render_tree_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int, focused: bool) {
+    t := a.tree
+    t.vis_h = h - 3
+    if t.vis_h < 0 {
+        t.vis_h = 0
+    }
+    if t.vis_h > 0 && t.sel >= t.top + t.vis_h {
+        t.top = t.sel - t.vis_h + 1
+    }
+    if t.top > t.sel {
+        t.top = t.sel
+    }
+    if t.top < 0 {
+        t.top = 0
+    }
+    if len(t.rows) == 0 {
+        put_str_max(scr, x + 2, y + 3, "(empty)", w - 4, 7, term.AttrDim)
+        return
+    }
+    last := t.top + t.vis_h
+    if last > len(t.rows) {
+        last = len(t.rows)
+    }
+    i := t.top
+    for i < last {
+        nd := t.rows[i]
+        a2 := 0
+        if nd.hit {
+            a2 = a2 | term.AttrBold
+        }
+        if focused && i == t.sel {
+            a2 = a2 | term.AttrReverse
+        }
+        put_str_max(scr, x + 1, y + 2 + i - t.top, tree_row_text(nd), w - 2, 7, a2)
+        i = i + 1
     }
 }
 
