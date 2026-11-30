@@ -952,3 +952,78 @@ fn test_marshal_redacted_oauth_url_dep_walk() {
     testing.expect(find(red2, "nested-pass") < 0, "nested pass dep dropped")
     testing.expect(find(red2, "$U:$P@cb.example.test") >= 0, "nested template kept")
 }
+
+fn test_marshal_redacted_review_round3() {
+    // scheme templates: ${SCHEME}://u:pw@h still anchors the authority —
+    // literal userinfo must strip even though the scheme is a $-ref.
+    u1 := redact_url("${SCHEME}://u:dummy@h.test/x")
+    testing.expect(find(u1, "dummy") < 0, "scheme-template userinfo stripped: " + u1)
+    testing.expect(find(u1, "${SCHEME}://h.test/x") >= 0, "scheme template kept: " + u1)
+    // a "@" in the path/query of a nested value is not userinfo —
+    // ?next=h/f/$LABEL@x must not root LABEL's definition.
+    src1 := "name: N\nurl: https://h.test/x?next=h.test/files/$LABEL@archive\nvariable_scope:\n  variables:\n    LABEL: keepme-label\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "keepme-label") >= 0, "path-@ var literal kept: " + red1)
+    // prose containing a URL is not urlish — variable_scope literals
+    // with whitespace stay verbatim.
+    src2 := "name: N\nurl: https://h.test/x\nvariable_scope:\n  variables:\n    NOTE: 'alice@example.test (see https://h.test/)'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "alice@example.test (see https://h.test/)") >= 0, "prose value kept: " + red2)
+    // '&' inside ${...} is reference text, not a pair separator.
+    u3 := redact_url("https://h/x?api_key=${A&B}&ok=1")
+    testing.expect(find(u3, "${A&B}") >= 0, "braced & preserved: " + u3)
+    testing.expect(find(u3, "&ok=1") >= 0, "following pair intact: " + u3)
+    // percent-encoded secret query names classify after decoding.
+    u4 := redact_url("https://h/x?api%5Fkey=lit&ok=1")
+    testing.expect(find(u4, "api%5Fkey=***") >= 0, "encoded secret name masked: " + u4)
+    // percent-encoded nested URL: decode, redact, re-encode.
+    u5 := redact_url("https://h/x?next=https%3A%2F%2Fu%3Ap%40h.test%2Fx")
+    testing.expect(find(u5, "p%40") < 0, "encoded userinfo redacted: " + u5)
+    testing.expect(find(u5, "h.test") >= 0, "encoded host kept: " + u5)
+}
+
+fn test_marshal_redacted_review_round3_deps() {
+    // secret-named body rows root the dependency walk like params do.
+    src1 := "name: N\nurl: https://h.test/x\nbody:\n  form_data:\n    - name: password\n      value: $A\nvariable_scope:\n  variables:\n    A: $B\n    B: dummy-credential\n    SAFE: keepme-safe\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "fixture1 decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "redacted marshal 1")
+    testing.expect(find(red1, "dummy-credential") < 0, "body cred chain dropped: " + red1)
+    testing.expect(find(red1, "A: $B") < 0, "chain link A dropped")
+    testing.expect(find(red1, "value: $A") >= 0, "body template kept")
+    testing.expect(find(red1, "SAFE: keepme-safe") >= 0, "unrelated var kept")
+    // URL-valued scope entries: $BASE expands to userinfo creds at send
+    // time — BASE, U, P drop; a plain host template stays.
+    src2 := "name: N\nurl: $BASE\nvariable_scope:\n  variables:\n    BASE: https://$U:$P@h.test/x\n    U: alice\n    P: secretpw\n    HOST: api.example.com\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "fixture2 decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "redacted marshal 2")
+    testing.expect(find(red2, "secretpw") < 0, "scope userinfo pass dropped: " + red2)
+    testing.expect(find(red2, "alice") < 0, "scope userinfo user dropped")
+    testing.expect(find(red2, "BASE:") < 0, "BASE def dropped")
+    testing.expect(find(red2, "api.example.com") >= 0, "plain host var kept")
+    // header names resolve through variable_scope before classification.
+    src3 := "name: N\nurl: https://h.test/x\nheaders:\n  - name: $HN\n    value: Bearer dummy-cred\nvariable_scope:\n  variables:\n    HN: Authorization\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "fixture3 decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "redacted marshal 3")
+    testing.expect(find(red3, "dummy-cred") < 0, "resolved-name cred row dropped: " + red3)
+    testing.expect(find(red3, "Bearer dummy") < 0, "literal bearer gone")
+    // proxy_url redacts the same trimmed span the planner uses.
+    src4 := "name: N\nurl: https://h.test/x\noptions:\n  proxy_url: \" https://u:p@proxy.test:8080 \"\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "fixture4 decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "redacted marshal 4")
+    testing.expect(find(red4, "u:p@") < 0, "padded proxy userinfo stripped: " + red4)
+    testing.expect(find(red4, "proxy.test:8080") >= 0, "proxy host kept")
+}
