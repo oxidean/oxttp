@@ -151,21 +151,11 @@ fn is_ws(c: int) -> bool {
     return c == 32 || c == 9 || c == 10 || c == 13
 }
 
-fn scope_has(parts: []str, p: str) -> bool {
-    i := 0
-    for i < len(parts) {
-        if parts[i] == p {
-            return true
-        }
-        i = i + 1
-    }
-    return false
-}
-
-// normalize_scope splits on ASCII whitespace, removes empty and duplicate
-// fields, and rejoins with single spaces for authorization/token parameters.
+// normalize_scope splits on ASCII whitespace and rejoins with single
+// spaces — upstream strings.Fields + strings.Join: empty fields drop,
+// order and duplicates are preserved for authorization/token parameters.
 fn normalize_scope(scope: str) -> str {
-    let parts: []str = nil
+    parts := mkslice(str, 0)
     i := 0
     for i < len(scope) {
         for i < len(scope) && is_ws(byteat(scope, i)) {
@@ -178,10 +168,7 @@ fn normalize_scope(scope: str) -> str {
         for i < len(scope) && !is_ws(byteat(scope, i)) {
             i = i + 1
         }
-        p := substr(scope, st, i)
-        if len(p) > 0 && !scope_has(parts, p) {
-            parts = push(parts, p)
-        }
+        parts = push(parts, substr(scope, st, i))
     }
     out := ""
     i = 0

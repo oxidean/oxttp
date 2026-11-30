@@ -2356,10 +2356,21 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             b = model.Body.FileBody{path: fp, ctype: ct2, filename: ""}
         }
     }
+    // An auth block carrying credential material but no type would be
+    // dropped silently — decode rejects bad type values, but a bare
+    // `auth:` with only sub-blocks still reaches the planner.
+    if r.auth != nil && len(r.auth.type) == 0 && (r.auth.basic != nil || r.auth.digest != nil || r.auth.bearer_token != nil || r.auth.oauth2 != nil) {
+        sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
+        return sp
+    }
     // OAuth planning is independent of explicit Authorization rows: OAuth
     // execution later replaces those rows on the wire without mutating the
     // saved request. Non-OAuth explicit-header precedence is unchanged.
-    if r.auth != nil && r.auth.type == "oauth2" && r.auth.oauth2 != nil {
+    if r.auth != nil && r.auth.type == "oauth2" {
+        if r.auth.oauth2 == nil {
+            sp.err = "auth.type oauth2 requires an oauth2 block"
+            return sp
+        }
         [op, oe] = plan_oauth(r.auth.oauth2, es, u, coll_dir, verify, proxy, validate_oauth)
         if oe != nil {
             sp.err = errors.msg(oe)
@@ -2370,7 +2381,11 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
     // auth — an explicit enabled Authorization row wins over the non-OAuth
     // block (OAuth is carried on SendPlan and authorized later).
     if r.auth != nil && len(r.auth.type) > 0 && r.auth.type != "oauth2" && !hdr_named(hdrs, "Authorization") {
-        if r.auth.type == "basic" && r.auth.basic != nil {
+        if r.auth.type == "basic" {
+            if r.auth.basic == nil {
+                sp.err = "auth.type basic requires a basic block"
+                return sp
+            }
             [usr, uer] = env.substitute(r.auth.basic.username, es, false)
             if uer != nil {
                 sp.err = errors.msg(uer)
@@ -2383,7 +2398,11 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             }
             cred := usr + ":" + pw
             hdrs = push(hdrs, model.Header{name: "Authorization", value: "Basic " + base64.encode(cred as []byte)})
-        } else if r.auth.type == "bearer_token" && r.auth.bearer_token != nil {
+        } else if r.auth.type == "bearer_token" {
+            if r.auth.bearer_token == nil {
+                sp.err = "auth.type bearer_token requires a bearer_token block"
+                return sp
+            }
             [tk, tke] = env.substitute(r.auth.bearer_token.token, es, false)
             if tke != nil {
                 sp.err = errors.msg(tke)
@@ -2392,6 +2411,9 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             hdrs = push(hdrs, model.Header{name: "Authorization", value: "Bearer " + tk})
         } else if r.auth.type == "digest" {
             sp.err = "digest auth needs challenge retry — unsupported in this build"
+            return sp
+        } else {
+            sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
             return sp
         }
     }

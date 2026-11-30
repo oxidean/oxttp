@@ -22,7 +22,7 @@ fn test_defaults_and_scope() {
     testing.expect_streq(c.grant_type, "authorization_code", "grant default")
     testing.expect_streq(c.client_auth, "client_secret_post", "client auth default")
     testing.expect_streq(c.redirect_uri, "http://127.0.0.1:8765/oauth/callback", "redirect default")
-    testing.expect_streq(normalize_scope(c.scope), "read write other", "scope whitespace normalized deduplicated")
+    testing.expect_streq(normalize_scope(c.scope), "read write read other", "scope whitespace normalized upstream fields order")
 }
 
 fn test_validation_matrix() {

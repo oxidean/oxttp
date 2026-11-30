@@ -573,7 +573,7 @@ fn test_plan_req_oauth_client_credentials_plan() {
     if sp.oauth != nil {
         testing.expect_streq(sp.oauth.cfg.client_id, "cid", "client id substituted")
         testing.expect_streq(sp.oauth.cfg.client_secret, "sec", "secret substituted")
-        testing.expect_streq(sp.oauth.cfg.scope, "read write", "scope normalized")
+        testing.expect_streq(sp.oauth.cfg.scope, "read write read", "scope normalized upstream fields order")
         testing.expect_streq(sp.oauth.cfg.client_auth, "client_secret_post", "client auth default")
         testing.expect_streq(sp.oauth.identity.resource_url, "https://api.example.test/x", "resource identity")
         testing.expect_streq(sp.oauth.identity.collection_root, "/tmp/wi22-coll", "collection root preserved")
@@ -617,4 +617,38 @@ fn test_plan_req_oauth_explicit_authorization_still_plans() {
     testing.expect(sp.oauth != nil, "oauth plan attached with explicit header")
     testing.expect_eq(len(sp.req.headers), 1, "saved explicit row remains in planned request pre-authorization")
     testing.expect_streq(sp.req.headers[0].value, "Custom abc", "explicit row unchanged until execution")
+}
+
+fn test_plan_req_auth_block_diagnostics() {
+    es := plan_env()
+    // A recognized type without its credential block decodes fine but
+    // must not be dropped silently at plan time.
+    [r1, e1] = decode_src("url: https://api.example.test/x\nauth:\n  type: basic\n")
+    testing.expect(e1 == nil, "bare basic type decodes")
+    sp1 := plan_req(r1, es, nil, "d")
+    testing.expect_streq(sp1.err, "auth.type basic requires a basic block", "missing basic block errors")
+
+    [r2, e2] = decode_src("url: https://api.example.test/x\nauth:\n  type: bearer_token\n")
+    testing.expect(e2 == nil, "bare bearer type decodes")
+    sp2 := plan_req(r2, es, nil, "d")
+    testing.expect_streq(sp2.err, "auth.type bearer_token requires a bearer_token block", "missing bearer block errors")
+
+    [r3, e3] = decode_src("url: https://api.example.test/x\nauth:\n  type: oauth2\n")
+    testing.expect(e3 == nil, "bare oauth2 type decodes")
+    sp3 := plan_req(r3, es, nil, "d")
+    testing.expect_streq(sp3.err, "auth.type oauth2 requires an oauth2 block", "missing oauth2 block errors")
+
+    // Credential blocks without a type reach the planner the same way.
+    [r4, e4] = decode_src("url: https://api.example.test/x\nauth:\n  basic:\n    username: u\n    password: p\n")
+    testing.expect(e4 == nil, "typeless auth block decodes")
+    sp4 := plan_req(r4, es, nil, "d")
+    testing.expect_streq(sp4.err, "auth.type must be basic|digest|bearer_token|oauth2", "missing auth.type errors")
+
+    // Non-file construction (importers, editor drafts) can carry a type
+    // decode would reject; the planner surfaces the same diagnostic.
+    r5 := new(PRequest{name: "N", description: "", kind: "", method: "GET", url: "https://api.example.test/x", headers: nil, params: nil, path_params: nil, body: nil, graphql: nil, grpc: nil, websocket: nil, auth: nil, scripts: nil, options: nil, captures: nil, variable_scope: nil})
+    r5.auth = new(PAuth)
+    r5.auth.type = "ntlm"
+    sp5 := plan_req(r5, es, nil, "d")
+    testing.expect_streq(sp5.err, "auth.type must be basic|digest|bearer_token|oauth2", "unknown auth.type errors")
 }

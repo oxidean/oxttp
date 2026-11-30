@@ -363,7 +363,3 @@ fn send_token_at(tr: http.Transport, req: ref model.Req, now_unix: int) -> Token
     }
     return token_success_result(tok)
 }
-
-fn send_token(tr: http.Transport, req: ref model.Req) -> TokenResult {
-    return send_token_at(tr, req, 0)
-}
