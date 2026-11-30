@@ -184,6 +184,13 @@ fn is_empty(v: ref yaml.YNode) -> bool {
     return v == nil || (v.kind == 0 && len(v.s) == 0)
 }
 
+// present_block reports a credential sub-block that carries shape — a
+// null/empty scalar or an empty map counts as absent so `basic:` and
+// `basic: {}` can't bypass the planner's requires-block errors.
+fn present_block(v: ref yaml.YNode) -> bool {
+    return !is_empty(v) && !(v.kind == 1 && len(v.pairs) == 0)
+}
+
 // scal reads a scalar node's text; containers error.
 fn scal(v: ref yaml.YNode, what: str) -> [str, err] {
     if v == nil {
@@ -753,7 +760,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         return nil, cerr("auth.type must be basic|digest|bearer_token|oauth2")
     }
     bi := ym_idx(v, "basic")
-    if bi >= 0 {
+    if bi >= 0 && present_block(v.pairs[bi].val) {
         [b, be] = basic_dec(v.pairs[bi].val, "auth.basic")
         if be != nil {
             return nil, be
@@ -761,7 +768,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.basic = b
     }
     di := ym_idx(v, "digest")
-    if di >= 0 {
+    if di >= 0 && present_block(v.pairs[di].val) {
         [d2, de] = basic_dec(v.pairs[di].val, "auth.digest")
         if de != nil {
             return nil, de
@@ -769,7 +776,7 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.digest = d2
     }
     ki := ym_idx(v, "bearer_token")
-    if ki >= 0 {
+    if ki >= 0 && present_block(v.pairs[ki].val) {
         [k, ke] = bearer_dec(v.pairs[ki].val)
         if ke != nil {
             return nil, ke
@@ -777,12 +784,15 @@ fn auth_dec(v: ref yaml.YNode) -> [own PAuth, err] {
         a.bearer_token = k
     }
     oi := ym_idx(v, "oauth2")
-    if oi >= 0 {
+    if oi >= 0 && present_block(v.pairs[oi].val) {
         [o, oe] = oauth_dec(v.pairs[oi].val)
         if oe != nil {
             return nil, oe
         }
         a.oauth2 = o
+    }
+    if len(a.type) == 0 && (a.basic != nil || a.digest != nil || a.bearer_token != nil || a.oauth2 != nil) {
+        return nil, cerr("auth.type must be basic|digest|bearer_token|oauth2")
     }
     return a, nil
 }
@@ -1154,9 +1164,10 @@ fn ystr_list(xs: []str) -> own yaml.YNode {
     return n
 }
 
-// encode renders a PRequest into a YNode DOM — corpus key order,
-// omitempty throughout (only non-defaults written).
-fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
+// encode_mode renders a PRequest into a YNode DOM — corpus key order,
+// omitempty throughout (only non-defaults written). redact omits auth
+// credential fields for history snapshots.
+fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
     ve0 := capture.validate(r.captures)
     if ve0 != nil {
         return nil, ve0
@@ -1280,20 +1291,26 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
             bm2 := new(yaml.YNode)
             bm2.kind = 1
             yput_str(bm2, "username", r.auth.basic.username)
-            yput_str(bm2, "password", r.auth.basic.password)
+            if !redact {
+                yput_str(bm2, "password", r.auth.basic.password)
+            }
             yput(am, "basic", bm2)
         }
         if r.auth.digest != nil {
             dm := new(yaml.YNode)
             dm.kind = 1
             yput_str(dm, "username", r.auth.digest.username)
-            yput_str(dm, "password", r.auth.digest.password)
+            if !redact {
+                yput_str(dm, "password", r.auth.digest.password)
+            }
             yput(am, "digest", dm)
         }
         if r.auth.bearer_token != nil {
             tm := new(yaml.YNode)
             tm.kind = 1
-            yput_str(tm, "token", r.auth.bearer_token.token)
+            if !redact {
+                yput_str(tm, "token", r.auth.bearer_token.token)
+            }
             yput(am, "bearer_token", tm)
         }
         if r.auth.oauth2 != nil {
@@ -1312,7 +1329,7 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
             }
-            if len(o2.client_secret) > 0 {
+            if !redact && len(o2.client_secret) > 0 {
                 yput_str(om, "client_secret", o2.client_secret)
             }
             if len(o2.scope) > 0 {
@@ -1396,9 +1413,26 @@ fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
     return root, nil
 }
 
+// encode renders a request with secrets intact — file saves and tests.
+fn encode(r: ref PRequest) -> [own yaml.YNode, err] {
+    return encode_mode(r, false)
+}
+
 // marshal renders a request to .posting.yaml text.
 fn marshal(r: ref PRequest) -> [str, err] {
     [n, e] = encode(r)
+    if e != nil {
+        return "", e
+    }
+    return yaml.emit(n), nil
+}
+
+// marshal_redacted renders a request for history: auth credential
+// fields (passwords, bearer token, oauth2 client_secret) are omitted so
+// the stored YAML never carries secret material. Non-secret auth shape
+// (type, usernames, client_id, urls) is preserved for reopen-as-draft.
+fn marshal_redacted(r: ref PRequest) -> [str, err] {
+    [n, e] = encode_mode(r, true)
     if e != nil {
         return "", e
     }
@@ -2381,6 +2415,26 @@ fn plan_req_mode2(r: ref PRequest, envset: ref env.EnvSet, jar: []str, coll_dir:
             return sp
         }
         sp.oauth = op
+    }
+    // Structural auth validation runs even when an explicit Authorization
+    // header wins the wire — a malformed block is still a config error.
+    if r.auth != nil && len(r.auth.type) > 0 && r.auth.type != "oauth2" {
+        if r.auth.type == "basic" && r.auth.basic == nil {
+            sp.err = "auth.type basic requires a basic block"
+            return sp
+        }
+        if r.auth.type == "bearer_token" && r.auth.bearer_token == nil {
+            sp.err = "auth.type bearer_token requires a bearer_token block"
+            return sp
+        }
+        if r.auth.type == "digest" && r.auth.digest == nil {
+            sp.err = "auth.type digest requires a digest block"
+            return sp
+        }
+        if r.auth.type != "basic" && r.auth.type != "bearer_token" && r.auth.type != "digest" {
+            sp.err = "auth.type must be basic|digest|bearer_token|oauth2"
+            return sp
+        }
     }
     // auth — an explicit enabled Authorization row wins over the non-OAuth
     // block (OAuth is carried on SendPlan and authorized later).

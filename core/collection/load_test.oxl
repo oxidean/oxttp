@@ -638,11 +638,13 @@ fn test_plan_req_auth_block_diagnostics() {
     sp3 := plan_req(r3, es, nil, "d")
     testing.expect_streq(sp3.err, "auth.type oauth2 requires an oauth2 block", "missing oauth2 block errors")
 
-    // Credential blocks without a type reach the planner the same way.
+    // Credential blocks without a type are rejected at decode — encode
+    // would otherwise drop them silently on the next save.
     [r4, e4] = decode_src("url: https://api.example.test/x\nauth:\n  basic:\n    username: u\n    password: p\n")
-    testing.expect(e4 == nil, "typeless auth block decodes")
-    sp4 := plan_req(r4, es, nil, "d")
-    testing.expect_streq(sp4.err, "auth.type must be basic|digest|bearer_token|oauth2", "missing auth.type errors")
+    testing.expect(e4 != nil, "typeless auth block rejected at decode")
+    if e4 != nil {
+        testing.expect(find(errors.msg(e4), "auth.type must be basic|digest|bearer_token|oauth2") >= 0, "typeless auth decode error: " + errors.msg(e4))
+    }
 
     // Non-file construction (importers, editor drafts) can carry a type
     // decode would reject; the planner surfaces the same diagnostic.
@@ -651,4 +653,56 @@ fn test_plan_req_auth_block_diagnostics() {
     r5.auth.type = "ntlm"
     sp5 := plan_req(r5, es, nil, "d")
     testing.expect_streq(sp5.err, "auth.type must be basic|digest|bearer_token|oauth2", "unknown auth.type errors")
+}
+
+fn test_plan_req_auth_validation_with_explicit_authorization() {
+    es := plan_env()
+    // An explicit Authorization row wins the wire, but a malformed auth
+    // block is still a config error — validation is not header-gated.
+    [r, e] = decode_src("url: https://api.example.test/x\nheaders:\n  - name: Authorization\n    value: Custom z\nauth:\n  type: digest\n")
+    testing.expect(e == nil, "decode")
+    sp := plan_req(r, es, nil, "d")
+    testing.expect_streq(sp.err, "auth.type digest requires a digest block", "missing digest block errors despite explicit header")
+
+    // Empty credential sub-blocks count as absent — they can't bypass
+    // the requires-block diagnostics.
+    [r2, e2] = decode_src("url: https://api.example.test/x\nauth:\n  type: basic\n  basic: {}\n")
+    testing.expect(e2 == nil, "empty basic block decodes")
+    sp2 := plan_req(r2, es, nil, "d")
+    testing.expect_streq(sp2.err, "auth.type basic requires a basic block", "empty basic block errors")
+
+    [r3, e3] = decode_src("url: https://api.example.test/x\nauth:\n  type: bearer_token\n  bearer_token:\n")
+    testing.expect(e3 == nil, "null bearer block decodes")
+    sp3 := plan_req(r3, es, nil, "d")
+    testing.expect_streq(sp3.err, "auth.type bearer_token requires a bearer_token block", "null bearer block errors")
+}
+
+fn test_marshal_redacted_omits_auth_secrets() {
+    src := "name: N\nurl: https://api.example.test/x\nauth:\n  type: basic\n  basic:\n    username: u-basic\n    password: p-basic\n  digest:\n    username: u-digest\n    password: p-digest\n  bearer_token:\n    token: tok-bearer\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: sec-oauth\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "auth fixture decodes")
+    [full, fe] = marshal(r)
+    testing.expect(fe == nil, "full marshal")
+    testing.expect(find(full, "p-basic") >= 0, "full marshal keeps basic password")
+    testing.expect(find(full, "sec-oauth") >= 0, "full marshal keeps client_secret")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "p-basic") < 0, "basic password omitted")
+    testing.expect(find(red, "p-digest") < 0, "digest password omitted")
+    testing.expect(find(red, "tok-bearer") < 0, "bearer token omitted")
+    testing.expect(find(red, "sec-oauth") < 0, "client_secret omitted")
+    testing.expect(find(red, "password:") < 0, "no password keys")
+    testing.expect(find(red, " token: ") < 0, "no bearer token key")
+    testing.expect(find(red, "client_secret:") < 0, "no client_secret key")
+    testing.expect(find(red, "u-basic") >= 0, "username kept")
+    testing.expect(find(red, "u-digest") >= 0, "digest username kept")
+    testing.expect(find(red, "cid") >= 0, "client_id kept")
+    testing.expect(find(red, "https://issuer.example.test/token") >= 0, "token_url kept")
+    // the redacted YAML still decodes back into a usable draft shape.
+    [rn, pe] = yaml.parse(red)
+    testing.expect(pe == nil, "redacted yaml parses")
+    if pe == nil {
+        [_rd, de] = decode(rn)
+        testing.expect(de == nil, "redacted yaml decodes")
+    }
 }

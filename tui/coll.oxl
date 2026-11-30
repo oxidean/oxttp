@@ -1714,7 +1714,7 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
             m = a.pending.method
             u = a.pending.url
         }
-        [req_yaml, rye] = collection.marshal(a.pending_preq)
+        [req_yaml, rye] = collection.marshal_redacted(a.pending_preq)
         if rye != nil {
             req_yaml = ""
         }

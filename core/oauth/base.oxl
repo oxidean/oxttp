@@ -148,7 +148,7 @@ fn trim_ws(s: str) -> str {
 }
 
 fn is_ws(c: int) -> bool {
-    return c == 32 || c == 9 || c == 10 || c == 13
+    return c == 32 || c == 9 || c == 10 || c == 13 || c == 11 || c == 12
 }
 
 // normalize_scope splits on ASCII whitespace and rejoins with single
