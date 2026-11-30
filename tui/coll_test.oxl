@@ -504,9 +504,10 @@ fn test_env_switch_nav_via_dispatch() {
 }
 
 fn test_draft_preserves_noneditable_body() {
-    // form_data/multipart/file bodies render as a placeholder —
-    // draft_to_request must carry the file's block over verbatim,
-    // never write the placeholder out as content.
+    // WI-0026: form_data/multipart/file bodies are editable — the
+    // placeholder buffer is never written out as content. A body
+    // block with NO editable kind (none of the has_* flags) is the
+    // only residual locked case and still carries verbatim.
     scratch_coll()
     os.writefile_(COLL_SCRATCH + "/requests/up.posting.yaml",
         "name: Up\nmethod: post\nurl: http://x/up\nbody:\n  multipart:\n    - name: f\n      file: ./a.bin\n")
@@ -514,13 +515,16 @@ fn test_draft_preserves_noneditable_body() {
     a.focus = FSidebar
     a.coll.cur = node_idx(a, "Up")
     tree_open(a)
-    testing.expect(body_locked(a), "placeholder body locked")
-    // edits are refused on a locked buffer
+    testing.expect(!body_locked(a), "multipart body editable (WI-0026)")
+    // the parts table seeded from the file, not the placeholder
+    testing.expect_eq(len(a.body_parts), 1, "one part seeded")
+    testing.expect_streq(a.body_parts[0].file, "./a.bin", "file part kept")
+    // runes do not land in the placeholder buffer
     n := len(a.body.lines)
     body_insert(a, "x")
-    testing.expect_eq(len(a.body.lines), n, "insert ignored on locked body")
+    testing.expect_eq(len(a.body.lines), n, "insert ignored on nontext body")
     body_backspace(a)
-    testing.expect_eq(len(a.body.lines), n, "backspace ignored on locked body")
+    testing.expect_eq(len(a.body.lines), n, "backspace ignored on nontext body")
     r := draft_to_request(a)
     testing.expect(r.body != nil, "body carried over")
     testing.expect(r.body.has_multipart, "multipart kind kept")
@@ -713,4 +717,190 @@ fn test_coll_node_attrs_49() {
     testing.expect((a1 & term.AttrItalic) > 0, "preview tab italic")
     d := a.coll.nodes[0]
     testing.expect_eq(coll_node_attrs(a, d), 0, "unopened node unstyled")
+}
+
+// ---------- WI-0026: form_data / multipart / file body editors ----------
+
+// wi26_body_app loads a scratch request whose body block is
+// body_yaml, then focuses the request pane on the Body tab (KHttp
+// tab order: Headers=0, Body=1).
+fn wi26_body_app(body_yaml: str) -> own App {
+    scratch_coll()
+    os.writefile_(COLL_SCRATCH + "/requests/body.posting.yaml",
+        "name: Body\nmethod: post\nurl: http://x/b\n" + body_yaml)
+    a := app_in(COLL_SCRATCH)
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Body")
+    tree_open(a)
+    a.focus = FReqPane
+    a.req_tab = 1
+    return a
+}
+
+fn test_form_data_body_kv_roundtrip() {
+    // spec §2.1/§7.2: form_data renders the shared KV table; edits
+    // serialize back as form_data pairs, enabled:false preserved,
+    // sentinel never lands in the file.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: off\n      value: x\n      enabled: false\n")
+    testing.expect(a.preq.body.has_form_data, "form_data kind loaded")
+    testing.expect(!body_locked(a), "form_data editable")
+    testing.expect_eq(len(a.form_kv.rows), 3, "2 rows + sentinel")
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "row0 name")
+    testing.expect_streq(a.form_kv.rows[1].name, "off", "row1 name")
+    testing.expect(!a.form_kv.rows[1].enabled, "enabled:false kept")
+    // toggle row1 on through the real action path, then serialize
+    a.form_kv.cur = 1
+    kv_toggle(a)
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_form_data, "form_data written back")
+    testing.expect_eq(len(r.body.form_data), 2, "two pairs, sentinel dropped")
+    testing.expect_streq(r.body.form_data[1].name, "off", "pair name kept")
+    testing.expect(r.body.form_data[1].enabled, "toggle landed")
+    testing.expect(!r.body.has_content, "no content block emitted")
+}
+
+fn test_multipart_parts_table_ops() {
+    // spec §7.3: insert/+ append a Text part, ctrl+x deletes,
+    // alt+up/down reorder, ctrl+r toggles enabled.
+    a := wi26_body_app("body:\n  multipart:\n    - name: one\n      value: v1\n    - name: two\n      file: ./f.bin\n      filename: f.bin\n")
+    testing.expect(a.preq.body.has_multipart, "multipart kind loaded")
+    testing.expect_eq(len(a.body_parts), 2, "two parts seeded")
+    testing.expect_streq(a.body_parts[0].value, "v1", "text part value")
+    testing.expect_streq(a.body_parts[1].file, "./f.bin", "file part path")
+    testing.expect(!body_locked(a), "multipart editable")
+    // + adds a part and selects it (sel=2)
+    dispatch(a, kev("+", false, false, false))
+    testing.expect_eq(len(a.body_parts), 3, "+ appended a part")
+    testing.expect(!a.body_parts[2].is_file, "new part defaults Text")
+    testing.expect(a.body_parts[2].enabled, "new part enabled")
+    testing.expect_eq(a.body_parts_sel, 2, "cursor on new part")
+    // alt+up reorders — cursor follows the part
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_streq(a.body_parts[1].name, "", "new part moved up")
+    testing.expect_streq(a.body_parts[2].name, "two", "two moved down")
+    testing.expect_eq(a.body_parts_sel, 1, "cursor follows part")
+    // ctrl+x deletes the selected (empty) part — no confirm
+    dispatch(a, kev("x", true, false, false))
+    testing.expect_eq(len(a.body_parts), 2, "ctrl+x deleted")
+    testing.expect_streq(a.body_parts[0].name, "one", "one kept")
+    testing.expect_streq(a.body_parts[1].name, "two", "two kept")
+    // ctrl+r toggles enabled on the current row
+    was := a.body_parts[a.body_parts_sel].enabled
+    dispatch(a, kev("r", true, false, false))
+    testing.expect(a.body_parts[a.body_parts_sel].enabled != was, "ctrl+r toggled")
+    // draft round-trip keeps the parts verbatim
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    testing.expect_eq(len(r.body.multipart), 2, "parts survive draft")
+    testing.expect(!r.body.has_content, "no content block emitted")
+}
+
+fn test_multipart_inspector_fields() {
+    // spec §7.4: enter opens MPartInsp; field edits commit on close;
+    // Text↔File tab switch never leaves both value+file set.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: old\n")
+    dispatch(a, knamed(term.KeyEnter)) // enter → part-open → inspector
+    testing.expect_eq(top_modal(a), MPartInsp, "inspector open")
+    testing.expect_eq(a.pi_part, 0, "inspector on part 0")
+    // field 0 = type: right arrow switches to File tab, clearing value
+    dispatch(a, knamed(term.KeyRight))
+    testing.expect(a.pi_tab_file, "right → File tab")
+    testing.expect_eq(len(a.pi_value.text), 0, "value cleared on switch")
+    // field 2 on File tab is the path — type a path
+    dispatch(a, knamed(term.KeyTab)) // → name
+    dispatch(a, knamed(term.KeyTab)) // → path
+    feed_text(a, "./up.bin")
+    testing.expect_streq(a.pi_path.text, "./up.bin", "path typed")
+    // tab to filename, content_type, enabled; toggle enabled off
+    dispatch(a, knamed(term.KeyTab)) // filename
+    feed_text(a, "up.bin")
+    dispatch(a, knamed(term.KeyTab)) // content_type
+    feed_text(a, "application/octet-stream")
+    dispatch(a, knamed(term.KeyTab)) // enabled
+    dispatch(a, knamed(term.KeyRight)) // toggle off
+    testing.expect(!a.pi_enabled, "enabled toggled off")
+    // name edit: back to field 1 via shift+tab from enabled? step back twice
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → content_type
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → filename
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → path
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → name
+    // name LineEdit already holds "p"; append "2" → "p2"
+    feed_text(a, "2")
+    dispatch(a, knamed(term.KeyEscape)) // commit + close
+    testing.expect_eq(len(a.modals), 0, "escape closed inspector")
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "p2", "name committed")
+    testing.expect(p.is_file, "is_file committed")
+    testing.expect_streq(p.file, "./up.bin", "path committed")
+    testing.expect_eq(len(p.value), 0, "value stays empty — invariant")
+    testing.expect_streq(p.filename, "up.bin", "filename committed")
+    testing.expect_streq(p.content_type, "application/octet-stream", "ctype committed")
+    testing.expect(!p.enabled, "enabled committed")
+    // draft write-back emits file: not value:
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.body.multipart), 1, "one part out")
+    testing.expect_eq(len(r.body.multipart[0].value), 0, "value empty in file")
+    testing.expect_streq(r.body.multipart[0].file, "./up.bin", "file path out")
+}
+
+fn test_multipart_inspector_f5_stat() {
+    // spec §7.5: f5 on the File tab stats the path — missing shows
+    // "missing" and never disables/removes the part.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: /nonexistent/wi26-nope.bin\n")
+    part_inspect_open(a)
+    // part is already a file part → File tab active, stat ran at open
+    testing.expect_streq(a.pi_stat, "missing", "missing file hint at open")
+    dispatch(a, knamed(term.KeyF1 + 4)) // f5 re-stat
+    testing.expect_streq(a.pi_stat, "missing", "f5 keeps missing hint")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.body_parts), 1, "missing file did not remove part")
+    testing.expect(a.body_parts[0].enabled, "missing file did not disable part")
+    // a real file stats to exists+size
+    os.writefile_(COLL_SCRATCH + "/payload.bin", "hello")
+    a2 := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: " + COLL_SCRATCH + "/payload.bin\n")
+    part_inspect_open(a2)
+    testing.expect_streq(a2.pi_stat, "exists, size=5 bytes", "size counted")
+}
+
+fn test_file_body_path_and_stat() {
+    // spec §7.6: file body renders a path editor; edits + f5 stat;
+    // draft keeps file + content_type shape.
+    a := wi26_body_app("body:\n  file: ./old.bin\n  content_type: application/octet-stream\n")
+    testing.expect(a.preq.body.has_file, "file kind loaded")
+    testing.expect(!body_locked(a), "file body editable")
+    testing.expect_streq(a.body_file.text, "./old.bin", "path seeded")
+    testing.expect_streq(a.file_stat, "missing", "initial stat missing")
+    // runes land in the path LineEdit via the widget text path
+    feed_text(a, "x")
+    testing.expect_streq(a.body_file.text, "./old.binx", "typed into path")
+    // f5 on a real file
+    os.writefile_(COLL_SCRATCH + "/real.bin", "12345")
+    a.body_file = new_line_edit(COLL_SCRATCH + "/real.bin")
+    dispatch(a, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a.file_stat, "exists, size=5 bytes", "f5 stat")
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_file, "file kind written back")
+    testing.expect_streq(r.body.file, COLL_SCRATCH + "/real.bin", "path written")
+    testing.expect_streq(r.body.content_type, "application/octet-stream", "ctype carried")
+    testing.expect(!r.body.has_content, "no content block emitted")
+}
+
+fn test_body_draft_capture_restore_roundtrip() {
+    // spec §7.1: draft_capture/draft_restore carry the WI-0026 body
+    // editor state — the parts table, seed bits and preq round-trip
+    // (this is the tab-switch path: each tab's draft owns its preq).
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    a.body_parts[0].name = "edited"
+    a.body_parts_sel = 0
+    d := draft_capture(a)
+    a2 := new_app()
+    draft_restore(a2, d)
+    testing.expect_eq(len(a2.body_parts), 1, "parts restored")
+    testing.expect_streq(a2.body_parts[0].name, "edited", "edit survived restore")
+    testing.expect_eq(a2.body_seed & 2, 2, "multipart seed bit restored")
+    testing.expect(a2.preq != nil && a2.preq.body != nil && a2.preq.body.has_multipart,
+        "preq restored with the draft")
+    r := draft_to_request(a2)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    testing.expect_streq(r.body.multipart[0].name, "edited", "edit serialized")
 }

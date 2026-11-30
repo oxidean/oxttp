@@ -132,6 +132,7 @@ struct RDraft {
     resp_ck_rows: []str,
     resp_tlr_rows: []str, // gRPC trailers (grpc-status/grpc-message first)
     resp_tr_rows: []str,
+    pi_open: bool,   // MPartInsp was open at capture — restore re-opens it
     // stream-kind editors (gRPC Proto tab / WS draft, corpus §4.1/T1)
     grpc_method: LineEdit,
     grpc_authority: LineEdit,
@@ -147,6 +148,29 @@ struct RDraft {
     oauth_status: str, // safe session authorization status/notes
     opts_text: str,  // read-only Options pane render
     info_text: str,  // Info pane render (description et al.)
+    // WI-0026 body editors — per-kind widget state seeded by
+    // draft_from_request; body_seed bits (1 form_data, 2 multipart,
+    // 4 file) mark which loaded kind the widgets own so
+    // draft_to_request never writes an unseeded table over the file.
+    form_kv: KVTable,
+    body_parts: []model.Part,
+    body_parts_sel: int,
+    body_parts_top: int,
+    body_file: LineEdit,
+    file_stat: str,
+    body_seed: int,
+    // MPartInsp inspector scratch state — edits a copy of the part,
+    // commits back on close (spec §2.3/ADR-0075).
+    pi_part: int,
+    pi_field: int,    // 0 type, 1 name, 2 value|path, 3 filename, 4 ctype, 5 enabled
+    pi_tab_file: bool,
+    pi_name: LineEdit,
+    pi_value: LineEdit,
+    pi_path: LineEdit,
+    pi_filename: LineEdit,
+    pi_ctype: LineEdit,
+    pi_enabled: bool,
+    pi_stat: str,
     preq: own collection.PRequest,
     resp_size: int,
     elapsed_ms: float,
@@ -383,6 +407,24 @@ struct App {
     oauth_status: str,
     opts_text: str,
     info_text: str,
+    // WI-0026 body editors — mirrors RDraft (see there for semantics).
+    form_kv: KVTable,
+    body_parts: []model.Part,
+    body_parts_sel: int,
+    body_parts_top: int,
+    body_file: LineEdit,
+    file_stat: str,
+    body_seed: int,
+    pi_part: int,
+    pi_field: int,
+    pi_tab_file: bool,
+    pi_name: LineEdit,
+    pi_value: LineEdit,
+    pi_path: LineEdit,
+    pi_filename: LineEdit,
+    pi_ctype: LineEdit,
+    pi_enabled: bool,
+    pi_stat: str,
     preq: own collection.PRequest,
     resp_size: int,
     elapsed_ms: float,
@@ -510,6 +552,7 @@ let MGrpcurl = 16
 let MSearch = 17
 let MCurlX = 18
 let MBodyCT = 19
+let MPartInsp = 20
 
 // dispatch effects returned to the loop.
 let ENone = 0
