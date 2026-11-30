@@ -208,6 +208,12 @@ fn img_ensure(a: mut App) {
     if a.img != nil || !a.resp_image {
         return
     }
+    // A non-empty notice means decode already ran and failed/gated —
+    // without this latch a hostile or oversized image re-decodes on
+    // every rendered frame.
+    if len(a.img_notice) > 0 {
+        return
+    }
     if a.img_fmt != IFmtPng && a.img_fmt != IFmtBmp {
         return
     }
