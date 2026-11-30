@@ -1164,20 +1164,80 @@ fn ystr_list(xs: []str) -> own yaml.YNode {
     return n
 }
 
+// cred_name_start/cred_name_char mirror env.is_name_start/is_name_char —
+// $NAME refs take ASCII identifier chars at substitution time.
+fn cred_name_start(c: int) -> bool {
+    return (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || c == 95
+}
+
+fn cred_name_char(c: int) -> bool {
+    return cred_name_start(c) || (c >= 48 && c <= 57)
+}
+
+// cred_ref_names returns the variable names s references under
+// env.substitute semantics: $$ escapes, ${...} takes any text up to the
+// first }, $NAME takes identifier chars. model.find_variables is stricter
+// (identifier-only braced names) — redaction must match what substitution
+// actually resolves, or a ${weird-name} secret leaks via variable_scope.
+fn cred_ref_names(s: str) -> []str {
+    names := mkslice(str, 0)
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) != 36 {
+            i = i + 1
+            continue
+        }
+        if i + 1 >= len(s) {
+            break
+        }
+        c1 := byteat(s, i + 1)
+        if c1 == 36 {
+            i = i + 2
+            continue
+        }
+        if c1 == 123 {
+            close := find(substr(s, i + 2, len(s)), "}")
+            if close < 0 {
+                i = i + 1
+                continue
+            }
+            name := substr(s, i + 2, i + 2 + close)
+            if len(name) > 0 {
+                names = push(names, name)
+            }
+            i = i + 2 + close + 1
+            continue
+        }
+        if cred_name_start(c1) {
+            j := i + 1
+            for j < len(s) && cred_name_char(byteat(s, j)) {
+                j = j + 1
+            }
+            names = push(names, substr(s, i + 1, j))
+            i = j
+            continue
+        }
+        i = i + 1
+    }
+    return names
+}
+
 // has_var_ref reports whether s carries a $-variable reference —
 // redacted snapshots keep such templates (they name a variable, not the
 // secret) while dropping literal credential values.
 fn has_var_ref(s: str) -> bool {
-    return len(model.find_variables(s)) > 0
+    return len(cred_ref_names(s)) > 0
 }
 
-// secret_cred_vars returns the variable names referenced by auth
-// credential fields. Redacted snapshots drop the matching
-// variable_scope.variables entries so a `$SECRET` reference cannot
-// smuggle the literal credential into history.
+// secret_cred_vars returns the variable names reachable from auth
+// credential fields — directly, and transitively through
+// variable_scope.templates ($A whose value is $B exposes B's literal at
+// send time). Redacted snapshots drop the matching
+// variable_scope.variables entries so a `$SECRET` chain cannot smuggle
+// literal credentials into history.
 fn secret_cred_vars(r: ref PRequest) -> []str {
     names := mkslice(str, 0)
-    if r.auth == nil {
+    if r.auth == nil || len(r.auth.type) == 0 {
         return names
     }
     if r.auth.basic != nil {
@@ -1192,6 +1252,25 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
     if r.auth.oauth2 != nil {
         names = collect_var_names(names, r.auth.oauth2.client_secret)
     }
+    if r.variable_scope == nil {
+        return names
+    }
+    // fixpoint: a variable's template may reference a name defined later
+    // in the ordered list, so rescan until no new names appear.
+    for true {
+        before := len(names)
+        i := 0
+        for i < len(r.variable_scope.variables) {
+            kv2 := r.variable_scope.variables[i]
+            if name_listed(names, kv2.name) {
+                names = collect_var_names(names, kv2.value)
+            }
+            i = i + 1
+        }
+        if len(names) == before {
+            break
+        }
+    }
     return names
 }
 
@@ -1199,20 +1278,11 @@ fn collect_var_names(names: []str, s: str) -> []str {
     if len(s) == 0 {
         return names
     }
-    refs := model.find_variables(s)
+    refs := cred_ref_names(s)
     i := 0
     for i < len(refs) {
-        n := refs[i].name
-        found := false
-        j := 0
-        for j < len(names) {
-            if names[j] == n {
-                found = true
-            }
-            j = j + 1
-        }
-        if !found {
-            names = push(names, n)
+        if !name_listed(names, refs[i]) {
+            names = push(names, refs[i])
         }
         i = i + 1
     }

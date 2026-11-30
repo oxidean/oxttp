@@ -731,3 +731,26 @@ fn test_marshal_redacted_keeps_var_refs_drops_secret_vars() {
     testing.expect(find(red2, "literal-cred") < 0, "literal credential absent")
     testing.expect(find(red2, "keepme") >= 0, "unreferenced variable kept")
 }
+
+fn test_marshal_redacted_braced_and_transitive_vars() {
+    // env.substitute accepts any ${...} name — redaction must too, or a
+    // non-identifier variable name leaks its literal into history.
+    src := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    MY-SECRET: braced-cred\nauth:\n  type: oauth2\n  oauth2:\n    grant_type: client_credentials\n    token_url: https://issuer.example.test/token\n    client_id: cid\n    client_secret: ${MY-SECRET}\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "braced fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "braced redacted marshal")
+    testing.expect(find(red, "client_secret: ${MY-SECRET}") >= 0, "braced var ref kept")
+    testing.expect(find(red, "braced-cred") < 0, "braced secret value omitted")
+    testing.expect(find(red, "MY-SECRET:") < 0, "braced var name omitted")
+    // transitive alias: password $A where A: $B and B holds the literal —
+    // both A and B must leave the snapshot.
+    src2 := "name: N\nurl: https://api.example.test/x\nvariable_scope:\n  variables:\n    B: transitive-cred\n    A: $B\nauth:\n  type: basic\n  basic:\n    username: u\n    password: $A\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "transitive fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "transitive redacted marshal")
+    testing.expect(find(red2, "password: $A") >= 0, "alias ref kept")
+    testing.expect(find(red2, "transitive-cred") < 0, "transitive secret value omitted")
+    testing.expect(find(red2, "A:") < 0 && find(red2, "B:") < 0, "alias chain vars omitted")
+}
