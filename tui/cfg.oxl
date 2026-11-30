@@ -1872,6 +1872,8 @@ fn mline_char(a: mut App, m: int, ch: str) {
         a.curl_in.insert(ch)
     } else if m == MSaveResp {
         a.sresp_in.insert(ch)
+    } else if m == MSearch {
+        a.resp_search.insert(ch)
     } else {
         a.var_edit.insert(ch)
     }
@@ -1904,6 +1906,18 @@ fn mline_action(a: mut App, m: int, act: str) {
             a.sresp_in.move(0, false)
         } else if act == "mline-end" {
             a.sresp_in.move(len(a.sresp_in.text), false)
+        }
+    } else if m == MSearch {
+        if act == "mline-backspace" {
+            a.resp_search.backspace()
+        } else if act == "mline-left" {
+            a.resp_search.move(a.resp_search.cur - 1, false)
+        } else if act == "mline-right" {
+            a.resp_search.move(a.resp_search.cur + 1, false)
+        } else if act == "mline-home" {
+            a.resp_search.move(0, false)
+        } else if act == "mline-end" {
+            a.resp_search.move(len(a.resp_search.text), false)
         }
     } else {
         if act == "mline-backspace" {

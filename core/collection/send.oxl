@@ -1,0 +1,192 @@
+package collection
+
+// send_authed is the posting send-path executor for credential-
+// bearing retries (ADR-0069). Today only digest uses it: bare send →
+// 401 + Digest challenge → one credentialed resend. ADR-0070 scoping:
+// the retry targets the same URL; if the retried send redirects
+// internally, the transport's redirect_headers strips Authorization
+// cross-origin (incl. https→http), so no credential carry escapes.
+// Explicit Cookie headers ride the retried request verbatim via the
+// clone, and a second challenge surfaces as the final response
+// rather than looping.
+//
+// Known degradations (tracked, not silent):
+// - The challenge response's Set-Cookie rides the retry but is not
+//   jarred — the jar collects only the final response.
+// - A streaming file body is re-read on the resend; oxl 0.26.0 has no
+//   os.stat to re-verify identity per corpus §7.1.
+
+import "std/net/url"
+
+import "github.com/oxidean/oxttp/core/http"
+import "github.com/oxidean/oxttp/core/model"
+
+// send_authed sends req through t; when d carries digest credentials
+// and the first response is a 401 Digest challenge, it answers the
+// challenge on one retried send. Otherwise it is exactly t.send.
+// Callers must not have an explicit Authorization header already on
+// req — plan_req gates sp.digest on that; the appended header here
+// assumes the slot is free.
+fn send_authed(t: http.Transport, req: ref model.Req, d: ref PBasic) -> [model.Resp, err] {
+    [resp, e] = t.send(req)
+    if e != nil || d == nil {
+        return resp, e
+    }
+    if resp.status != 401 {
+        return resp, nil
+    }
+    ch := http.digest_challenge(resp.headers)
+    if len(ch) == 0 {
+        return resp, nil
+    }
+    // HA2 binds the challenged exchange's method + target — after
+    // redirects that's the wire request line, not the draft's (hops
+    // record the URL that produced each redirect; the challenged
+    // exchange is never a hop, it is resp itself).
+    er := http.eff_digest_req(resp, req.method, req.url)
+    [auth, ae] = http.digest_authorization(d.username, d.password, "", ch, er.method, er.target)
+    if ae != nil {
+        // keep the 401 as the final response — the reason rides
+        // stream_error so callers record the response AND the why.
+        resp.stream_error = errors.msg(ae)
+        return resp, nil
+    }
+    r2 := req_clone(req)
+    r2.headers = push(r2.headers, model.Header{name: "Authorization", value: auth})
+    // corpus §7.6 "cookies re-attached": the challenge's Set-Cookie
+    // pairs ride the retry (attributes stripped — they are cookie
+    // metadata, not value).
+    sc := ""
+    scn := ""
+    scv := mkslice(str, 0)
+    sci := 0
+    for sci < len(resp.headers) {
+        if strings.upper(resp.headers[sci].name) == "SET-COOKIE" {
+            nv := resp.headers[sci].value
+            se := find(nv, ";")
+            if se >= 0 {
+                nv = substr(nv, 0, se)
+            }
+            nv = strings.trim(nv)
+            // name=value only — the jar drops bare tokens, so does the
+            // carry (h1 jar-lite parity).
+            eq := find(nv, "=")
+            if eq > 0 {
+                // later same-named challenge cookies replace earlier
+                // ones — a "sid=old; sid=new" wire order must not send
+                // the stale first pair (jar replace-by-name parity).
+                di := -1
+                di2 := 0
+                for di2 < len(scv) {
+                    e2 := find(scv[di2], "=")
+                    if e2 > 0 && substr(scv[di2], 0, e2) == substr(nv, 0, eq) {
+                        di = di2
+                    }
+                    di2 = di2 + 1
+                }
+                if di >= 0 {
+                    scv[di] = nv
+                } else {
+                    scv = push(scv, nv)
+                    scn = scn + ";" + substr(nv, 0, eq) + ";"
+                }
+            }
+        }
+        sci = sci + 1
+    }
+    sci = 0
+    for sci < len(scv) {
+        if len(sc) > 0 {
+            sc = sc + "; "
+        }
+        sc = sc + scv[sci]
+        sci = sci + 1
+    }
+    if len(sc) > 0 {
+        merged := false
+        hi := 0
+        for hi < len(r2.headers) {
+            if !merged && strings.upper(r2.headers[hi].name) == "COOKIE" {
+                // a carried challenge cookie replaces a same-named pair —
+                // jar replace-by-name, not stale-first append.
+                kept := ""
+                rest := r2.headers[hi].value
+                for len(rest) > 0 {
+                    one := rest
+                    se2 := find(rest, ";")
+                    if se2 >= 0 {
+                        one = substr(rest, 0, se2)
+                        rest = substr(rest, se2 + 1, len(rest))
+                    } else {
+                        rest = ""
+                    }
+                    one = strings.trim(one)
+                    eq2 := find(one, "=")
+                    dup := eq2 > 0 && find(scn, ";" + substr(one, 0, eq2) + ";") >= 0
+                    if len(one) > 0 && !dup {
+                        if len(kept) > 0 {
+                            kept = kept + "; "
+                        }
+                        kept = kept + one
+                    }
+                }
+                if len(kept) > 0 {
+                    r2.headers[hi].value = kept + "; " + sc
+                } else {
+                    r2.headers[hi].value = sc
+                }
+                merged = true
+            }
+            hi = hi + 1
+        }
+        if !merged {
+            r2.headers = push(r2.headers, model.Header{name: "Cookie", value: sc})
+        }
+    }
+    [retry, re2] = t.send(r2)
+    if re2 != nil {
+        return retry, re2
+    }
+    // the 401 was itself a wire exchange — hang it off the retry so
+    // install_resp can jar its Set-Cookie under the challenged
+    // origin. hops stays redirect-pure for the "hops: N" rendering.
+    ch_url := req.url
+    if resp.hops != nil && len(resp.hops) > 0 {
+        lh := resp.hops[len(resp.hops) - 1]
+        loc := http.hdr_get(lh.headers, "location")
+        if len(loc) > 0 {
+            [bu, be3] = url.parse(lh.url)
+            if be3 == nil {
+                [nu, ne3] = http.resolve_location(bu, loc)
+                if ne3 == nil {
+                    ch_url = nu.string()
+                }
+            }
+        }
+    }
+    retry.challenge = new(model.Hop{req_head: resp.req_head, status: resp.status, reason: resp.reason, version: resp.version, headers: resp.headers, body: resp.body, elapsed_ms: resp.elapsed_ms, remote: resp.remote, url: ch_url})
+    return retry, nil
+}
+
+// req_target is the RFC-2617 digest `uri` directive — the same
+// request-target the wire emits (u.request_uri()), so the HA2 hash
+// can't diverge on fragments or non-canonical percent-encoding.
+fn req_target(u: str) -> str {
+    [p, e] = url.parse(u)
+    if e != nil {
+        return "/"
+    }
+    return p.request_uri()
+}
+
+fn req_clone(req: ref model.Req) -> own model.Req {
+    r := new(model.Req{method: req.method, url: req.url, headers: nil, body: req.body, timeout_ms: req.timeout_ms, follow: req.follow, max_redirects: req.max_redirects, httpver: req.httpver, synth: req.synth, verify: req.verify, jar_off: req.jar_off, h2: req.h2, ssl_min: req.ssl_min, ssl_max: req.ssl_max, cert_pem: req.cert_pem, key_pem: req.key_pem, proxies: req.proxies, proxy_env: req.proxy_env, no_proxy: req.no_proxy, proxy_go: req.proxy_go, cgi: req.cgi, max_body_bytes: req.max_body_bytes})
+    // element-wise copy — sharing the backing array would let the
+    // retry's header edits write through to the caller's request.
+    i := 0
+    for i < len(req.headers) {
+        r.headers = push(r.headers, req.headers[i])
+        i = i + 1
+    }
+    return r
+}
