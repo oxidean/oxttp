@@ -511,3 +511,31 @@ fn test_jsonpath_filter_depth_budget() {
     testing.expect(find(errors.msg(e), "exceeds 256 levels") >= 0, "depth error text")
     expect_val("[{\"id\":1}]", expr, "1")
 }
+
+// ---------- WI-0024 public JSON tree entries ----------
+
+fn test_eval_jsonpath_public() {
+    [root, e] = parse_json("{\"a\":{\"b\":[7,8]},\"c\":1}")
+    testing.expect(e == nil, "parse_json err")
+    [paths, e2] = eval_jsonpath(root, "$.a.b[*]")
+    testing.expect(e2 == nil, "eval err")
+    testing.expect_eq(len(paths), 2, "wildcard hit count")
+    testing.expect_eq(jwalk(root, paths[0]), 2, "first hit num")
+    testing.expect_eq(jwalk(root, paths[1]), 2, "second hit num")
+    testing.expect_streq(jpath_str(paths[0]), "$.a.b[0]", "path0 render")
+    testing.expect_streq(jpath_str(paths[1]), "$.a.b[1]", "path1 render")
+    [rpaths, e3] = eval_jsonpath(root, "$")
+    testing.expect(e3 == nil && len(rpaths) == 1, "root eval")
+    testing.expect_streq(jpath_str(rpaths[0]), "$", "root render")
+    [_, e4] = eval_jsonpath(root, "$.a[")
+    testing.expect(e4 != nil, "malformed query rejected")
+}
+
+fn test_jpath_str_quoting() {
+    [root, e] = parse_json("{\"a b\":{\"x\":1}}")
+    testing.expect(e == nil, "parse")
+    [paths, e2] = eval_jsonpath(root, "$[\"a b\"].x")
+    testing.expect(e2 == nil, "eval err")
+    testing.expect_eq(len(paths), 1, "quoted member hit")
+    testing.expect_streq(jpath_str(paths[0]), "$[\"a b\"].x", "quoted render")
+}

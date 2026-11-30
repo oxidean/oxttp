@@ -563,3 +563,10 @@ fn jemit(j: ref JVal) -> str {
     b = jemit_into(j, b)
     return b as str
 }
+
+// parse_json — public entry over jparse for non-capture consumers
+// (the TUI JSON tree, WI-0024). Same contract: a complete JSON
+// document or an "invalid JSON" error.
+fn parse_json(text: str) -> [own JVal, err] {
+    return jparse(text)
+}

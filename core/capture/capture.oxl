@@ -2777,3 +2777,39 @@ fn jemit_path_rec(cur: ref JVal, p: JPath, off: int, b: []byte) -> []byte {
 fn jemit_path_into(root: ref JVal, p: JPath, b: []byte) -> []byte {
     return jemit_path_rec(root, p, 0, b)
 }
+
+// ---------- public query/tree entries (WI-0024 JSON tree) ----------
+
+// eval_jsonpath parses query and evaluates it from the document root,
+// returning matching paths. Paths may repeat across union branches —
+// callers dedupe or tolerate; the tree filter only marks hits, so
+// duplicates are harmless. Errors carry the JSONPath parser's message.
+fn eval_jsonpath(root: ref JVal, query: str) -> [[]JPath, err] {
+    [q, e] = parse_path(query)
+    if e != nil {
+        return nil, e
+    }
+    return jq_eval(q, jpath_root(root), root), nil
+}
+
+// jpath_str renders a JPath as upstream-style $-path text for the
+// tree's copy-path action: $.name[0].deep; member names that are not
+// identifiers emit the ["name"] bracket form with JSON escaping.
+fn jpath_str(p: JPath) -> str {
+    out := "$"
+    i := 0
+    for i < len(p.steps) {
+        st := p.steps[i]
+        i = i + 1
+        if st.is_idx {
+            out = out + "[" + itoa(st.idx) + "]"
+        } else if is_ident(st.name) {
+            out = out + "." + st.name
+        } else {
+            nb := mkslice(byte, 0)
+            nb = jesc_into(nb, st.name)
+            out = out + "[\"" + (nb as str) + "\"]"
+        }
+    }
+    return out
+}
