@@ -96,6 +96,16 @@ fn test_dotenv_template_literal_dollar_and_reference() {
     }
 }
 
+fn test_dotenv_templates_first_line_offsets_warns() {
+    [p, e] = parse_dotenv_templates("=bad\nOK=1\n", 7)
+    testing.expect(e == nil, "template parse")
+    testing.expect_eq(len(p.warns), 1, "one warning")
+    if len(p.warns) == 1 {
+        testing.expect_streq(p.warns[0], "dotenv: line 7: empty name ignored", "warning uses first_line offset")
+    }
+    testing.expect_eq(len(p.vars), 1, "valid var kept")
+}
+
 fn test_dotenv_posting_warns() {
     prior := new(EnvSet)
     [p, e] = parse_dotenv("POSTING_A=1\nOK=2\n", prior)
