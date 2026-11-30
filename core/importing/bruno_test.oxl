@@ -421,6 +421,87 @@ fn test_review_existing_base_unrepresentable_line_isolated() {
     os.remove_all(dir)
 }
 
+fn test_review_existing_base_salvage_warns_real_line() {
+    dir := review_scratch("base-warn-line")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\n=noname\nFALLBACK=${MISSING:-x}\nAPI=\"https://${HOST}/v1\"\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 2, "representable base vars retained")
+    testing.expect_eq(len(bo.warns), 1, "one salvage warning")
+    if len(bo.warns) == 1 {
+        testing.expect_streq(bo.warns[0], "dotenv: line 2: empty name ignored", "warning names source line")
+    }
+    os.remove_all(dir)
+}
+
+fn test_review_existing_base_salvage_skips_multiline_value() {
+    dir := review_scratch("base-multiline")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\nA=\"first\nsecond ${HOST}\nthird\"\nGOOD=ok\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 2, "vars around skipped multiline value")
+    if len(bo.vars) == 2 {
+        testing.expect_streq(bo.vars[0].name, "HOST", "first var")
+        testing.expect_streq(bo.vars[1].name, "GOOD", "var after multiline value")
+    }
+    testing.expect_eq(len(bo.warns), 0, "continuation lines produce no warnings")
+    os.remove_all(dir)
+}
+
+fn test_review_existing_base_salvage_single_quote_multiline() {
+    dir := review_scratch("base-single-quote")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\nA='one\nTWO=notavar\n# notacomment\nthree'\nGOOD=ok\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 2, "vars around skipped single-quoted value")
+    if len(bo.vars) == 2 {
+        testing.expect_streq(bo.vars[0].name, "HOST", "first var")
+        testing.expect_streq(bo.vars[1].name, "GOOD", "var after skipped value")
+    }
+    testing.expect_eq(len(bo.warns), 0, "assignment-shaped continuation lines stay skipped")
+    os.remove_all(dir)
+}
+
+fn test_review_existing_base_salvage_escaped_quote() {
+    dir := review_scratch("base-escaped-quote")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\nA=\"x\\\"y\nstill ${HOST}\nend\"\nGOOD=ok\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 2, "vars around escaped-quote multiline value")
+    if len(bo.vars) == 2 {
+        testing.expect_streq(bo.vars[0].name, "HOST", "first var")
+        testing.expect_streq(bo.vars[1].name, "GOOD", "var after skipped value")
+    }
+    testing.expect_eq(len(bo.warns), 0, "escaped quote does not end the skipped value early")
+    os.remove_all(dir)
+}
+
+fn test_review_existing_base_salvage_warns_after_skipped_block() {
+    dir := review_scratch("base-warn-after-skip")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\nA=\"first\nsecond\nthird\"\n=bad\nGOOD=ok\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 2, "vars around skipped value and bad line")
+    testing.expect_eq(len(bo.warns), 1, "one warning after skipped block")
+    if len(bo.warns) == 1 {
+        testing.expect_streq(bo.warns[0], "dotenv: line 5: empty name ignored", "warning names post-skip source line")
+    }
+    os.remove_all(dir)
+}
+
+fn test_review_existing_base_salvage_eof_unterminated() {
+    dir := review_scratch("base-eof-unterminated")
+    os.mkdir_all(dir)
+    os.writefile_(dir + "/posting.env", "HOST=example.test\nA=\"first\nsecond\n")
+    bo := existing_base(dir)
+    testing.expect_eq(len(bo.vars), 1, "only the var before the unterminated value")
+    if len(bo.vars) == 1 {
+        testing.expect_streq(bo.vars[0].name, "HOST", "first var")
+    }
+    testing.expect_eq(len(bo.warns), 0, "unterminated tail produces no warnings")
+    os.remove_all(dir)
+}
+
 fn test_postman_apikey_folder_override_wins_before_defaults() {
     src := "{\"info\":{\"name\":\"Scoped\",\"schema\":\"https://schema.getpostman.com/json/collection/v2.1.0/collection.json\"}," +
         "\"variable\":[{\"key\":\"TARGET\",\"value\":\"header\"},{\"key\":\"PLACEMENT\",\"value\":\"{{TARGET}}\"}]," +

@@ -356,7 +356,9 @@ fn environment_data(vars: []model.KV) -> [str, err] {
 
 // existing_base — base vars already in dir/posting.env, so added
 // environments can repeat dependent base vars (upstream existingBase).
-// Returns vars + warnings; missing/unparseable file → empty.
+// Returns vars + warnings; a missing file is empty, while one that fails
+// template parsing is salvaged line-by-line so a single bad line cannot
+// drop the rest.
 fn existing_base(dir: str) -> own BaseOut {
     bo := new(BaseOut)
     bo.vars = mkslice(model.KV, 0)
@@ -366,22 +368,41 @@ fn existing_base(dir: str) -> own BaseOut {
         return bo
     }
     text := os.readfile_(path)
-    [dp, perr] = env.parse_dotenv_templates(text)
+    [dp, perr] = env.parse_dotenv_templates(text, 1)
     if perr != nil {
         // Template parsing is strict because it is lossless. A single
         // unsupported expression (notably ${NAME:-default}, which has no
         // exact model-template form) must not discard unrelated variables
         // that can round-trip; keep those lines and omit only the
-        // unrepresentable ones.
+        // unrepresentable ones. Each physical line is parsed at its real
+        // line number so warnings point at the source; a quoted value
+        // that runs past its line (unsupported here) has its
+        // continuation lines skipped rather than parsed as assignments.
         pos := 0
+        lineno := 0
+        skipq := 0
         for pos <= len(text) {
             eol := pos
             for eol < len(text) && byteat(text, eol) != 10 {
                 eol = eol + 1
             }
-            line := substr(text, pos, eol) + "\n"
+            raw := substr(text, pos, eol)
+            if len(raw) > 0 && byteat(raw, len(raw) - 1) == 13 {
+                raw = substr(raw, 0, len(raw) - 1)
+            }
             pos = eol + 1
-            [lp, lerr] = env.parse_dotenv_templates(line)
+            lineno = lineno + 1
+            if skipq != 0 {
+                // inside a quoted value that ran past its first line:
+                // consume whole lines until the closing quote (or EOF).
+                // Escape state does not cross a physical line: a trailing
+                // backslash escapes the "\n" joiner, not the next byte.
+                if salvage_scan_closed(raw, skipq) {
+                    skipq = 0
+                }
+                continue
+            }
+            [lp, lerr] = env.parse_dotenv_templates(raw + "\n", lineno)
             if lerr == nil {
                 li := 0
                 for li < len(lp.vars) {
@@ -392,6 +413,11 @@ fn existing_base(dir: str) -> own BaseOut {
                 for lw < len(lp.warns) {
                     bo.warns = push(bo.warns, lp.warns[lw])
                     lw = lw + 1
+                }
+            } else {
+                qo := salvage_quote_open(raw)
+                if qo.quote != 0 {
+                    skipq = qo.quote
                 }
             }
         }
@@ -406,4 +432,72 @@ fn existing_base(dir: str) -> own BaseOut {
         i = i + 1
     }
     return bo
+}
+
+// SalvageQuote is the state of an unterminated quoted value found while
+// salvaging: quote is the quote byte; quote == 0 means raw is not such a
+// line.
+struct SalvageQuote { quote: int }
+
+// salvage_quote_open reports whether raw is an assignment whose value
+// starts with ' or " and does not close on the same line — the same
+// shape upstream scan() extends onto following lines.
+fn salvage_quote_open(raw: str) -> own SalvageQuote {
+    qo := new(SalvageQuote)
+    qo.quote = 0
+    t := raw
+    lo := 0
+    for lo < len(t) && (byteat(t, lo) == 32 || byteat(t, lo) == 9) {
+        lo = lo + 1
+    }
+    t = substr(t, lo, len(t))
+    if len(t) >= 7 && substr(t, 0, 7) == "export " {
+        t = substr(t, 7, len(t))
+        lo2 := 0
+        for lo2 < len(t) && byteat(t, lo2) == 32 {
+            lo2 = lo2 + 1
+        }
+        t = substr(t, lo2, len(t))
+    }
+    eq := find(t, "=")
+    if eq < 0 {
+        return qo
+    }
+    v := substr(t, eq + 1, len(t))
+    vlo := 0
+    for vlo < len(v) && (byteat(v, vlo) == 32 || byteat(v, vlo) == 9) {
+        vlo = vlo + 1
+    }
+    v = substr(v, vlo, len(v))
+    if len(v) == 0 {
+        return qo
+    }
+    q := byteat(v, 0)
+    if q != 34 && q != 39 {
+        return qo
+    }
+    body := substr(v, 1, len(v))
+    if env.closing_quote(body, q) >= 0 {
+        return qo
+    }
+    qo.quote = q
+    return qo
+}
+
+// salvage_scan_closed scans one continuation line for the closing quote,
+// honoring backslash escapes like env.closing_quote.
+fn salvage_scan_closed(raw: str, quote: int) -> bool {
+    i := 0
+    for i < len(raw) {
+        c := byteat(raw, i)
+        if c == 92 {
+            i = i + 2
+            continue
+        }
+        if c == quote {
+            return true
+        }
+        i = i + 1
+    }
+    return false
 }
