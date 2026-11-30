@@ -71,6 +71,9 @@ fn test_tree_filter_hits_and_bad() {
     tree_apply_filter(t, "")
     testing.expect(!t.filter_bad, "clear resets flag")
     testing.expect_eq(len(t.hits), 0, "clear drops hits")
+    // "$" matches the root — match-all, never an empty tree
+    tree_apply_filter(t, "$")
+    testing.expect_eq(len(t.rows), 4, "root filter keeps all rows")
 }
 
 fn test_tree_sel_nav() {

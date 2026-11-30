@@ -150,24 +150,6 @@ fn jpath_same(a: capture.JPath, b: capture.JPath) -> bool {
     return true
 }
 
-// jpath_prefix — true when a's steps are a prefix of b's (a == b
-// counts; callers wanting strict prefix check len first).
-fn jpath_prefix(a: capture.JPath, b: capture.JPath) -> bool {
-    if len(a.steps) > len(b.steps) {
-        return false
-    }
-    i := 0
-    for i < len(a.steps) {
-        sa := a.steps[i]
-        sb := b.steps[i]
-        if sa.is_idx != sb.is_idx || sa.idx != sb.idx || sa.name != sb.name {
-            return false
-        }
-        i = i + 1
-    }
-    return true
-}
-
 fn path_listed(paths: []capture.JPath, p: capture.JPath) -> bool {
     i := 0
     for i < len(paths) {
@@ -297,8 +279,7 @@ fn tree_walk(t: mut JTree, j: ref capture.JVal, p: capture.JPath, depth: int, un
             }
             t.rows = push(t.rows, JNode{path: cp, depth: depth, key: key,
                 kind: m.kind, preview: tree_preview(m), has_kids: has_kids,
-                expanded: exp,
-                hit: filtering && str_in_sorted(t.hit_exact, pk)})
+                expanded: exp, hit: filtering && vis > 0})
             t.node_count = t.node_count + 1
             if has_kids && exp {
                 tree_walk(t, m, cp, depth + 1, under_hit || is_hit)
@@ -479,10 +460,26 @@ fn tree_apply_filter(t: mut JTree, query: str) {
         tree_flatten(t)
         return
     }
-    if len(hits) > TREE_FILTER_HIT_CAP {
-        hits = hits[0:TREE_FILTER_HIT_CAP]
+    // A zero-step hit is the document root itself ($) — it matches
+    // everything, so filtering is a no-op rather than an empty tree.
+    kept := mkslice(capture.JPath, 0)
+    i := 0
+    root_hit := false
+    for i < len(hits) {
+        if len(hits[i].steps) == 0 {
+            root_hit = true
+        } else {
+            kept = push(kept, hits[i])
+        }
+        i = i + 1
     }
-    t.hits = hits
+    if root_hit {
+        kept = mkslice(capture.JPath, 0)
+    }
+    if len(kept) > TREE_FILTER_HIT_CAP {
+        kept = kept[0:TREE_FILTER_HIT_CAP]
+    }
+    t.hits = kept
     tree_flatten(t)
 }
 

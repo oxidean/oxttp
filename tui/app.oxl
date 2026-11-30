@@ -791,6 +791,7 @@ fn resp_pane_bindings(a: ref App) -> []Binding {
             bs = push(bs, bind("s", "save-response"))
             bs = push(bs, bind("f3", "body-pager"))
             bs = push(bs, bind("f4", "body-editor"))
+            bs = push(bs, bind("escape", "jtree-escape"))
             return bs
         }
         // §4.14 text view keys
@@ -1741,6 +1742,10 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
             } else if st == TE_NONE {
                 a.degrade("no JSON body to tree")
             }
+        }
+    } else if act == "jtree-escape" {
+        if a.tree != nil && len(a.tree.filter) > 0 {
+            tree_apply_filter(a.tree, "")
         }
     } else if act == "jtree-up" {
         if a.tree != nil {
