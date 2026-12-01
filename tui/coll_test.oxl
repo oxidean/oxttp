@@ -1031,3 +1031,71 @@ fn test_kv_reorder_pins_preview_tab() {
     dispatch(a, knamed_mod(term.KeyUp, false, true, false))
     testing.expect(!a.tabs[a.cur_tab].preview, "reorder pinned preview tab")
 }
+
+fn test_wi26_noop_edits_do_not_pin_preview() {
+    // destructive file-path edits and form sentinel operations pin only
+    // when they really mutate the draft.
+    a := wi26_body_app("body:\n  file: ./old.bin\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "file body opened as preview")
+    a.body_file.cur = 0
+    dispatch(a, knamed(term.KeyBackspace))
+    a.body_file.cur = len(a.body_file.text)
+    dispatch(a, knamed(term.KeyDelete))
+    dispatch(a, kev("z", true, false, false))
+    testing.expect(a.tabs[a.cur_tab].preview, "no-op path edits do not pin")
+    a.body_file.cur = len(a.body_file.text)
+    dispatch(a, knamed(term.KeyBackspace))
+    testing.expect(!a.tabs[a.cur_tab].preview, "real path deletion pins")
+
+    a2 := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n")
+    testing.expect(a2.tabs[a2.cur_tab].preview, "form body opened as preview")
+    a2.form_kv.cur = len(a2.form_kv.rows) - 1
+    dispatch(a2, kev("r", true, false, false))
+    dispatch(a2, kev("x", true, false, false))
+    testing.expect(a2.tabs[a2.cur_tab].preview, "sentinel toggle/delete do not pin")
+    a2.form_kv.cur = 0
+    dispatch(a2, kev("r", true, false, false))
+    testing.expect(!a2.tabs[a2.cur_tab].preview, "real form toggle pins")
+}
+
+fn test_part_inspect_restore_clears_stale_modal() {
+    // restore is deterministic: an incoming draft whose inspector was
+    // closed clears an inspector left live by the outgoing editor.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    dopen := draft_capture(a)
+    a.modals = mkslice(int, 0)
+    dclosed := draft_capture(a)
+    draft_restore(a, dopen)
+    testing.expect_eq(top_modal(a), MPartInsp, "open state restored")
+    draft_restore(a, dclosed)
+    testing.expect_eq(len(a.modals), 0, "closed incoming draft clears stale inspector")
+    testing.expect_streq(a.body_parts[0].name, "p", "incoming part unchanged")
+}
+
+fn test_wi26_view_ops_do_not_pin_preview() {
+    // preview tabs pin on draft mutation only — inspector open/close,
+    // file-path cursor movement, and stat refresh are view operations.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "opened as preview")
+    part_inspect_open(a)
+    testing.expect(a.tabs[a.cur_tab].preview, "opening inspector does not pin")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect(a.tabs[a.cur_tab].preview, "unchanged inspector close does not pin")
+    part_inspect_open(a)
+    a.pi_field = 1
+    feed_text(a, "x")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect(!a.tabs[a.cur_tab].preview, "edited inspector close pins")
+
+    a2 := wi26_body_app("body:\n  file: ./old.bin\n")
+    testing.expect(a2.tabs[a2.cur_tab].preview, "file body opened as preview")
+    dispatch(a2, knamed(term.KeyLeft))
+    dispatch(a2, knamed(term.KeyRight))
+    dispatch(a2, knamed(term.KeyHome))
+    dispatch(a2, knamed(term.KeyEnd))
+    dispatch(a2, knamed(term.KeyF1 + 4))
+    testing.expect(a2.tabs[a2.cur_tab].preview, "path cursor/stat do not pin")
+    feed_text(a2, "x")
+    testing.expect(!a2.tabs[a2.cur_tab].preview, "path edit pins")
+}

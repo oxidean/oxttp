@@ -319,14 +319,12 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.pi_ctype = d.pi_ctype
     a.pi_enabled = d.pi_enabled
     a.pi_stat = d.pi_stat
-    if d.pi_open {
-        // spec §4: inspector open state round-trips — the scratch
-        // fields above already carry its cursor/values. The modal
-        // stack is replaced, not appended to: restore only runs with
-        // no live modals today, but a stale stack would bury
-        // MPartInsp under another modal and its pop_modal would
-        // dismiss the wrong one.
-        a.modals = mkslice(int, 0)
+    // spec §4: inspector open state round-trips — the scratch fields
+    // above already carry its cursor/values. Restore is deterministic:
+    // the modal stack derives only from the incoming draft, never from
+    // whichever modal was live in the outgoing editor.
+    a.modals = mkslice(int, 0)
+    if d.pi_open && d.pi_part >= 0 && d.pi_part < len(a.body_parts) {
         a.modals = push(a.modals, MPartInsp)
     }
     a.body = copy_tv(d.body)
@@ -1668,58 +1666,72 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         if len(a.body_file.text) > 0 {
             a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text, a.env, sub_body_vars(a))
         }
-        pin_tab(a)
     } else if act == "file-path-left" {
         a.body_file.move(a.body_file.cur - 1, false)
         a.file_stat = ""
-        pin_tab(a)
     } else if act == "file-path-right" {
         a.body_file.move(a.body_file.cur + 1, false)
         a.file_stat = ""
-        pin_tab(a)
     } else if act == "file-path-word-back" {
         a.body_file.word_back()
         a.file_stat = ""
-        pin_tab(a)
     } else if act == "file-path-word-fwd" {
         a.body_file.word_fwd()
         a.file_stat = ""
-        pin_tab(a)
     } else if act == "file-path-home" {
         a.body_file.move(0, false)
         a.file_stat = ""
-        pin_tab(a)
     } else if act == "file-path-end" {
         a.body_file.move(len(a.body_file.text), false)
-        pin_tab(a)
     } else if act == "file-path-backspace" {
+        before := a.body_file.text
         a.body_file.backspace()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-del" {
+        before := a.body_file.text
         a.body_file.del_right()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-del-word" {
+        before := a.body_file.text
         a.body_file.del_word_back()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-del-start" {
+        before := a.body_file.text
         a.body_file.del_to_start()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-del-end" {
+        before := a.body_file.text
         a.body_file.del_to_end()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-undo" {
+        before := a.body_file.text
         a.body_file.undo()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "file-path-redo" {
+        before := a.body_file.text
         a.body_file.redo()
         a.file_stat = ""
-        pin_tab(a)
+        if a.body_file.text != before {
+            pin_tab(a)
+        }
     } else if act == "body-pager" {
         // f3 pager — resp body uses pager_json when the body is JSON.
         cmd := a.pager
@@ -2183,8 +2195,10 @@ fn kv_toggle(a: mut App) {
     } else if w == 1 {
         a.query_kv.toggle()
     } else if w == 6 {
-        a.form_kv.toggle()
-        pin_tab(a)
+        if !a.form_kv.is_sentinel() {
+            a.form_kv.toggle()
+            pin_tab(a)
+        }
     }
 }
 
@@ -2200,8 +2214,10 @@ fn kv_del(a: mut App) {
     } else if w == 5 {
         a.proto_paths.del_row()
     } else if w == 6 {
-        a.form_kv.del_row()
-        pin_tab(a)
+        if !a.form_kv.is_sentinel() {
+            a.form_kv.del_row()
+            pin_tab(a)
+        }
     }
 }
 
@@ -2751,7 +2767,6 @@ fn part_inspect_open(a: mut App) {
         a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a))
     }
     push_modal(a, MPartInsp)
-    pin_tab(a)
 }
 
 // pi_set_file switches the type tab — clears the other field so the
@@ -2772,6 +2787,7 @@ fn pi_set_file(a: mut App, on: bool) {
     if on && len(a.pi_path.text) > 0 {
         a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a))
     }
+    pin_tab(a)
 }
 
 // hdr_safe strips only characters that cannot occur in a wire header
@@ -2801,7 +2817,8 @@ fn pi_commit(a: mut App) {
     if i < 0 || i >= len(a.body_parts) {
         return
     }
-    p := a.body_parts[i]
+    orig := a.body_parts[i]
+    p := orig
     // sanitize only edited fields — the part still holds the loaded
     // values, so an unchanged scratch writes back verbatim and an
     // open+close is a no-op.
@@ -2826,13 +2843,39 @@ fn pi_commit(a: mut App) {
         p.file = ""
     }
     a.body_parts[i] = p
-    pin_tab(a)
+    if p.name != orig.name || p.filename != orig.filename || p.content_type != orig.content_type ||
+        p.enabled != orig.enabled || p.is_file != orig.is_file || p.file != orig.file || p.value != orig.value {
+        pin_tab(a)
+    }
+}
+
+// pi_le_text reads the active text field — used to distinguish real
+// mutations from no-op destructive edits for preview pinning.
+fn pi_le_text(a: ref App) -> str {
+    f := a.pi_field
+    if f == 1 {
+        return a.pi_name.text
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return a.pi_path.text
+        }
+        return a.pi_value.text
+    }
+    if f == 3 {
+        return a.pi_filename.text
+    }
+    if f == 4 {
+        return a.pi_ctype.text
+    }
+    return ""
 }
 
 // pi_le_* route text editing to the LineEdit behind the active field
 // (1 name, 2 value|path per tab, 3 filename, 4 content type; fields
 // 0 type and 5 enabled are toggles, not text).
 fn pi_le_insert(a: mut App, ch: str) {
+    before := pi_le_text(a)
     f := a.pi_field
     if f == 1 {
         a.pi_name.insert(ch)
@@ -2848,9 +2891,13 @@ fn pi_le_insert(a: mut App, ch: str) {
     } else if f == 4 {
         a.pi_ctype.insert(ch)
     }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
 }
 
 fn pi_le_bs(a: mut App) {
+    before := pi_le_text(a)
     f := a.pi_field
     if f == 1 {
         a.pi_name.backspace()
@@ -2866,9 +2913,13 @@ fn pi_le_bs(a: mut App) {
     } else if f == 4 {
         a.pi_ctype.backspace()
     }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
 }
 
 fn pi_le_del(a: mut App) {
+    before := pi_le_text(a)
     f := a.pi_field
     if f == 1 {
         a.pi_name.del_right()
@@ -2883,6 +2934,9 @@ fn pi_le_del(a: mut App) {
         a.pi_filename.del_right()
     } else if f == 4 {
         a.pi_ctype.del_right()
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
     }
 }
 
@@ -2973,6 +3027,7 @@ fn pi_action(a: mut App, act: str) -> int {
             pi_set_file(a, act == "pi-right")
         } else if a.pi_field == 5 {
             a.pi_enabled = !a.pi_enabled
+            pin_tab(a)
         } else {
             d := 1
             if act == "pi-left" {

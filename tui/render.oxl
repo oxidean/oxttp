@@ -114,6 +114,69 @@ fn put_str(scr: mut term.AnsiScreen, x: int, y: int, s: str, fg: int, attr: int)
     put_str_max(scr, x, y, s, scr.cols - x, fg, attr)
 }
 
+// lineedit_sanitized escapes control bytes for display and translates
+// the byte cursor into the escaped string's coordinates. Editing state
+// stays raw; this is render-only so terminal-control bytes in loaded
+// values can't inject escapes or break a row.
+fn lineedit_sanitized(text: str, cur: int) -> LineEdit {
+    if cur < 0 {
+        cur = 0
+    }
+    if cur > len(text) {
+        cur = len(text)
+    }
+    prefix := tree_san(substr(text, 0, cur))
+    e := new_line_edit(tree_san(text))
+    e.cur = len(prefix)
+    return e
+}
+
+// line_hwin mirrors the URL bar's horizontal window: [byte-offset,
+// display-columns-from-offset-to-cursor]. The cursor always keeps its
+// own cell (avail-1), and the offset stays on a glyph boundary.
+fn line_hwin(text: str, cur: int, avail: int) -> []int {
+    if cur < 0 {
+        cur = 0
+    }
+    if cur > len(text) {
+        cur = len(text)
+    }
+    off := 0
+    vis := 0
+    j := cur
+    for j > 0 {
+        g0 := glyph_start(text, j - 1)
+        w2 := str_cols(substr(text, g0, j))
+        if vis + w2 > avail - 1 {
+            break
+        }
+        vis = vis + w2
+        off = g0
+        j = g0
+    }
+    out := mkslice(int, 0)
+    out = push(out, off)
+    out = push(out, vis)
+    return out
+}
+
+// put_hscroll_field renders one single-line edit value, sanitized and
+// horizontally scrolled to keep cur visible. When focused it owns the
+// terminal cursor inside the value area.
+fn put_hscroll_field(scr: mut term.AnsiScreen, x: int, y: int, w: int, text: str, cur: int, fg: int, attr: int, focused: bool) {
+    if w <= 0 {
+        return
+    }
+    e := lineedit_sanitized(text, cur)
+    win := line_hwin(e.text, e.cur, w)
+    off := win[0]
+    vis := win[1]
+    put_str_max(scr, x, y, substr(e.text, off, len(e.text)), w, fg, attr)
+    if focused {
+        scr.cursor(x + vis, y, true)
+    }
+}
+
 fn fill_row(scr: mut term.AnsiScreen, x: int, y: int, w: int, ch: str, fg: int, attr: int) {
     i := 0
     for i < w {
@@ -297,11 +360,11 @@ fn render_kv(scr: mut term.AnsiScreen, t: KVTable, x: int, y: int, w: int, h: in
         if r.enabled {
             mark = "[x]"
         }
-        line := " " + mark + " " + r.name
+        line := " " + mark + " " + tree_san(r.name)
         for len(line) < 20 {
             line = line + " "
         }
-        line = line + r.value
+        line = line + tree_san(r.value)
         a := 0
         if focused && i == t.cur {
             a = term.AttrReverse
@@ -662,16 +725,16 @@ fn render_parts(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h:
             mark = "[x]"
         }
         typ := "Text"
-        val := p.value
+        val := tree_san(p.value)
         if p.is_file {
             typ = "File"
-            val = p.file
+            val = tree_san(p.file)
         }
         extra := ""
         if len(p.filename) > 0 {
-            extra = "  (" + p.filename + ")"
+            extra = "  (" + tree_san(p.filename) + ")"
         }
-        line := " " + mark + " " + p.name
+        line := " " + mark + " " + tree_san(p.name)
         for len(line) < 20 {
             line = line + " "
         }
@@ -699,10 +762,8 @@ fn render_file_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
     if foc {
         at = term.AttrReverse
     }
-    put_str_max(scr, x + 1, y, lbl + a.body_file.text, w - 2, 7, at)
-    if foc {
-        scr.cursor(x + 1 + len(lbl) + a.body_file.cur, y, true)
-    }
+    put_str_max(scr, x + 1, y, lbl, len(lbl), 7, at)
+    put_hscroll_field(scr, x + 1 + len(lbl), y, w - 2 - len(lbl), a.body_file.text, a.body_file.cur, 7, at, foc)
     ry := y + 1
     if len(a.file_stat) > 0 {
         put_str_max(scr, x + 1, ry, a.file_stat, w - 2, 7, term.AttrDim)
@@ -713,7 +774,7 @@ fn render_file_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
         ct = a.preq.body.content_type
     }
     if len(ct) > 0 {
-        put_str_max(scr, x + 1, ry, "content_type: " + ct, w - 2, 7, term.AttrDim)
+        put_str_max(scr, x + 1, ry, "content_type: " + tree_san(ct), w - 2, 7, term.AttrDim)
     }
     if h > 3 {
         put_str_max(scr, x + 1, y + h - 1, "f5 re-stats the path — missing files still send (error at transport)", w - 2, 7, term.AttrDim)
@@ -1225,6 +1286,27 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
     }
 }
 
+// pi_field_line returns the scratch LineEdit behind an inspector text
+// field (1 name, 2 value|path, 3 filename, 4 content type).
+fn pi_field_line(a: ref App, f: int) -> LineEdit {
+    if f == 1 {
+        return a.pi_name
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return a.pi_path
+        }
+        return a.pi_value
+    }
+    if f == 3 {
+        return a.pi_filename
+    }
+    if f == 4 {
+        return a.pi_ctype
+    }
+    return new_line_edit("")
+}
+
 // render_part_insp — the WI-0026 multipart part inspector (spec
 // §2.3): corpus field order type → name → value|path → filename →
 // content type → enabled. ADR-0077 pins the 50-column threshold:
@@ -1250,35 +1332,32 @@ fn render_part_insp(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) 
         inner = 8
     }
     // field rows: label padded to 9 cols + value; active field
-    // reversed. Field order is the corpus order (ADR-0077).
+    // reversed. Text values render through the same sanitized h-scroll
+    // window as the file-body path so long values keep their cursor
+    // visible and control bytes can't escape into the terminal.
     typev := "Text"
     if a.pi_tab_file {
         typev = "File"
     }
-    valv := a.pi_value.text
     lblv := "value"
     if a.pi_tab_file {
-        valv = a.pi_path.text
         lblv = "path"
     }
     en := "off"
     if a.pi_enabled {
         en = "on"
     }
-    fields := mkslice(str, 6)
-    fields[0] = "type     " + typev
-    fields[1] = "name     " + a.pi_name.text
+    labels := mkslice(str, 6)
+    labels[0] = "type     "
+    labels[1] = "name     "
     pre2 := lblv + "  "
     for len(pre2) < 9 {
         pre2 = pre2 + " "
     }
-    fields[2] = pre2 + valv
-    for len(fields[2]) < 16 {
-        fields[2] = fields[2] + " "
-    }
-    fields[3] = "filename " + a.pi_filename.text
-    fields[4] = "ctype    " + a.pi_ctype.text
-    fields[5] = "enabled  " + en
+    labels[2] = pre2
+    labels[3] = "filename "
+    labels[4] = "ctype    "
+    labels[5] = "enabled  "
     i := 0
     for i < 6 {
         y := r[1] + 2 + i
@@ -1289,17 +1368,23 @@ fn render_part_insp(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) 
         if i == a.pi_field {
             at = term.AttrReverse
         }
-        put_str_max(scr, r[0] + 2, y, fields[i], inner, 7, at)
-        i = i + 1
-    }
-    // cursor on the active text field's LineEdit position
-    if a.pi_field >= 1 && a.pi_field <= 4 {
-        y := r[1] + 2 + a.pi_field
-        if a.pi_field == 2 {
-            scr.cursor(r[0] + 2 + 9 + pi_le_cur(a), y, true)
+        x0 := r[0] + 2
+        put_str_max(scr, x0, y, labels[i], 9, 7, at)
+        if i >= 1 && i <= 4 {
+            le := pi_field_line(a, i)
+            cur := 0
+            if i == a.pi_field {
+                cur = le.cur
+            }
+            put_hscroll_field(scr, x0 + 9, y, inner - 9, le.text, cur, 7, at, i == a.pi_field)
         } else {
-            scr.cursor(r[0] + 2 + 9 + pi_le_cur(a), y, true)
+            v := typev
+            if i == 5 {
+                v = en
+            }
+            put_str_max(scr, x0 + 9, y, v, inner - 9, 7, at)
         }
+        i = i + 1
     }
     // status line: f5 stat hint + key hints
     sy := r[1] + r[3] - 2
