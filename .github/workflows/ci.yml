@@ -138,9 +138,10 @@ jobs:
         run: |
           # The hosted image already ships an active /swapfile — writing
           # to it fails ETXTBSY, so this one uses a unique path. The
-          # tui closure now peaks ~39GiB (WI-0021), past the ~40GiB
+          # tui closure now peaks ~44.5GiB after WI-0025, past the
           # commit the stock disk affords — reclaim the documented big
-          # SDK/image dirs first so the file can reach ~64GiB total.
+          # SDK/image dirs first so RAM + existing swap + this file can
+          # reach ~64GiB total commit.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /usr/share/swift /usr/lib/mono \
             /usr/local/julia* /opt/hostedtoolcache/CodeQL 2>/dev/null || true

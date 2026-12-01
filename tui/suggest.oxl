@@ -33,28 +33,46 @@ fn is_name_byte(c: byte) -> bool {
     return is_word_byte(c)
 }
 
-// is_header_byte — header-name charset (alnum + '-' + '_').
+// is_header_byte — RFC 9110 token charset for HTTP field names:
+// alnum plus !#$%&'*+-.^_`|~ (is_word_byte already covers alnum + '_').
 fn is_header_byte(c: byte) -> bool {
     if is_word_byte(c) {
         return true
     }
-    return c == 45
+    return c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 96 || c == 124 || c == 126
+}
+
+// fold_rune — simple lowercase fold for matching: ASCII plus the
+// Latin-1 uppercase block (covers É/é without splitting UTF-8 bytes).
+// Comparison itself is rune-by-rune, so partial UTF-8 sequences can
+// never combine into a false subsequence match.
+fn fold_rune(r: int) -> int {
+    if r >= 65 && r <= 90 {
+        return r + 32
+    }
+    if r >= 192 && r <= 222 && r != 215 {
+        return r + 32
+    }
+    return r
 }
 
 // subseq_match — case-insensitive subsequence filter (spec pin for
 // url-segment; upstream url_completion.go unreachable — ADR-0078).
 fn subseq_match(token: str, cand: str) -> bool {
-    lt := lower_ascii(token)
-    lc := lower_ascii(cand)
     ti := 0
     ci := 0
-    for ci < len(lc) && ti < len(lt) {
-        if byteat(lc, ci) == byteat(lt, ti) {
-            ti = ti + 1
+    for ci < len(cand) && ti < len(token) {
+        td := utf8.decode(token, ti)
+        cd := utf8.decode(cand, ci)
+        if td.n == 0 || cd.n == 0 {
+            break
         }
-        ci = ci + 1
+        if fold_rune(cd.r) == fold_rune(td.r) {
+            ti = ti + td.n
+        }
+        ci = ci + cd.n
     }
-    return ti == len(lt)
+    return ti >= len(token)
 }
 
 // prefix_match_ci — case-insensitive prefix (env-var + header-name).
@@ -486,6 +504,13 @@ fn sug_anchor_urlseg(a: ref App, text: str, cur: int) -> SugAnchor {
     if cur > pend || cur < hp.path_off {
         return sug_none_anchor()
     }
+    // Inside a path segment there is no completion boundary at the
+    // cursor: accepting would leave the segment tail behind and double
+    // it ("u|ers" + "users" -> "usersers"). A slash boundary or the
+    // query/fragment end remains valid.
+    if cur < pend && byteat(text, cur) != 47 {
+        return sug_none_anchor()
+    }
     // token = text after the last '/' inside the path region
     seg_start := cur
     j := cur - 1
@@ -651,10 +676,15 @@ fn (t mut UrlSegTree) add(url: str) {
         hi = len(t.hosts) - 1
     }
     cur := t.roots[hi]
-    // split path on '/', skipping empty segments; query/fragment
-    // never mint segments (a '?x=/a/b' tail would otherwise become
-    // suggestable path text).
+    // split path on '/'; query/fragment never mint segments (a
+    // '?x=/a/b' tail would otherwise become suggestable path text).
+    // Empty interior segments are significant in RFC 3986 paths, but
+    // this v1 tree has no representation for them — exclude those
+    // routes rather than suggesting them under the wrong parent.
     p := substr(hp.path, 0, url_path_end(hp.path, 0))
+    if find(p, "//") >= 0 {
+        return
+    }
     i := 0
     for i <= len(p) {
         j := i
@@ -1049,6 +1079,10 @@ fn sug_try_open(a: mut App, allow_env: bool) {
             text = a.save_folder.text
             cur = a.save_folder.cur
         }
+        if p == SugPUrlSeg && sug_anchor_env(a, text, cur).ok {
+            i = i + 1
+            continue
+        }
         an := sug_anchor(a, p, text, cur)
         if an.ok {
             cs := sug_cands(a, p, an, text, cur)
@@ -1062,7 +1096,7 @@ fn sug_try_open(a: mut App, allow_env: bool) {
                 a.sug = SugSession{on: true, field: f.field, aux: f.aux,
                     provider: p, anchor: an.start, sel: 0, top: 0,
                     visible: sug_visible_for(p), cands: cs,
-                    lst_dir: "", lst_ents: nil}
+                    lst_dir: a.sug.lst_dir, lst_ents: a.sug.lst_ents}
                 return
             }
         }
@@ -1074,6 +1108,15 @@ fn sug_try_open(a: mut App, allow_env: bool) {
 // field. Refreshes a live session (possibly handing off to another
 // provider when the anchor dies) or opens a fresh one.
 fn sug_consider(a: mut App, allow_env: bool) {
+    // A '$' token owns URL text even when it has no env candidates:
+    // retaining/opening path completion across it would treat the
+    // variable marker as segment text. allow_env still gates opening
+    // the env popup itself, so typing after Escape does not reopen it.
+    if a.sug.on && a.sug.provider != SugPEnvVar && a.sug.field == SugFUrl {
+        if sug_anchor_env(a, sug_text(a, a.sug), sug_cur(a, a.sug)).ok {
+            sug_close(a)
+        }
+    }
     if a.sug.on {
         sug_refresh(a)
         if a.sug.on {

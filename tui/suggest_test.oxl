@@ -606,7 +606,10 @@ fn test_sug_name_safe_unicode_and_encoded_c1() {
 
 fn test_sug_filepath_relative_listing_cache_key() {
     // collection-relative proto listings cache under the resolved dir —
-    // a refresh must not rescan on every keystroke/repaint.
+    // a refresh must not rescan on every keystroke/repaint. This test
+    // mutates the shared fixture, so reset it first: a leftover
+    // two.proto from an earlier run would make a correct cache fail.
+    os.remove_all(SUG_DIR)
     sug_mkdir()
     os.mkdir_all(SUG_DIR + "/protos")
     os.writefile_(SUG_DIR + "/protos/one.proto", "one")
@@ -709,4 +712,36 @@ fn test_sug_proto_backspace_delete_dispatch() {
     a.proto_files.edit.cur = 0
     dispatch(a, knamed(term.KeyDelete))
     testing.expect_streq(a.proto_files.rows[0].name, "b", "delete edits proto cell")
+}
+
+fn test_sug_review_token_unicode_boundary_edges() {
+    a := new_app()
+    an := sug_anchor_header(a, "X.Ac", 4)
+    testing.expect(an.ok, "period stays in header token")
+    testing.expect_streq(an.token, "X.Ac", "header anchor includes period")
+    testing.expect(!subseq_match("\xc3\xa9", "\xc3\xaa\xc2\xa9"), "utf8 bytes cannot combine across runes")
+    testing.expect(subseq_match("\xc3\x89", "\xc3\xa9x"), "latin1 uppercase folds for matching")
+
+    a.url.text = "http://h/api/users?q=1"
+    a.url.cur = len("http://h/api/u")
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "mid-segment cursor rejected")
+    a.url.text = "http://h/api/us?q=1"
+    a.url.cur = len("http://h/api/us")
+    testing.expect(sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "segment end before query allowed")
+}
+
+fn test_sug_empty_segments_and_env_ownership() {
+    t := new_url_seg_tree()
+    t.add("http://x/v1//users")
+    testing.expect_eq(len(t.nodes), 0, "empty-segment route excluded from index")
+
+    t2 := new_url_seg_tree()
+    t2.add("http://h/f$x")
+    a := new_app()
+    a.url_segs = t2
+    a.focus = FUrl
+    a.url.text = "http://h/f$"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(!a.sug.on, "dollar token blocks url completion even without env candidates")
 }

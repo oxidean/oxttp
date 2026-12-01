@@ -227,16 +227,31 @@ fn render_url_bar(a: mut App, scr: mut term.AnsiScreen, cols: int, y: int) {
 // shared list render for every suggestion surface (corpus §4.8).
 // fix_rule redraws the '-' separator past the first row (url-bar
 // geometry only).
-fn sug_paint(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, cols: int, fix_rule: bool) {
+fn sug_paint(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, cols: int, rows: int, fix_rule: bool) {
     cs := a.sug.cands
+    // The provider cap is a maximum, not a promise of screen space.
+    // Clamp the painted window to the rows left on screen and scroll
+    // sel inside that window before enter can apply an invisible row.
+    basev := a.sug.visible
+    vis := basev
+    avail := rows - y
+    if avail < 1 {
+        avail = 1
+    }
+    if vis > avail {
+        vis = avail
+    }
+    a.sug.visible = vis
+    sug_clamp_sel(a)
     row := 0
     i := a.sug.top
-    for i < len(cs) && row < a.sug.visible {
+    for i < len(cs) && row < vis {
         a2 := 0
         if i == a.sug.sel {
             a2 = term.AttrReverse
         }
         sg := " " + cs[i].label + " "
+        fill_row(scr, x, y + row, 24, " ", a.theme.accent, a2)
         put_str_max(scr, x, y + row, sg, 24, a.theme.accent, a2)
         // the first painted row shares the separator row —
         // redraw "-" past the text so the rule isn't clobbered.
@@ -254,6 +269,7 @@ fn sug_paint(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, cols: int, fi
         i = i + 1
         row = row + 1
     }
+    a.sug.visible = basev
 }
 
 // kv_row_screen_y — the screen row of a KVTable's cursor row, using
@@ -281,7 +297,7 @@ fn render_vsug(a: mut App, scr: mut term.AnsiScreen, cols: int, y: int) {
     if !a.sug.on {
         return
     }
-    sug_paint(a, scr, mw + 2, y + 2, cols, true)
+    sug_paint(a, scr, mw + 2, y + 2, cols, scr.rows, true)
 }
 
 fn render_tabstrip(scr: mut term.AnsiScreen, x: int, y: int, w: int, names: []str, sel: int, focused: bool) {
@@ -519,19 +535,19 @@ fn render_ksug(a: mut App, scr: mut term.AnsiScreen) {
     cy := y + 2
     ch := h - 3
     if a.sug.aux == 0 {
-        sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch) + 1, w, false)
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch) + 1, w, scr.rows, false)
     } else if a.sug.aux == 4 {
         fh := (ch - 5) / 2
         if fh < 2 {
             fh = 2
         }
-        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh) + 1, w, false)
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh) + 1, w, scr.rows, false)
     } else if a.sug.aux == 5 {
         fh := (ch - 5) / 2
         if fh < 2 {
             fh = 2
         }
-        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh) + 1, w, false)
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh) + 1, w, scr.rows, false)
     }
 }
 
@@ -1141,7 +1157,7 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
                 if a.sug.field == SugFSaveFolder {
                     fy = r[1] + 4
                 }
-                sug_paint(a, scr, r[0] + 11, fy + 1, r[2], false)
+                sug_paint(a, scr, r[0] + 11, fy + 1, r[2], scr.rows, false)
             }
         }
         return
@@ -1235,7 +1251,7 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         if a.sug.on && a.sug.field == SugFSaveResp {
             sug_refresh(a)
             if a.sug.on {
-                sug_paint(a, scr, r[0] + 8, r[1] + 3, r[2], false)
+                sug_paint(a, scr, r[0] + 8, r[1] + 3, r[2], scr.rows, false)
             }
         }
         return
