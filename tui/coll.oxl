@@ -729,7 +729,7 @@ fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str, es: 
     } else if r.body != nil && r.body.has_file {
         // WI-0026: minimal path affordance + f5 stat hint.
         d.body_file = new_line_edit(r.body.file)
-        d.file_stat = file_stat_hint(coll_dir, r.body.file, es, r.options == nil || r.options.substitute_body_variables)
+        d.file_stat = file_stat_hint(coll_dir, r.body.file, es, r.options == nil || r.options.substitute_body_variables, false)
         d.body_seed = d.body_seed | 4
     }
     if d.kind == KGraphql && r.graphql != nil {
@@ -2235,21 +2235,23 @@ fn size_str(n: int) -> str {
 
 // file_stat_hint — the WI-0026 f5/initial-stat display hint (spec
 // §2.3/§2.4): "" for an empty path, "missing" for absent/dir,
-// "exists, size=N bytes" otherwise, "unreadable" on IO errors.
-// Display only — never mutates the part/body (ADR-0077).
+// "exists" for automatic hints, and "exists, size=N bytes" for an
+// explicit f5 probe; "unreadable" on IO errors. Display only — never
+// mutates the part/body (ADR-0077).
 // std/os 0.26.0 has no stat/size API, so size comes from a chunked
 // read counter (imp_read_bounded shape, fixed 64 KiB buffer — a
 // huge part file can't balloon memory; the wire path already reads
 // the whole file on send). The read stops at STAT_READ_CAP bytes —
 // a special file like /dev/zero has no EOF and would otherwise loop
 // forever on the UI thread. Relative paths resolve against coll_dir,
-// the same base plan_req uses at send time. Caveat: no stat or
-// nonblocking-open in std/os — a FIFO/device node passes the
-// exists/!isdir gate and os.open can block (same exposure the send
-// path's os.readfile_ already has); tracked upstream.
+// the same base plan_req uses at send time. No stat or nonblocking-open
+// exists in std/os, so automatic hints never open the path — a FIFO or
+// device could block before the cap is reached. Explicit f5 keeps the
+// same exposure the send path's os.readfile_ already has; tracked
+// upstream.
 let STAT_READ_CAP = 67108864
 
-fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool) -> str {
+fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool, probe_size: bool) -> str {
     if len(path) == 0 {
         return ""
     }
@@ -2268,6 +2270,12 @@ fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool) 
     rp := collection.resolve_rel(coll_dir, sp)
     if !os.exists(rp) || os.isdir(rp) {
         return "missing"
+    }
+    if !probe_size {
+        // Automatic hints stay on the cheap existence/path-state
+        // surface: opening a FIFO or device can block before the read
+        // cap is reached, so only an explicit f5 probes size.
+        return "exists"
     }
     [f, fe] = os.open(rp)
     if fe != nil {

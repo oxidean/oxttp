@@ -92,6 +92,18 @@ fn test_render_body_form_multipart() {
     testing.expect(find(body, "name=\"q\\\"u\\\\o\"") >= 0, "name quoted-string escaped")
     testing.expect(find(body, "filename=\"q\\\"u\\\\o.bin\"") >= 0, "filename quoted-string escaped")
     testing.expect(strings_ends(body, "--" + bnd + "--\r\n"), "closing boundary")
+
+    // CR/LF in a quoted parameter rejects the body outright — silently
+    // dropping it would rename the part/file, emitting it would inject
+    // header framing.
+    let badv: []model.Part = nil
+    badv = push(badv, model.Part{name: "a\nb.txt", value: "v", file: "", filename: "", content_type: "", enabled: true, is_file: false})
+    badp := new(badv)
+    [_rb, eb] = RenderBody(model.Body.Multipart{parts: badp})
+    testing.expect(eb != nil, "CR in part name rejects")
+    if eb != nil {
+        testing.expect(find(errors.msg(eb), "CR/LF") >= 0, "CR/LF error text: " + errors.msg(eb))
+    }
 }
 
 fn test_render_body_file() {

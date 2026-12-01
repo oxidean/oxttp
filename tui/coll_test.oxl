@@ -859,7 +859,11 @@ fn test_multipart_inspector_f5_stat() {
     os.writefile_(COLL_SCRATCH + "/payload.bin", "hello")
     a2 := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: " + COLL_SCRATCH + "/payload.bin\n")
     part_inspect_open(a2)
-    testing.expect_streq(a2.pi_stat, "exists, size=5 bytes", "size counted")
+    // Automatic hints prove only path state — they must not open the
+    // path (a FIFO could block the UI). Explicit f5 probes the size.
+    testing.expect_streq(a2.pi_stat, "exists", "automatic hint stays open-free")
+    dispatch(a2, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a2.pi_stat, "exists, size=5 bytes", "f5 size counted")
 }
 
 fn test_file_body_path_and_stat() {
@@ -878,6 +882,10 @@ fn test_file_body_path_and_stat() {
     a.body_file = new_line_edit(COLL_SCRATCH + "/real.bin")
     dispatch(a, knamed(term.KeyF1 + 4))
     testing.expect_streq(a.file_stat, "exists, size=5 bytes", "f5 stat")
+    cur := a.body_file.cur
+    dispatch(a, knamed(term.KeyLeft))
+    testing.expect_eq(a.body_file.cur, cur - 1, "cursor moved")
+    testing.expect_streq(a.file_stat, "exists, size=5 bytes", "cursor move keeps stat")
     r := draft_to_request(a)
     testing.expect(r.body != nil && r.body.has_file, "file kind written back")
     testing.expect_streq(r.body.file, COLL_SCRATCH + "/real.bin", "path written")
