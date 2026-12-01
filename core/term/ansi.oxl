@@ -192,11 +192,17 @@ fn (s mut AnsiScreen) present() -> err {
             i := y * s.cols + x
             buf = buf + "\x1b[" + sgr_attr(s.attrs[i]) + "m"
             fg := s.fgs[i]
-            if fg >= 0 && fg < 8 {
+            if fg >= 256 && fg < 512 {
+                // xterm-256 index (WI-0025 image preview, ADR-0074):
+                // palette ids stay 0..7; 256+n encodes cube index n.
+                buf = buf + "\x1b[38;5;" + itoa(fg - 256) + "m"
+            } else if fg >= 0 && fg < 8 {
                 buf = buf + "\x1b[" + itoa(30 + fg) + "m"
             }
             bg := s.bgs[i]
-            if bg >= 0 && bg < 8 {
+            if bg >= 256 && bg < 512 {
+                buf = buf + "\x1b[48;5;" + itoa(bg - 256) + "m"
+            } else if bg >= 0 && bg < 8 {
                 buf = buf + "\x1b[" + itoa(40 + bg) + "m"
             }
             buf = buf + s.chs[i]

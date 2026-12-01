@@ -713,6 +713,20 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
         }
         a.resp_tree = false
     }
+    if a.resp_image {
+        // WI-0025: image preview or degrade notice (ADR-0073/0074).
+        // Lazily re-decode when a draft restore dropped the raster.
+        img_ensure(a)
+        if a.img != nil {
+            render_img_body(a, scr, x, y, w, h)
+            return
+        }
+        if len(a.img_notice) > 0 {
+            render_img_notice(a, scr, x, y, w, h)
+            return
+        }
+        a.resp_image = false
+    }
     i := 0
     for i < h - 3 && a.resp_view.top + i < len(a.resp_view.lines) {
         ln := a.resp_view.lines[a.resp_view.top + i]
@@ -730,6 +744,77 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
 
 // render_tree_body paints the flattened JTree window for the Body tab
 // (WI-0024). Selection mirrors the text view's reverse-video cursor;
+// render_img_body paints the decoded raster as half-block cells
+// (ADR-0074): each cell is the upper half-block with fg = top pixel, bg = bottom
+// pixel, both quantized to the xterm-256 cube. The grid is cached per
+// (cols, rows) — a resize rebuilds it once.
+fn render_img_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    cols := w - 2
+    rows := h - 3
+    if cols < 1 || rows < 1 {
+        return
+    }
+    lb := 0
+    if a.theme.is_light {
+        lb = 1
+    }
+    if len(a.img_cells) == 0 || a.img_cw != cols || a.img_ch != rows || a.img_cb != lb {
+        br := 0
+        bg := 0
+        bb := 0
+        if lb == 1 {
+            br = 255
+            bg = 255
+            bb = 255
+        }
+        a.img_cells = img_grid(a.img, cols, rows, br, bg, bb)
+        a.img_cw = cols
+        a.img_ch = rows
+        a.img_cb = lb
+    }
+    cy := 0
+    for cy < rows {
+        cx := 0
+        for cx < cols {
+            c := a.img_cells[cy * cols + cx]
+            scr.set_cell(x + 1 + cx, y + 2 + cy, "▀", 256 + c.fg, 256 + c.bg, 0)
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+}
+
+// render_img_notice paints the degrade pane: the sniffed format name
+// plus the honest "preview unsupported" text, scrollable with the
+// body nav keys (img_top clamps in img_scroll).
+fn render_img_notice(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    vh := h - 4
+    if vh < 0 {
+        vh = 0
+    }
+    a.img_vis = vh
+    n := img_note_count(a.img_notice)
+    max := n - vh
+    if max < 0 {
+        max = 0
+    }
+    if a.img_top > max {
+        a.img_top = max
+    }
+    if a.img_top < 0 {
+        a.img_top = 0
+    }
+    fmt := img_fmt_name(a.img_fmt)
+    if len(fmt) > 0 {
+        put_str_max(scr, x + 1, y + 2, "image · " + fmt, w - 2, a.theme.accent, term.AttrBold)
+    }
+    i := 0
+    for i < vh && a.img_top + i < n {
+        put_str_max(scr, x + 1, y + 3 + i, img_note_line(a.img_notice, a.img_top + i), w - 2, 7, 0)
+        i = i + 1
+    }
+}
+
 // filter hits render bold on top of the default face.
 fn render_tree_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int, focused: bool) {
     t := a.tree

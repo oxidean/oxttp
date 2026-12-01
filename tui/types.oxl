@@ -122,6 +122,10 @@ struct RDraft {
     resp_events: []model.StreamEvent, // SSE/stream log; nil for unary
     resp_tree: bool,      // body view mode: JSON tree instead of text (WI-0024)
     tree: own JTree,      // JSON tree state; nil until built/rebuilt
+    resp_image: bool,     // body view mode: image preview/notice (WI-0025)
+    img: own ImgPix,      // decoded raster; nil = degrade or not yet rebuilt
+    img_fmt: int,         // sniffed format (IFmt*); IFmtNone = not an image
+    img_notice: str,      // degrade-pane text; "" = decoded preview
     resp_is_sse: bool,   // response CT was text/event-stream → "Events" label
     resp_is_grpc: bool,  // gRPC response → "Trailers" label on the cookie slot
     msg_detail: int,     // >=0 = inspecting that event's body
@@ -353,6 +357,16 @@ struct App {
     resp_rows: ListCur,
     resp_tree: bool,     // body view mode: JSON tree instead of text
     tree: own JTree,     // JSON tree state; nil until built/rebuilt
+    resp_image: bool,    // body view mode: image preview/notice (WI-0025)
+    img: own ImgPix,     // decoded raster; nil = degrade or not yet rebuilt
+    img_fmt: int,        // sniffed format (IFmt*); IFmtNone = not an image
+    img_notice: str,     // degrade-pane text; "" = decoded preview
+    img_cells: []ImgCell, // quantized half-block grid; rebuilt per size
+    img_cw: int,         // grid width the cache was built for
+    img_ch: int,         // grid height the cache was built for
+    img_cb: int,         // compositing background the grid was built under (0 dark, 1 light)
+    img_top: int,        // notice-pane scroll offset
+    img_vis: int,        // last-rendered notice rows — clamps img_top
     resp_body: str,      // received body text — save-response writes this
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
