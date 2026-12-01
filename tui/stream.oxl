@@ -61,6 +61,10 @@ fn begin_stream_send(a: mut App) -> int {
     if es == nil {
         es = new(env.EnvSet)
     }
+    // capture the send-time env layers — a stream can outlive env
+    // edits, and history redaction must classify against what
+    // substitution actually saw.
+    a.pending_env = collection.scoped_env(a.pending_preq, es)
     let jar: []str = nil
     if a.kind == KWs {
         // jar cookies scope to the resolved origin (W2 attach_cookies).

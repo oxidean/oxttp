@@ -1441,6 +1441,32 @@ fn scheme_marker(u: str) -> int {
     return si + 3
 }
 
+// tpl_userinfo_at reports whether a resolved template value supplies a
+// userinfo delimiter in authority position — a literal '@' or '%40'
+// before the first '/', '?' or '#' the expansion contributes.
+// '/team@archive' is path text and '?x=@' is query text, so only a
+// delimiter landing ahead of every boundary byte makes the reference a
+// credential boundary.
+fn tpl_userinfo_at(tv: str) -> bool {
+    at := find(tv, "@")
+    enc := find(tv, "%40")
+    if enc >= 0 && (at < 0 || enc < at) {
+        at = enc
+    }
+    if at < 0 {
+        return false
+    }
+    i := 0
+    for i < len(tv) {
+        c := byteat(tv, i)
+        if c == 47 || c == 63 || c == 35 {
+            return at < i
+        }
+        i = i + 1
+    }
+    return true
+}
+
 fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
     sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1, utok: 1}
     sm := scheme_marker(u)
@@ -1475,7 +1501,7 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
             // inside still root as credential material.
             tsrc := substr(u, i, ni)
             tv := subst_iter(tsrc, svars)
-            if tv != tsrc && (find(tv, "@") >= 0 || find(tv, "%40") >= 0) {
+            if tv != tsrc && tpl_userinfo_at(tv) {
                 last_at = ni
                 last_tok = 0
             }
@@ -1491,7 +1517,7 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
             }
             tsrc := substr(u, i, j)
             tv := subst_iter(tsrc, svars)
-            if tv != tsrc && (find(tv, "@") >= 0 || find(tv, "%40") >= 0) {
+            if tv != tsrc && tpl_userinfo_at(tv) {
                 last_at = j
                 last_tok = 0
             }
@@ -1526,6 +1552,16 @@ fn ui_pure(ui: str) -> bool {
     part := ""
     k := 0
     for k <= len(ui) {
+        // a ':' inside ${...} belongs to the reference name — only a
+        // bare colon splits segments.
+        if k < len(ui) && byteat(ui, k) == 36 {
+            nk := tpl_skip(ui, k)
+            if nk != k {
+                part = part + substr(ui, k, nk)
+                k = nk
+                continue
+            }
+        }
         if k == len(ui) || byteat(ui, k) == 58 {
             if !all_var_refs(part) {
                 return false
@@ -1544,13 +1580,15 @@ fn ui_pure(ui: str) -> bool {
 // forms alike. Userinfo carrying a $-template is kept so
 // reopen-as-draft still resolves; URLs without userinfo pass through
 // unchanged.
-fn strip_url_userinfo(u: str, svars: []model.KV) -> str {
+fn strip_url_userinfo(u: str, svars: []model.KV, sub: bool) -> str {
     sp := url_spans(u, svars)
     if sp.uend < 0 {
         return u
     }
     ui := substr(u, sp.ustart, sp.uend)
-    if ui_pure(ui) {
+    // the pure-template keep holds only when the sender substitutes —
+    // with substitution off '$'-text is literal credential material.
+    if sub && ui_pure(ui) {
         return u
     }
     return substr(u, 0, sp.ustart) + substr(u, sp.uend + sp.utok, len(u))
@@ -1562,8 +1600,12 @@ fn strip_url_userinfo(u: str, svars: []model.KV) -> str {
 // QRegion carries a URL's query-string bounds — qs < 0 when there is
 // no '?' before the fragment. fs is the first byte of fragment content
 // and fo the fragment opener's start ('#' itself, or the reference
-// resolving to one); both are -1 when no fragment exists.
-struct QRegion { qs: int, qe: int, fs: int, fo: int }
+// resolving to one); both are -1 when no fragment exists. ps is the
+// first byte of pair text: qs + 1 for a literal '?', or the reference
+// start when a template supplies the '?' — the resolved tail inside
+// the reference ('${Q}' → '?token=') classifies the following literal
+// pair like text after a literal delimiter.
+struct QRegion { qs: int, qe: int, fs: int, fo: int, ps: int }
 
 // tpl_skip returns the index just past a ${...} reference (or a $$
 // escape pair) opening at i, or i when none does — '&', '=' and '#'
@@ -1600,8 +1642,9 @@ fn tpl_skip(u: str, i: int) -> int {
 // (h/x${SEP}token=demo with SEP='?') — the region then opens just
 // past the reference; unresolved or env-only templates leave qs < 0.
 fn query_region(u: str, svars: []model.KV) -> QRegion {
-    qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1}
+    qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1, ps: -1}
     qi := -1
+    pi := -1
     hi := -1
     i := 0
     for i < len(u) {
@@ -1630,6 +1673,11 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                     if qp >= 0 {
                         if qi < 0 {
                             qi = ni - 1
+                            // pair text starts at the reference itself —
+                            // its resolved tail ('?token=') supplies the
+                            // open pair's name so the literal
+                            // continuation classifies with it.
+                            pi = i
                         }
                         if hp >= 0 {
                             // resolved '?...#...' — the fragment opens
@@ -1649,6 +1697,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
         c := byteat(u, i)
         if c == 63 && qi < 0 {
             qi = i
+            pi = i + 1
         } else if c == 36 && i + 1 < len(u) && cred_name_start(byteat(u, i + 1)) {
             // bare $NAME refs aren't tpl_skip spans — same rule.
             j := i + 1
@@ -1669,6 +1718,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                 if qp >= 0 {
                     if qi < 0 {
                         qi = j - 1
+                        pi = i
                     }
                     if hp >= 0 {
                         hi = j
@@ -1693,6 +1743,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
         return qr
     }
     qr.qs = qi
+    qr.ps = pi
     qr.qe = len(u)
     if hi > qi {
         qr.qe = hi
@@ -1744,7 +1795,11 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
         if ni != j {
             tsrc := substr(u, j, ni)
             tv := subst_iter(tsrc, svars)
-            if tv != tsrc && tpl_pure(tv, 38) {
+            // any '&' inside the expansion is a pair boundary — pure
+            // '&'s separate like literal text, and '&token=' ends this
+            // pair while opening the next mid-template; the loop reads
+            // the pending name/assignment off the separator span.
+            if tv != tsrc && find(tv, "&") >= 0 {
                 sc.pend = j
                 sc.next = ni
                 return sc
@@ -1776,7 +1831,7 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
             tsrc := substr(u, j, k)
             tv := subst_iter(tsrc, svars)
             if tv != tsrc {
-                if tpl_pure(tv, 38) {
+                if find(tv, "&") >= 0 {
                     sc.pend = j
                     sc.next = k
                     return sc
@@ -1805,6 +1860,48 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
         j = j + 1
     }
     return sc
+}
+
+// PairPend is the open pair a template-supplied tail or separator
+// leaves behind: name is the last '&'-segment's name text and eq is
+// true when its '=' already landed — literal text then continues the
+// value; without '=' it continues the name.
+struct PairPend { name: str, eq: bool }
+
+// pair_tail_pending reads a template-supplied pair-text tail for the
+// open pair it leaves behind. Empty name/eq when the tail ends on a
+// clean separator.
+fn pair_tail_pending(tail: str) -> PairPend {
+    amp := -1
+    i := 0
+    for i < len(tail) {
+        if byteat(tail, i) == 38 {
+            amp = i
+        }
+        i = i + 1
+    }
+    seg := substr(tail, amp + 1, len(tail))
+    eq := find(seg, "=")
+    if eq >= 0 {
+        return PairPend{name: substr(seg, 0, eq), eq: true}
+    }
+    return PairPend{name: seg, eq: false}
+}
+
+// sep_pending derives the open pair a query separator leaves behind:
+// a literal '&' or a pure-'&' template leaves none, while a template
+// whose expansion mixes '&' with pair text ('&token=') leaves the
+// tail's name and assignment state so the next literal pair classifies
+// with it — the same boundary a literal '&' supplies.
+fn sep_pending(sep: str, svars: []model.KV) -> PairPend {
+    if len(sep) == 0 || byteat(sep, 0) != 36 {
+        return PairPend{name: "", eq: false}
+    }
+    tv := subst_iter(sep, svars)
+    if tv == sep || find(tv, "&") < 0 {
+        return PairPend{name: "", eq: false}
+    }
+    return pair_tail_pending(tv)
 }
 
 // scope_lookup returns the last variable_scope definition for name,
@@ -1959,7 +2056,6 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         // like the redact side's fragment branch.
         return frag_cred_refs_d(ns, u, svars, qr, d)
     }
-    qi := qr.qs
     end := qr.qe
     scan_end := end
     if qr.fo >= 0 && qr.fo < scan_end {
@@ -1968,11 +2064,35 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         // walked as fragment below.
         scan_end = qr.fo
     }
-    i = qi + 1
+    i = qr.ps
+    pn := ""
+    pe := false
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars)
         j := sc.pend
-        if sc.ne > i && pair_name_secret(substr(u, i, sc.ne), svars) {
+        if len(pn) > 0 {
+            // a separator template opened this pair mid-expansion: pe
+            // means it supplied 'name=' so the literal text is all
+            // value; otherwise the literal head extends its name.
+            nmp := pn
+            vs := -1
+            if pe {
+                vs = i
+            } else if sc.vs > i {
+                nmp = pn + substr(u, i, sc.ne)
+                vs = sc.vs
+            }
+            if vs >= 0 && pair_name_secret(nmp, svars) {
+                ns = ns_refs(ns, substr(u, vs, j), true)
+            } else if vs >= 0 {
+                v := substr(u, vs, j)
+                if urlish(v) {
+                    ns = url_cred_refs_d(ns, v, svars, d + 1)
+                } else {
+                    ns = nested_cred_refs_d(ns, v, svars, d + 1)
+                }
+            }
+        } else if sc.ne > i && pair_name_secret(substr(u, i, sc.ne), svars) {
             ns = ns_refs(ns, substr(u, sc.vs, j), true)
         } else if sc.ne == i && sc.vs > i {
             // empty pair name — a leading '=' (literal or
@@ -1995,6 +2115,9 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
                 ns = nested_cred_refs_d(ns, v, svars, d + 1)
             }
         }
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        pn = pd.name
+        pe = pd.eq
         i = sc.next
     }
     return frag_cred_refs_d(ns, u, svars, qr, d)
@@ -2130,6 +2253,12 @@ fn redact_url_maybe_sv(s: str, svars: []model.KV) -> str {
 // tokenish name ([A-Za-z0-9_.${}-]). Prose like "the key= is missing"
 // and JSON like {"a":"token=x"} fail the name check so free-form
 // values are never mangled by the pair-text path.
+// hex_dig reports whether c is an ASCII hex digit — for the '%HH'
+// check inside pair names.
+fn hex_dig(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
 fn pairtext_ok(s: str) -> bool {
     i := 0
     n := len(s)
@@ -2145,6 +2274,15 @@ fn pairtext_ok(s: str) -> bool {
             for k < len(nm) {
                 c := byteat(nm, k)
                 ok := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46 || c == 36 || c == 123 || c == 125
+                if !ok && c == 37 {
+                    // '%' only as a percent-escape — '%61ccess_token'
+                    // decodes to a credential pair name and must stay
+                    // pair-shaped for classification.
+                    ok = k + 2 < len(nm) && hex_dig(byteat(nm, k + 1)) && hex_dig(byteat(nm, k + 2))
+                    if ok {
+                        k = k + 2
+                    }
+                }
                 if !ok {
                     return false
                 }
@@ -2209,10 +2347,10 @@ fn value_url_kind(s: str, svars: []model.KV) -> int {
 // carries ':' (password shape) — bare 'user@host' is email-plausible
 // and stays, and $-templates survive for reopen-as-draft.
 fn redact_free_prefix(p: str, svars: []model.KV) -> str {
-    return redact_free_prefix_d(p, svars, 0)
+    return redact_free_prefix_d(p, svars, true, 0)
 }
 
-fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
+fn redact_free_prefix_d(p: str, svars: []model.KV, sub: bool, d: int) -> str {
     if d > 16 {
         // fail closed: a prefix too deep to classify is masked whole
         // rather than passed through unredacted.
@@ -2229,7 +2367,7 @@ fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
         k = k + 1
     }
     if find(p, "=") >= 0 && pairtext_ok(p) {
-        out := redact_url_sv_d("?" + p, svars, d + 1)
+        out := redact_url_sv_d("?" + p, svars, sub, d + 1)
         if len(out) > 0 && byteat(out, 0) == 63 {
             return substr(out, 1, len(out))
         }
@@ -2241,8 +2379,9 @@ fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
         // colon marks password shape; the strip then wants the same
         // colon-split purity as URL userinfo — mixed literal+template
         // spans ($U:sekrit@h, user:$P@h) carry a literal secret into
-        // history if the template half wins the keep.
-        if find(ui, ":") >= 0 && !ui_pure(ui) {
+        // history if the template half wins the keep. Substitution-off
+        // values are all literal, so the pure-template keep inverts.
+        if find(ui, ":") >= 0 && !(sub && ui_pure(ui)) {
             return substr(p, 0, sp.ustart) + substr(p, sp.uend + sp.utok, len(p))
         }
     }
@@ -2258,29 +2397,50 @@ fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
 // region. pairtext_ok keeps prose and JSON-shaped content
 // untouched.
 fn redact_value_sv(s: str, svars: []model.KV) -> str {
-    return redact_value_sv_d(s, svars, 0)
+    return redact_value_sv_d(s, svars, true, 0)
 }
 
-fn redact_value_sv_d(s: str, svars: []model.KV, d: int) -> str {
+// redact_value_sv_sub is the substitute_body_variables-aware entry —
+// body payloads that substitute at send keep $-templates; with the
+// option off '$'-text is literal credential material and every
+// template keep-rule inverts (scope resolution is dropped too, so
+// names classify exactly as sent).
+fn redact_value_sv_sub(s: str, svars: []model.KV, sub: bool) -> str {
+    return redact_value_sv_d(s, svars, sub, 0)
+}
+
+fn redact_value_sv_d(s: str, svars: []model.KV, sub: bool, d: int) -> str {
     if d > 16 {
         // fail closed: a value too deep to classify is masked whole
         // rather than passed through unredacted.
         return "***"
     }
+    if !sub {
+        // nothing substitutes at send — every byte is literal, so no
+        // name or template resolves through variable_scope.
+        svars = mkslice(model.KV, 0)
+    }
     kind := value_url_kind(s, svars)
     if kind == 1 {
-        return redact_url_sv_d(s, svars, d + 1)
+        return redact_url_sv_d(s, svars, sub, d + 1)
     }
     qr := query_region(s, svars)
     if kind == 2 {
-        tail := redact_url_sv_d("?" + substr(s, qr.qs + 1, qr.qe), svars, d + 1)
+        tail := redact_url_sv_d("?" + substr(s, qr.ps, qr.qe), svars, sub, d + 1)
         suffix := substr(s, qr.qe, len(s))
         if qr.fs >= 0 {
             // query_region stops the query at the fragment opener;
             // pair-shaped fragment text is credential material too.
-            suffix = substr(s, qr.qe, qr.fs) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, d + 1)
+            suffix = substr(s, qr.qe, qr.fs) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, sub, d + 1)
         }
-        return redact_free_prefix_d(substr(s, 0, qr.qs), svars, d + 1) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + suffix
+        // ds is the delimiter's start — a literal '?' sits at qs; a
+        // template-supplied opener keeps its reference inside the pair
+        // tail, so the emitted separator span is empty (ps < qs).
+        ds := qr.qs
+        if qr.ps < ds {
+            ds = qr.ps
+        }
+        return redact_free_prefix_d(substr(s, 0, ds), svars, sub, d + 1) + substr(s, ds, qr.ps) + substr(tail, 1, len(tail)) + suffix
     }
     if qr.qs < 0 && qr.fs >= 0 {
         // No query — '#' comes first, so a '?' inside the fragment is
@@ -2288,12 +2448,12 @@ fn redact_value_sv_d(s: str, svars: []model.KV, d: int) -> str {
         // fragment as free/pair text conservatively; the prefix keeps
         // the ordinary free-prefix rules (colon-userinfo strips, bare
         // email-shaped user@host stays).
-        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, d + 1) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, d + 1)
+        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, sub, d + 1) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, sub, d + 1)
     }
     if find(s, "=") < 0 || !pairtext_ok(s) {
-        return redact_free_prefix_d(s, svars, d + 1)
+        return redact_free_prefix_d(s, svars, sub, d + 1)
     }
-    out := redact_url_sv_d("?" + s, svars, d + 1)
+    out := redact_url_sv_d("?" + s, svars, sub, d + 1)
     if len(out) > 0 && byteat(out, 0) == 63 {
         return substr(out, 1, len(out))
     }
@@ -2451,16 +2611,60 @@ fn json_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
     return json_tree_cred_refs(ns, j, svars)
 }
 
+// raw_has_ref_tokens verifies the raw payload spelling carries every
+// $-reference the decoded string shows — a '\u0024' escape decodes to
+// '$' but the sender never substitutes it, so template keeps are
+// decided from the source spelling, not the decoded value.
+fn raw_has_ref_tokens(raw: str, s: str) -> bool {
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == 36 && i + 1 < len(s) {
+            n := byteat(s, i + 1)
+            if n == 36 {
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(s) && byteat(s, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(s) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(s) {
+                    c := byteat(s, j)
+                    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(raw, substr(s, i, j)) < 0 {
+                return false
+            }
+            i = j
+            continue
+        }
+        i = i + 1
+    }
+    return true
+}
+
 // redact_json_tree deep-copies a parsed JSON value, masking object
 // members whose names classify as credential-bearing. Pure $-template
 // string values survive only when the payload substitutes at send
 // (sub) — with substitution off '$'-text is literal credential
-// material and masks like any literal. Arrays and non-secret object
-// subtrees recurse so nested input.client_secret shapes are covered,
-// and non-secret string leaves take free-value redaction — a
-// credentialed URL or k=v secret inside "next"/"callback" text masks
-// even though the member name is innocent.
-fn redact_json_tree(j: ref json.Json, svars: []model.KV, sub: bool) -> own json.Json {
+// material and masks like any literal — and only when the raw source
+// spelling carries the reference (raw_has_ref_tokens), since escapes
+// like '\u0024' decode to '$' the sender never substitutes. Arrays and
+// non-secret object subtrees recurse so nested input.client_secret
+// shapes are covered, and non-secret string leaves take free-value
+// redaction — a credentialed URL or k=v secret inside
+// "next"/"callback" text masks even though the member name is
+// innocent.
+fn redact_json_tree(j: ref json.Json, svars: []model.KV, raw: str, sub: bool) -> own json.Json {
     if j.kind == 4 {
         out := json.jobj()
         m := j.child
@@ -2471,13 +2675,13 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, sub: bool) -> own json.
             }
             let val: own json.Json = nil
             if secret_var_name(nm) {
-                if m.kind == 3 && sub && all_var_refs(m.s) {
+                if m.kind == 3 && sub && all_var_refs(m.s) && raw_has_ref_tokens(raw, m.s) {
                     val = json.jstr(m.s)
                 } else {
                     val = json.jstr("***")
                 }
             } else {
-                val = redact_json_tree(m, svars, sub)
+                val = redact_json_tree(m, svars, raw, sub)
             }
             json.jadd(out, m.key, val)
             m = m.next
@@ -2488,13 +2692,13 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, sub: bool) -> own json.
         out2 := json.jarr()
         e := j.child
         for e != nil {
-            json.jadd(out2, "", redact_json_tree(e, svars, sub))
+            json.jadd(out2, "", redact_json_tree(e, svars, raw, sub))
             e = e.next
         }
         return out2
     }
     if j.kind == 3 {
-        return json.jstr(redact_value_sv(j.s, svars))
+        return json.jstr(redact_value_sv_sub(j.s, svars, sub))
     }
     return json.jclone(j)
 }
@@ -2508,9 +2712,11 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, sub: bool) -> own json.
 fn redact_json_value(s: str, svars: []model.KV, sub: bool) -> str {
     j := json.jparse(s)
     if j == nil || (j.kind != 4 && j.kind != 5) {
-        return s
+        // not a JSON payload — the free-text classifier still masks
+        // credentialed URLs and k=v secrets in the body.
+        return redact_value_sv_sub(s, svars, sub)
     }
-    r := redact_json_tree(j, svars, sub)
+    r := redact_json_tree(j, svars, s, sub)
     return json.tojson(r)
 }
 
@@ -2524,16 +2730,21 @@ fn redact_url(u: str) -> str {
 }
 
 fn redact_url_sv(u: str, svars: []model.KV) -> str {
-    return redact_url_sv_d(u, svars, 0)
+    return redact_url_sv_d(u, svars, true, 0)
 }
 
-fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
+fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
     if d > 16 {
         // fail closed: a URL too deep to classify is masked whole
         // rather than passed through unredacted.
         return "***"
     }
-    u = strip_url_userinfo(u, svars)
+    if !sub {
+        // substitution off — every byte is literal; no name or
+        // template resolves through variable_scope.
+        svars = mkslice(model.KV, 0)
+    }
+    u = strip_url_userinfo(u, svars, sub)
     qr := query_region(u, svars)
     if qr.qs < 0 {
         // No query — the fragment still carries credential pair text
@@ -2541,11 +2752,10 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
         // first byte after the fragment opener, whether that opener is
         // literal '#' or a template resolving to one.
         if qr.fs >= 0 {
-            return substr(u, 0, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, d + 1)
+            return substr(u, 0, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, sub, d + 1)
         }
         return u
     }
-    qi := qr.qs
     end := qr.qe
     scan_end := end
     if qr.fo >= 0 && qr.fo < scan_end {
@@ -2554,16 +2764,32 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
         // opener (?token=sek${F} → "***" losing the '#' reference).
         scan_end = qr.fo
     }
-    out := substr(u, 0, qi + 1)
-    i := qi + 1
+    // ps is the first pair-text byte — after a literal '?', or the
+    // reference that supplied it ('${Q}' → '?token=' lets the resolved
+    // tail classify the following literal pair through the ordinary
+    // name slice).
+    out := substr(u, 0, qr.ps)
+    i := qr.ps
     first := true
     prev_pend := scan_end
+    pn := ""
+    pe := false
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars)
         j := sc.pend
         mask := false
-        if sc.ne > i {
-            mask = pair_name_secret(substr(u, i, sc.ne), svars) && !all_var_refs(substr(u, sc.vs, j))
+        if len(pn) > 0 && pe {
+            // the pair's name and '=' live inside the separator —
+            // the literal text is all value continuation.
+            mask = pair_name_secret(pn, svars) && !(sub && all_var_refs(substr(u, i, j)))
+        } else if len(pn) > 0 {
+            // the literal head extends the template-supplied name —
+            // classify the joined name.
+            if sc.vs > i {
+                mask = pair_name_secret(pn + substr(u, i, sc.ne), svars) && !(sub && all_var_refs(substr(u, sc.vs, j)))
+            }
+        } else if sc.ne > i {
+            mask = pair_name_secret(substr(u, i, sc.ne), svars) && !(sub && all_var_refs(substr(u, sc.vs, j)))
         }
         if !first {
             // the separator is whatever sits between the pairs — '&'
@@ -2572,37 +2798,55 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
         }
         first = false
         prev_pend = j
-        if mask {
+        if len(pn) > 0 && pe {
+            if mask {
+                out = out + "***"
+            } else {
+                v := substr(u, i, j)
+                if urlish(v) {
+                    out = out + redact_url_sv_d(v, svars, sub, d + 1)
+                } else {
+                    out = out + redact_nested_value_sv(v, svars, sub, d + 1)
+                }
+            }
+        } else if len(pn) > 0 && sc.vs <= i {
+            // flag continuation — the literal text only extends the
+            // template's pair name; nothing to mask.
+            out = out + substr(u, i, j)
+        } else if mask {
             out = out + substr(u, i, sc.vs) + "***"
         } else if sc.ne == i && sc.vs > i {
             // empty pair name — a leading '=' (literal or
             // template-resolved) — the value is itself pair-shaped
             // text; redact credential positions inside it.
-            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, d + 1)
+            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, sub, d + 1)
         } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
-            out = out + substr(u, i, sc.vs) + redact_url_sv_d(substr(u, sc.vs, j), svars, d + 1)
+            out = out + substr(u, i, sc.vs) + redact_url_sv_d(substr(u, sc.vs, j), svars, sub, d + 1)
         } else if sc.ne > i {
             // not URL-shaped itself, but it can still carry a
             // '?'-tail, secret-named pairs (?next=a@b.com?token=…),
             // or percent-encoded nested text (?next=a%3Ftoken%3Dsek)
             // — the decode-aware nested path covers them all.
             v := substr(u, sc.vs, j)
-            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, d + 1)
+            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, sub, d + 1)
         } else {
             out = out + substr(u, i, j)
         }
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        pn = pd.name
+        pe = pd.eq
         i = sc.next
     }
     tail_lo := prev_pend
-    if tail_lo < qi + 1 {
-        tail_lo = qi + 1
+    if tail_lo < qr.ps {
+        tail_lo = qr.ps
     }
     if qr.fs >= 0 {
         // everything between the last pair's end and the fragment's
         // first content byte is separator plus opener text — literal
         // '#' or the reference resolving to it, preserved verbatim;
         // fragment pair text redacts like query text.
-        return out + substr(u, tail_lo, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, d + 1)
+        return out + substr(u, tail_lo, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, sub, d + 1)
     }
     return out + substr(u, tail_lo, len(u))
 }
@@ -2612,14 +2856,14 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
 // free-value classifier, then re-encode so the stored template stays
 // wire-equivalent — the same normalization the nested-URL path
 // always applied, now covering non-absolute decoded shapes too.
-fn redact_nested_value_sv(v: str, svars: []model.KV, d: int) -> str {
+fn redact_nested_value_sv(v: str, svars: []model.KV, sub: bool, d: int) -> str {
     if find(v, "%") >= 0 {
         [dv, de] = dec_keep_dollar(v)
         if de == nil && dv != v {
-            return url.queryescape(dollar_out(redact_value_sv_d(dv, svars, d)))
+            return url.queryescape(dollar_out(redact_value_sv_d(dv, svars, sub, d)))
         }
     }
-    return redact_value_sv_d(v, svars, d)
+    return redact_value_sv_d(v, svars, sub, d)
 }
 
 // secret_cred_vars returns the variable names reachable from auth
@@ -2924,7 +3168,9 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if b.has_content {
             cv := b.content
             if redact {
-                cv = redact_value_sv(cv, svars)
+                // JSON first: a parseable payload redacts per-member
+                // so free-text rules never mangle its structure;
+                // non-JSON content falls through inside.
                 cv = redact_json_value(cv, svars, subbody_on(r))
             }
             yput_str(bm, "content", cv)
@@ -3043,7 +3289,6 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if len(r.websocket.message) > 0 {
             wmsg := r.websocket.message
             if redact {
-                wmsg = redact_value_sv(wmsg, svars)
                 wmsg = redact_json_value(wmsg, svars, subbody_on(r))
             }
             yput_str(wm, "message", wmsg)
@@ -3250,10 +3495,14 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // scope literal carries credential shape (userinfo or further refs) —
 // plain host/path templates and clean base URLs stay resolvable, and
 // credential-rooted variables expand every $-ref while
-// position-rooted ones expand only credential positions. Limits:
-// a row value mixing literal secret text with a $-template is kept
-// whole (has_var_ref wins over masking) — only userinfo spans apply
-// the stricter colon-split purity rule — secret detection is
+// position-rooted ones expand only credential positions. Credential
+// surfaces keep pure references only — a row whose value is all
+// $-refs (`Authorization: *** survives so reopen-as-draft resolves,
+// while a value mixing literal text with a template
+// (`Authorization: Bearer *** is omitted: the literal half is
+// presumptive secret material, and userinfo spans apply the same
+// stricter colon-split purity rule. Ordinary free text uses heuristic
+// limits instead: secret detection is
 // name-heuristic, session/environment layers can redefine any name at
 // send time and are unknowable to a file-local snapshot, and free-form
 // surfaces (scripts, graphql query text) carry no reliable secret

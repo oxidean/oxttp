@@ -1354,6 +1354,9 @@ fn begin_send_preq(a: mut App) -> int {
     if es == nil {
         es = new(env.EnvSet)
     }
+    // capture the send-time env layers — history redaction classifies
+    // names against what substitution actually saw, not a later env.
+    a.pending_env = collection.scoped_env(a.pending_preq, es)
     // jar cookies are origin-scoped: resolve the outgoing URL the
     // same way plan_req will (query vars pass through, only the
     // address part errors unresolved), then send matching entries.
@@ -1723,11 +1726,17 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         // value in the persisted URL (matches req_yaml's redact_url_sv).
         svars := mkslice(model.KV, 0)
         // Redaction classification must resolve names through the same
-        // layers send-time substitution uses — env files, the request's
+        // layers send-time substitution used — env files, the request's
         // variable_scope, then session overrides. Passing only
         // variable_scope would leave ${QN}=sekrit literal when QN lives
-        // in posting.env or session vars.
-        se := collection.scoped_env(a.pending_preq, a.env)
+        // in posting.env or session vars. The send-time capture wins
+        // when present: a stream may end after the user edited envs,
+        // and the live set would misclassify the sent names.
+        se := a.pending_env
+        a.pending_env = nil
+        if se == nil {
+            se = collection.scoped_env(a.pending_preq, a.env)
+        }
         li := 0
         for li < len(se.layers) {
             vi := 0
