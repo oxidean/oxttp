@@ -2537,6 +2537,8 @@ fn widget_text_char(a: mut App, ch: str) -> int {
         if n == "Body" || n == "Message" {
             if n == "Body" && a.preq != nil && a.preq.body != nil && a.preq.body.has_file {
                 a.body_file.insert(ch)
+                a.file_stat = ""
+                pin_tab(a)
                 return ENone
             }
             body_insert(a, ch)
@@ -2772,19 +2774,16 @@ fn pi_set_file(a: mut App, on: bool) {
     }
 }
 
-// hdr_safe strips characters that would break the part-header lines
-// render_multipart interpolates verbatim (wire.oxl — core/, out of
-// this WI's scope so the guard lives editor-side): CR/LF inject
-// arbitrary headers, '"' and '\' break the quoted-string. Paths keep
-// '"' (real filenames may contain it) but lose CR/LF — impossible in
-// a real path anyway, and basename() would otherwise carry them into
-// the auto filename.
+// hdr_safe strips only characters that cannot occur in a wire header
+// line. Quotes and backslashes survive verbatim here — render_multipart
+// quoted-string-escapes them at the wire layer — so editing a part no
+// longer silently rewrites real filenames or names.
 fn hdr_safe(s: str, quoted: bool) -> str {
     out := "" as []byte
     i := 0
     for i < len(s) {
         c := byteat(s, i)
-        if c == 13 || c == 10 || (quoted && (c == 34 || c == 92)) {
+        if c == 13 || c == 10 {
             i = i + 1
             continue
         }

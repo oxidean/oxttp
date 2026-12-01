@@ -1000,12 +1000,12 @@ fn test_inspector_noop_preserves_verbatim() {
     p := a.body_parts[0]
     testing.expect_streq(p.name, "a\"b", "unedited name kept verbatim")
     testing.expect_streq(p.filename, "x\"y.bin", "unedited filename kept")
-    // an actual edit still sanitizes
+    // an actual edit still preserves quote bytes verbatim
     part_inspect_open(a)
     dispatch(a, knamed(term.KeyTab)) // field 0 → 1 (name)
     feed_text(a, "!")
     dispatch(a, knamed(term.KeyEscape))
-    testing.expect_streq(a.body_parts[0].name, "ab!", "edited name sanitized")
+    testing.expect_streq(a.body_parts[0].name, "a\"b!", "edited name kept verbatim")
 }
 
 fn test_multipart_disabled_and_empty_fields_writeback() {

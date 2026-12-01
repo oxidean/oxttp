@@ -74,6 +74,7 @@ fn test_render_body_form_multipart() {
     let psv: []model.Part = nil
     psv = push(psv, model.Part{name: "f1", value: "v1", file: "", filename: "", content_type: "", enabled: true, is_file: false})
     psv = push(psv, model.Part{name: "skip", value: "x", file: "", filename: "", content_type: "", enabled: false, is_file: false})
+    psv = push(psv, model.Part{name: "q\"u\\o", value: "", file: "", filename: "q\"u\\o.bin", content_type: "", enabled: true, is_file: false})
     ps := new(psv)
     [rm, em] = RenderBody(model.Body.Multipart{parts: ps})
     testing.expect(em == nil, "multipart render")
@@ -88,6 +89,8 @@ fn test_render_body_form_multipart() {
     testing.expect(find(body, "Content-Disposition: form-data; name=\"f1\"") >= 0, "part disposition")
     testing.expect(find(body, "\r\n\r\nv1\r\n") >= 0, "part value")
     testing.expect(find(body, "skip") < 0, "disabled part skipped")
+    testing.expect(find(body, "name=\"q\\\"u\\\\o\"") >= 0, "name quoted-string escaped")
+    testing.expect(find(body, "filename=\"q\\\"u\\\\o.bin\"") >= 0, "filename quoted-string escaped")
     testing.expect(strings_ends(body, "--" + bnd + "--\r\n"), "closing boundary")
 }
 
