@@ -1547,6 +1547,12 @@ fn send_failed(a: mut App, msg: str) {
     a.pending_preq = nil
     a.resp_tree = false
     a.tree = nil
+    a.resp_image = false
+    a.img = nil
+    a.img_fmt = IFmtNone
+    a.img_notice = ""
+    a.img_cells = mkslice(ImgCell, 0)
+    a.img_top = 0
     a.toast(2, "request failed: " + msg)
 }
 
@@ -1580,6 +1586,12 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     // on HTTP/graphql kinds; parse failure or stream kinds keep text.
     a.resp_tree = false
     a.tree = nil
+    a.resp_image = false
+    a.img = nil
+    a.img_fmt = IFmtNone
+    a.img_notice = ""
+    a.img_cells = mkslice(ImgCell, 0)
+    a.img_top = 0
     if (kind == "" || kind == "graphql") && (resp.events == nil || len(resp.events) == 0) {
         [jv, je] = capture.parse_json(resp.body as str)
         if je == nil && (jv.kind == 4 || jv.kind == 5) {
@@ -1589,6 +1601,18 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
                 a.resp_tree = true
             } else {
                 a.toast(0, "JSON body exceeds tree node cap — text view")
+            }
+        }
+        // WI-0025 (ADR-0073): image bodies get the preview/notice pane.
+        // At most one of resp_tree/resp_image holds — a body that
+        // parsed as a JSON container never also enters image mode.
+        if !a.resp_tree {
+            dec := img_decode(resp.body, ct)
+            if dec.fmt != IFmtNone {
+                a.resp_image = true
+                a.img_fmt = dec.fmt
+                a.img_notice = dec.notice
+                a.img = dec.img
             }
         }
     }
