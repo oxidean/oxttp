@@ -1382,7 +1382,7 @@ fn scheme_marker(u: str) -> int {
     return si + 3
 }
 
-fn url_spans(u: str) -> UrlSpan {
+fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
     sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1, utok: 1}
     sm := scheme_marker(u)
     if sm >= 0 {
@@ -1410,10 +1410,35 @@ fn url_spans(u: str) -> UrlSpan {
     for i < sp.aend {
         ni := tpl_skip(u, i)
         if ni != i {
+            // a ${...} reference can itself supply the userinfo
+            // delimiter ('${AT}' → '@' or '%40') — the span end
+            // stands in for the in-template boundary so the refs
+            // inside still root as credential material.
+            tsrc := substr(u, i, ni)
+            tv := subst_iter(tsrc, svars)
+            if tv != tsrc && (find(tv, "@") >= 0 || find(tv, "%40") >= 0) {
+                last_at = ni
+                last_tok = 0
+            }
             i = ni
             continue
         }
         c := byteat(u, i)
+        if c == 36 && i + 1 < sp.aend && cred_name_start(byteat(u, i + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — same rule.
+            j := i + 1
+            for j < sp.aend && cred_name_char(byteat(u, j)) {
+                j = j + 1
+            }
+            tsrc := substr(u, i, j)
+            tv := subst_iter(tsrc, svars)
+            if tv != tsrc && (find(tv, "@") >= 0 || find(tv, "%40") >= 0) {
+                last_at = j
+                last_tok = 0
+            }
+            i = j
+            continue
+        }
         if c == 64 {
             last_at = i
             last_tok = 1
@@ -1438,8 +1463,8 @@ fn url_spans(u: str) -> UrlSpan {
 // forms alike. Userinfo carrying a $-template is kept so
 // reopen-as-draft still resolves; URLs without userinfo pass through
 // unchanged.
-fn strip_url_userinfo(u: str) -> str {
-    sp := url_spans(u)
+fn strip_url_userinfo(u: str, svars: []model.KV) -> str {
+    sp := url_spans(u, svars)
     if sp.uend < 0 {
         return u
     }
@@ -1631,10 +1656,46 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
                 sc.ne = j
                 sc.vs = ni
             }
+            if sc.ne < 0 && tv != tsrc && len(tv) > 0 && byteat(tv, len(tv) - 1) == 61 && find(tv, "=") == len(tv) - 1 && find(tv, "&") < 0 {
+                // '${QUERY}' → 'token=' — the reference itself carries
+                // the name's tail plus the assignment delimiter; the
+                // name slice keeps the template so pair_name_secret
+                // resolves it, and the value starts after the span.
+                sc.ne = ni
+                sc.vs = ni
+            }
             j = ni
             continue
         }
         c := byteat(u, j)
+        if c == 36 && j + 1 < end && cred_name_start(byteat(u, j + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — a scope value
+            // of '&'s or '='s still delimits the pair
+            // (?token$EQsekrit, ?a${AMP}b$AMPc).
+            k := j + 1
+            for k < end && cred_name_char(byteat(u, k)) {
+                k = k + 1
+            }
+            tsrc := substr(u, j, k)
+            tv := subst_iter(tsrc, svars)
+            if tv != tsrc {
+                if tpl_pure(tv, 38) {
+                    sc.pend = j
+                    sc.next = k
+                    return sc
+                }
+                if sc.ne < 0 && tpl_pure(tv, 61) {
+                    sc.ne = j
+                    sc.vs = k
+                }
+                if sc.ne < 0 && len(tv) > 0 && byteat(tv, len(tv) - 1) == 61 && find(tv, "=") == len(tv) - 1 && find(tv, "&") < 0 {
+                    sc.ne = k
+                    sc.vs = k
+                }
+            }
+            j = k
+            continue
+        }
         if c == 38 {
             sc.pend = j
             sc.next = j + 1
@@ -1761,7 +1822,18 @@ fn ns_refs(ns: NameSets, s: str, isfull: bool) -> NameSets {
 }
 
 fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
-    sp := url_spans(u)
+    return url_cred_refs_d(ns, u, svars, 0)
+}
+
+// url_cred_refs_d carries nested-URL depth — query values that are
+// themselves URLs (or pair-shaped text that re-enters the scanner)
+// recurse, and a crafted '?next=' chain must not grow the stack
+// without bound. Past the cap the value's refs simply go unrooted.
+fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        return ns
+    }
+    sp := url_spans(u, svars)
     if sp.uend > sp.ustart {
         ns = ns_refs(ns, substr(u, sp.ustart, sp.uend), true)
     }
@@ -1797,7 +1869,7 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
             // template-resolved, ?${EQ}token=$TOK) — the value is
             // itself pair-shaped text; root credential positions
             // inside it rather than skipping classification.
-            ns = row_cred_refs(ns, substr(u, sc.vs, j), svars)
+            ns = row_cred_refs_d(ns, substr(u, sc.vs, j), svars, d + 1)
         } else if sc.ne > i {
             v := substr(u, sc.vs, j)
             dv := v
@@ -1808,10 +1880,10 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
                 }
             }
             if urlish(v) {
-                ns = url_cred_refs(ns, v, svars)
+                ns = url_cred_refs_d(ns, v, svars, d + 1)
             } else if dv != v && urlish(dv) {
                 // percent-encoded nested URL (?next=https%3A%2F%2F...)
-                ns = url_cred_refs(ns, dv, svars)
+                ns = url_cred_refs_d(ns, dv, svars, d + 1)
             } else {
                 // scheme-less userinfo inside a query value
                 // (?next=$U:$P@h) — collect refs before the last '@'
@@ -1846,7 +1918,7 @@ fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
                 // uses. Inside the else only: urlish/decoded-urlish
                 // values already recursed above, and a second walk
                 // here would double the work per nesting level.
-                ns = row_cred_refs(ns, v, svars)
+                ns = row_cred_refs_d(ns, v, svars, d + 1)
             }
         }
         i = sc.next
@@ -2029,6 +2101,10 @@ fn value_url_kind(s: str, svars: []model.KV) -> int {
 // carries ':' (password shape) — bare 'user@host' is email-plausible
 // and stays, and $-templates survive for reopen-as-draft.
 fn redact_free_prefix(p: str, svars: []model.KV) -> str {
+    return redact_free_prefix_d(p, svars, 0)
+}
+
+fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
     if len(p) == 0 {
         return p
     }
@@ -2040,10 +2116,10 @@ fn redact_free_prefix(p: str, svars: []model.KV) -> str {
         k = k + 1
     }
     if find(p, "=") >= 0 && pairtext_ok(p) {
-        out := redact_url_sv("?" + p, svars)
+        out := redact_url_sv_d("?" + p, svars, d + 1)
         return substr(out, 1, len(out))
     }
-    sp := url_spans(p)
+    sp := url_spans(p, svars)
     if sp.uend >= 0 {
         ui := substr(p, sp.ustart, sp.uend)
         if !has_var_ref(ui) && find(ui, ":") >= 0 {
@@ -2062,19 +2138,23 @@ fn redact_free_prefix(p: str, svars: []model.KV) -> str {
 // region. pairtext_ok keeps prose and JSON-shaped content
 // untouched.
 fn redact_value_sv(s: str, svars: []model.KV) -> str {
+    return redact_value_sv_d(s, svars, 0)
+}
+
+fn redact_value_sv_d(s: str, svars: []model.KV, d: int) -> str {
     kind := value_url_kind(s, svars)
     if kind == 1 {
-        return redact_url_sv(s, svars)
+        return redact_url_sv_d(s, svars, d + 1)
     }
     if kind == 2 {
         qr := query_region(s, svars)
-        tail := redact_url_sv("?" + substr(s, qr.qs + 1, qr.qe), svars)
-        return redact_free_prefix(substr(s, 0, qr.qs), svars) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + substr(s, qr.qe, len(s))
+        tail := redact_url_sv_d("?" + substr(s, qr.qs + 1, qr.qe), svars, d + 1)
+        return redact_free_prefix_d(substr(s, 0, qr.qs), svars, d + 1) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + substr(s, qr.qe, len(s))
     }
     if find(s, "=") < 0 || !pairtext_ok(s) {
-        return s
+        return redact_free_prefix_d(s, svars, d + 1)
     }
-    out := redact_url_sv("?" + s, svars)
+    out := redact_url_sv_d("?" + s, svars, d + 1)
     return substr(out, 1, len(out))
 }
 
@@ -2084,6 +2164,13 @@ fn redact_value_sv(s: str, svars: []model.KV) -> str {
 // variable_scope literals that aren't URL-shaped enough for
 // url_cred_refs.
 fn free_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    return free_cred_refs_d(ns, s, svars, 0)
+}
+
+fn free_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        return ns
+    }
     // userinfo shape only counts in whitespace-free text — prose like
     // "Contact: $A@b.com" is not an authority.
     clean := true
@@ -2096,13 +2183,13 @@ fn free_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
         k = k + 1
     }
     if clean {
-        sp := url_spans(s)
+        sp := url_spans(s, svars)
         if sp.uend > sp.ustart {
             ns = ns_refs(ns, substr(s, sp.ustart, sp.uend), true)
         }
     }
     if find(s, "=") >= 0 && pairtext_ok(s) {
-        ns = url_cred_refs(ns, "?"+s, svars)
+        ns = url_cred_refs_d(ns, "?"+s, svars, d + 1)
     }
     return ns
 }
@@ -2134,22 +2221,30 @@ fn scope_val_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
 // bare k=v pair text through the synthetic-query trick. Other values
 // carry no reliable credential signal.
 fn row_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    return row_cred_refs_d(ns, s, svars, 0)
+}
+
+fn row_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        return ns
+    }
     if len(s) == 0 {
         return ns
     }
     kind := value_url_kind(s, svars)
     if kind == 1 {
-        return url_cred_refs(ns, s, svars)
+        return url_cred_refs_d(ns, s, svars, d + 1)
     }
     if kind == 2 {
         qr := query_region(s, svars)
-        ns = free_cred_refs(ns, substr(s, 0, qr.qs), svars)
-        return url_cred_refs(ns, "?"+substr(s, qr.qs + 1, qr.qe), svars)
+        ns = free_cred_refs_d(ns, substr(s, 0, qr.qs), svars, d + 1)
+        return url_cred_refs_d(ns, "?"+substr(s, qr.qs + 1, qr.qe), svars, d + 1)
     }
-    if find(s, "=") >= 0 && pairtext_ok(s) {
-        return url_cred_refs(ns, "?"+s, svars)
-    }
-    return ns
+    // kind-0 values still carry credential positions free text can
+    // hide — whitespace-free userinfo shapes ($U:$P@h with no scheme)
+    // and secret-named k=v pairs — same coverage the redaction side
+    // applies via redact_free_prefix.
+    return free_cred_refs_d(ns, s, svars, d + 1)
 }
 
 // redact_url strips userinfo and masks literal values of secret-named
@@ -2162,7 +2257,14 @@ fn redact_url(u: str) -> str {
 }
 
 fn redact_url_sv(u: str, svars: []model.KV) -> str {
-    u = strip_url_userinfo(u)
+    return redact_url_sv_d(u, svars, 0)
+}
+
+fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
+    if d > 16 {
+        return u
+    }
+    u = strip_url_userinfo(u, svars)
     qr := query_region(u, svars)
     if qr.qs < 0 {
         return u
@@ -2193,9 +2295,9 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
             // empty pair name — a leading '=' (literal or
             // template-resolved) — the value is itself pair-shaped
             // text; redact credential positions inside it.
-            out = out + substr(u, i, sc.vs) + redact_value_sv(substr(u, sc.vs, j), svars)
+            out = out + substr(u, i, sc.vs) + redact_value_sv_d(substr(u, sc.vs, j), svars, d + 1)
         } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
-            out = out + substr(u, i, sc.vs) + redact_url_sv(substr(u, sc.vs, j), svars)
+            out = out + substr(u, i, sc.vs) + redact_url_sv_d(substr(u, sc.vs, j), svars, d + 1)
         } else if sc.ne > i {
             // percent-encoded nested URL (?next=https%3A%2F%2Fu%3Ap%40h)
             // — decode, redact, re-encode so the stored template stays
@@ -2204,7 +2306,7 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
             if find(v, "%") >= 0 {
                 [dv, de] = dec_keep_dollar(v)
                 if de == nil && dv != v && urlish(dv) {
-                    out = out + substr(u, i, sc.vs) + url.queryescape(dollar_out(redact_url_sv(dv, svars)))
+                    out = out + substr(u, i, sc.vs) + url.queryescape(dollar_out(redact_url_sv_d(dv, svars, d + 1)))
                     i = sc.next
                     continue
                 }
@@ -2213,7 +2315,7 @@ fn redact_url_sv(u: str, svars: []model.KV) -> str {
             // '?'-tail or secret-named pairs (?next=a@b.com?token=…)
             // — run the free-value classifier rather than copying
             // verbatim.
-            out = out + substr(u, i, sc.vs) + redact_value_sv(v, svars)
+            out = out + substr(u, i, sc.vs) + redact_value_sv_d(v, svars, d + 1)
         } else {
             out = out + substr(u, i, j)
         }
@@ -2339,6 +2441,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
                 ns = ns_refs(ns, mp.file, true)
             } else if subbody_on(r) {
                 ns = row_cred_refs(ns, mp.value, svars)
+                ns = row_cred_refs(ns, mp.file, svars)
             }
         }
         if subbody_on(r) {

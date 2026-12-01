@@ -1350,6 +1350,27 @@ fn test_redact_value_kind2_edges() {
     // '#' before '?' means no query — fragment text stays verbatim.
     v6 := redact_value_sv("a@b#frag?token=sekrit", sv)
     testing.expect(find(v6, "token=sekrit") >= 0, "fragment kept: " + v6)
+    // kind-0 scheme-less userinfo literals strip too — 'u:p@h' carries
+    // no scheme but is still credential material at send time.
+    v7 := redact_value_sv("u:p@h.test", sv)
+    testing.expect(find(v7, "u:p@") < 0, "kind-0 userinfo stripped: " + v7)
+    testing.expect(find(v7, "h.test") >= 0, "host kept: " + v7)
+    v8 := redact_value_sv("a@b.com", sv)
+    testing.expect(v8 == "a@b.com", "bare user@ still kept: " + v8)
+}
+
+fn test_marshal_redacted_scheme_less_userinfo() {
+    // literal 'user:pass@host' values: cred-material scope literals
+    // drop whole, kept row values strip the userinfo span — neither
+    // may persist the password half.
+    src := "name: N\nurl: https://${SM}/x\nheaders:\n  - name: X-Ref\n    value: u:p@hdr.test\nvariable_scope:\n  variables:\n    SM: u:p@h.test\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "redacted marshal")
+    testing.expect(find(red, "u:p@") < 0, "no userinfo survives: " + red)
+    testing.expect(find(red, "p@h.test") < 0, "scope literal fully dropped: " + red)
+    testing.expect(find(red, "hdr.test") >= 0, "row host kept: " + red)
 }
 
 fn test_marshal_redacted_review_round9() {
@@ -1367,4 +1388,58 @@ fn test_marshal_redacted_review_round9() {
     testing.expect(find(red, "$K") >= 0, "template kept: " + red)
     testing.expect(find(red, "a@b.com") >= 0, "prose prefix kept: " + red)
     testing.expect(find(red, "h/x?token=") >= 0, "path prefix kept: " + red)
+}
+
+fn test_marshal_redacted_review_residuals() {
+    // template-supplied delimiters: QUERY='token=' makes
+    // '?${QUERY}sekrit' the pair token=sekrit at send time, and a
+    // bare $EQ ref (EQ='=') delimits the same way before '%20'.
+    src := "name: N\nurl: http://h.test/x?${QUERY}sekrit&ok=1\nvariable_scope:\n  variables:\n    QUERY: token=\n    EQ: =\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "tpl-delim fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "tpl-delim redacted marshal")
+    testing.expect(find(red, "sekrit") < 0, "template-delimited secret masked: " + red)
+    testing.expect(find(red, "ok=1") >= 0, "plain pair kept: " + red)
+
+    srcb := "name: N\nurl: http://h.test/x?token$EQ%20sekrit\nvariable_scope:\n  variables:\n    EQ: =\n"
+    [rb, eb] = decode_src(srcb)
+    testing.expect(eb == nil, "bare-eq fixture decodes")
+    [redb, reb] = marshal_redacted(rb)
+    testing.expect(reb == nil, "bare-eq redacted marshal")
+    testing.expect(find(redb, "sekrit") < 0, "bare-ref secret masked: " + redb)
+
+    // a ${...} ref supplying the userinfo delimiter still roots its
+    // variable — 'u:p${AT}h' carries credential shape at send time.
+    src2 := "name: N\nurl: http://u:p${AT}h.test/x\nvariable_scope:\n  variables:\n    AT: \"@\"\n    C: plain\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "tpl-at fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "tpl-at redacted marshal")
+    testing.expect(find(red2, "AT:") < 0, "template-delimited userinfo dep dropped: " + red2)
+    testing.expect(find(red2, "u:p${AT}") >= 0, "userinfo template kept: " + red2)
+    testing.expect(find(red2, "C: plain") >= 0, "unrelated var kept: " + red2)
+
+    // multipart file fields join the dependency walk — a '?token=$TK'
+    // tail roots TK's literal even when the part name isn't secret.
+    src3 := "name: N\nurl: http://h.test/x\nbody:\n  multipart:\n    - name: f\n      file: cfg?token=$TK\nvariable_scope:\n  variables:\n    TK: file-tail-secret\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "mp fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "mp redacted marshal")
+    testing.expect(find(red3, "file-tail-secret") < 0, "mp.file dep dropped: " + red3)
+
+    // deep '?next=' nesting terminates — the depth cap bounds the
+    // recursive URL walk instead of growing the stack.
+    deep := "http://h.test/x?next="
+    i := 0
+    for i < 40 {
+        deep = deep + "http%3A%2F%2Fh.test%2Fx%3Fnext%3D"
+        i = i + 1
+    }
+    src4 := "name: N\nurl: " + deep + "end\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "deep fixture decodes")
+    [_red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "deep redacted marshal terminates")
 }
