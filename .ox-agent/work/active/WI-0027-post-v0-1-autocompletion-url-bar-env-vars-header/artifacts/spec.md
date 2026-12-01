@@ -129,7 +129,7 @@ byte-identical to today — regression-pinned by existing tests.
   the last separator is the filter prefix; the directory portion is
   the listing root (relative to cwd / field semantics per surface).
 - **Consumers in this WI:** gRPC `files`/`import_paths` KV fields,
-  environment file-path fields when such a surface exists. Save-response/save-request output-name fields are excluded: they validate as plain filenames rather than host paths, so host-path completion would produce values those fields reject. WI-0026
+  environment file-path fields when such a surface exists. Save-response/save-request output-name fields are excluded everywhere: they validate as plain filenames rather than host paths, so host-path completion would produce values those fields reject. WI-0026
   multipart `file`/`filename` fields consume the same provider — the
   provider must not assume a specific field type.
 - **Filter:** prefix match on the basename token.
@@ -178,5 +178,15 @@ commits/PRs.
 - Precedence: `$`-anchor wins over segment anchor within a token.
 - Header names: static common table + existing Headers-table names;
   Headers table only.
-- File-path cap: ≤512; consumers: WI-0026 multipart, save-response,
-  env files, gRPC files/import_paths. Save output-name fields are excluded by validator contract.
+- File-path cap: ≤512; consumers: WI-0026 multipart, env files, and gRPC
+  files/import_paths. Save output-name fields are excluded by validator contract.
+
+## Intentional corpus deviations
+
+- Corpus §4.6 says proto path completion is unsupported upstream; this WI
+  deliberately extends the shared file-path provider to gRPC `files` and
+  `import_paths` because those fields are host paths in oxttp collections.
+- Upstream exposes `$` completion on more value surfaces than the URL bar;
+  this WI keeps the pre-existing URL-bar-only env completion surface and
+  defers broader value/auth/body completion to a follow-up rather than
+  silently claiming full upstream parity.

@@ -450,6 +450,16 @@ fn test_sug_filepath_dir_insert_gets_slash() {
         i = i + 1
     }
     testing.expect(found, "sub dir offered")
+    i = 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "sub" {
+            a.sug.sel = i
+        }
+        i = i + 1
+    }
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect(a.sug.on, "directory accept reopens inside subdir")
+    testing.expect(find(a.proto_files.edit.text, "/sub/") >= 0, "accept descended")
 }
 
 fn test_sug_filepath_control_byte_names_dropped() {
@@ -582,6 +592,9 @@ fn test_sug_urlseg_nested_scheme_in_query_not_authority() {
     testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "nested-url query suppressed")
     hp2 := url_host_path("http://example.com?next=http://x/ap")
     testing.expect_streq(hp2.host, "example.com", "query does not join authority")
+    hp3 := url_host_path("//example.com/ap")
+    testing.expect_streq(hp3.host, "example.com", "network-path host parsed")
+    testing.expect_streq(hp3.path, "/ap", "network-path path parsed")
 }
 
 fn test_sug_name_safe_unicode_and_encoded_c1() {

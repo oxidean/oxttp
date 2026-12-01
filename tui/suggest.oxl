@@ -261,8 +261,11 @@ fn sug_apply(a: mut App) {
         start = cur
     }
     nt := substr(text, 0, start) + ins + substr(text, cur, len(text))
-    sug_snap(a, s)
     if nt != text {
+        // A no-op accept must not overwrite the useful pre-edit undo
+        // snapshot — exact env-var candidates intentionally remain in
+        // the list.
+        sug_snap(a, s)
         pin_tab(a)
     }
     sug_set(a, s, nt, start + len(ins))
@@ -419,6 +422,12 @@ fn url_host_path(u: str) -> UrlParts {
             h0 = i + 3
         }
     }
+    if h0 == 0 && len(u) > 2 && byteat(u, 0) == 47 && byteat(u, 1) == 47 && byteat(u, 2) != 47 {
+        // Network-path references (//host/path) are normalized to
+        // http://host/path by the send path, so completion must read the
+        // same authority instead of treating the text as path-shaped.
+        h0 = 2
+    }
     if h0 == 0 && (len(u) == 0 || byteat(u, 0) == 47) {
         // Already path-shaped (/api/...): no authority to match on.
         return p
@@ -502,7 +511,10 @@ fn sug_anchor_header(a: ref App, text: str, cur: int) -> SugAnchor {
         i = i - 1
     }
     start := i + 1
-    if start == cur && cur == 0 {
+    if start == cur {
+        // Punctuation/whitespace is not a header-name token — opening
+        // the full list there would capture Enter/arrows after invalid
+        // input.
         return sug_none_anchor()
     }
     return SugAnchor{ok: true, start: start, token: substr(text, start, cur)}
@@ -572,6 +584,18 @@ fn sug_cand_has(cs: []SugCand, label: str) -> bool {
     i := 0
     for i < len(cs) {
         if cs[i].label == label {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sug_cand_has_ci(cs: []SugCand, label: str) -> bool {
+    pre := lower_ascii(label)
+    i := 0
+    for i < len(cs) {
+        if lower_ascii(cs[i].label) == pre {
             return true
         }
         i = i + 1
@@ -760,7 +784,7 @@ fn sug_cands_header(a: ref App, an: SugAnchor) -> []SugCand {
     i = 0
     for i < len(names) {
         n := names[i]
-        if len(n) > 0 && sug_name_safe(n) && prefix_match_ci(n, an.token) && !sug_cand_has(out, n) {
+        if len(n) > 0 && sug_name_safe(n) && prefix_match_ci(n, an.token) && !sug_cand_has_ci(out, n) {
             out = push(out, SugCand{label: n, insert: n})
         }
         i = i + 1
@@ -1028,6 +1052,12 @@ fn sug_try_open(a: mut App, allow_env: bool) {
         an := sug_anchor(a, p, text, cur)
         if an.ok {
             cs := sug_cands(a, p, an, text, cur)
+            if p == SugPEnvVar && len(cs) == 0 {
+                // A matching '$' anchor owns the token even when no env
+                // candidate survives filtering — falling through to the
+                // segment provider would violate the pinned precedence.
+                return
+            }
             if len(cs) > 0 {
                 a.sug = SugSession{on: true, field: f.field, aux: f.aux,
                     provider: p, anchor: an.start, sel: 0, top: 0,
@@ -1099,8 +1129,15 @@ fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
         return true
     }
     if nc.code == term.KeyEnter {
+        // File-path directories insert with a trailing separator; keep
+        // browsing by reopening the provider against the descended path
+        // instead of forcing the user to type another character.
+        descend := a.sug.provider == SugPFilePath && a.sug.sel < len(a.sug.cands) && len(a.sug.cands[a.sug.sel].insert) > 0 && byteat(a.sug.cands[a.sug.sel].insert, len(a.sug.cands[a.sug.sel].insert) - 1) == 47
         sug_apply(a)
         sug_close(a)
+        if descend {
+            sug_try_open(a, false)
+        }
         return true
     }
     if nc.code == term.KeyEscape {
