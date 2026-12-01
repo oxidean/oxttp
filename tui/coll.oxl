@@ -7,7 +7,7 @@ package main
 
 import "std/errors"
 import "std/os"
-import "std/io"
+import "std/os/exec"
 import "std/net/tls"
 import "std/encoding/base64"
 import "std/encoding/json"
@@ -850,7 +850,7 @@ fn draft_to_request(a: mut App) -> own collection.PRequest {
     i := 0
     for i < len(a.headers.rows) {
         row := a.headers.rows[i]
-        if len(row.name) > 0 || len(row.value) > 0 {
+        if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
             r.headers = push(r.headers, model.KV{name: row.name, value: row.value, enabled: row.enabled})
         }
         i = i + 1
@@ -858,7 +858,7 @@ fn draft_to_request(a: mut App) -> own collection.PRequest {
     i = 0
     for i < len(a.query_kv.rows) {
         row := a.query_kv.rows[i]
-        if len(row.name) > 0 || len(row.value) > 0 {
+        if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
             r.params = push(r.params, model.KV{name: row.name, value: row.value, enabled: row.enabled})
         }
         i = i + 1
@@ -884,7 +884,7 @@ fn draft_to_request(a: mut App) -> own collection.PRequest {
             i = 0
             for i < len(a.form_kv.rows) {
                 row := a.form_kv.rows[i]
-                if len(row.name) > 0 || len(row.value) > 0 {
+                if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
                     b.form_data = push(b.form_data, model.KV{name: row.name, value: row.value, enabled: row.enabled})
                 }
                 i = i + 1
@@ -2236,20 +2236,17 @@ fn size_str(n: int) -> str {
 // file_stat_hint — the WI-0026 f5/initial-stat display hint (spec
 // §2.3/§2.4): "" for an empty path, "missing" for absent/dir,
 // "exists" for automatic hints, and "exists, size=N bytes" for an
-// explicit f5 probe; "unreadable" on IO errors. Display only — never
-// mutates the part/body (ADR-0077).
-// std/os 0.26.0 has no stat/size API, so size comes from a chunked
-// read counter (imp_read_bounded shape, fixed 64 KiB buffer — a
-// huge part file can't balloon memory; the wire path already reads
-// the whole file on send). The read stops at STAT_READ_CAP bytes —
-// a special file like /dev/zero has no EOF and would otherwise loop
-// forever on the UI thread. Relative paths resolve against coll_dir,
-// the same base plan_req uses at send time. No stat or nonblocking-open
-// exists in std/os, so automatic hints never open the path — a FIFO or
-// device could block before the cap is reached. Explicit f5 keeps the
-// same exposure the send path's os.readfile_ already has; tracked
-// upstream.
-let STAT_READ_CAP = 67108864
+// explicit f5 probe on a regular file; "unreadable" when it can't be
+// read. Display only — never mutates the part/body (ADR-0077).
+// std/os 0.26.0 has no stat/size API, so the explicit probe execs
+// `stat -c "%s %f"` — a metadata call, never an open, so a FIFO or
+// device can't block the event loop the way a read probe would (no
+// read means no read cap: the size is exact at any length). The raw
+// mode's top hex nibble marks regular files (8); fifo/socket/device
+// leave the size unknown, as do a missing stat (Windows, minimal
+// envs) or a stat failure — the safe probe is unavailable there and
+// send keeps its documented os.readfile_ exposure. Relative paths
+// resolve against coll_dir, the same base plan_req uses at send time.
 
 fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool, probe_size: bool) -> str {
     if len(path) == 0 {
@@ -2273,44 +2270,51 @@ fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool, 
     }
     if !probe_size {
         // Automatic hints stay on the cheap existence/path-state
-        // surface: opening a FIFO or device can block before the read
-        // cap is reached, so only an explicit f5 probes size.
+        // surface — only an explicit f5 probes size.
         return "exists"
     }
-    [f, fe] = os.open(rp)
-    if fe != nil {
+    // The size probe never opens the path: os.open on a writerless
+    // FIFO would block the event loop before any read cap could
+    // apply, and there is no thread to move the open onto. stat's
+    // "%s %f" is one bounded metadata call — same exposure
+    // os.exists/isdir take above — and its mode nibble keeps
+    // non-regular files on "exists". -L resolves links so a symlinked
+    // body file reports its target's size/type.
+    sargs := mkslice(str, 0)
+    sargs = push(sargs, "-L")
+    sargs = push(sargs, "-c")
+    sargs = push(sargs, "%s %f")
+    sargs = push(sargs, rp)
+    scm := exec.cmd("stat", sargs)
+    [so, se] = scm.output()
+    if se != nil {
+        return "exists"
+    }
+    if so.status != 0 {
+        // stat ran and failed (dangling link, fs error) — the send
+        // path's open fails the same way.
         return "unreadable"
     }
-    total := 0
-    capped := false
-    bad := false
-    buf := mkslice(byte, 65536)
-    for !bad && !capped {
-        [n, re] = f.read(buf)
-        if n > 0 {
-            total = total + n
-            if total >= STAT_READ_CAP {
-                capped = true
-            }
-        }
-        if re != nil {
-            if re == io.eof() {
-                break
-            }
-            bad = true
-        }
-        if n <= 0 {
-            break
-        }
+    out := so.stdout as str
+    si := 0
+    for si < len(out) && byteat(out, si) != 32 {
+        si = si + 1
     }
-    ce := f.close()
-    if bad || ce != nil {
+    if si <= 0 || si + 1 >= len(out) || byteat(out, si + 1) != 56 {
+        return "exists"
+    }
+    // regular file — test -r keeps the unreadable signal the old
+    // open probe gave; access(2) is metadata-only and can't block.
+    // A missing test binary skips the check — the size is still real.
+    targs := mkslice(str, 0)
+    targs = push(targs, "-r")
+    targs = push(targs, rp)
+    tcm := exec.cmd("test", targs)
+    [ts, te] = tcm.run()
+    if te == nil && ts != 0 {
         return "unreadable"
     }
-    if capped {
-        return "exists, size≥" + itoa(STAT_READ_CAP) + " bytes"
-    }
-    return "exists, size=" + itoa(total) + " bytes"
+    return "exists, size=" + substr(out, 0, si) + " bytes"
 }
 
 // json_pretty re-indents a JSON body 2sp — returns "" when the body

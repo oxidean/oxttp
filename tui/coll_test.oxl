@@ -7,6 +7,7 @@ package main
 // fixture tree is read-only for tests.
 
 import "std/testing"
+import "std/os/exec"
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/term"
 import "github.com/oxidean/oxttp/core/yaml"
@@ -759,6 +760,21 @@ fn test_form_data_body_kv_roundtrip() {
     testing.expect(!r.body.has_content, "no content block emitted")
 }
 
+fn test_draft_keeps_disabled_empty_pairs() {
+    // review fix: a loaded enabled:false pair with empty name+value is
+    // a real collection row — ykv_list writes it back — so the sentinel
+    // filters keep it while dropping only the editor's enabled-empty
+    // sentinel. Same rule on all three KV lists.
+    a := wi26_body_app("headers:\n  - enabled: false\nparams:\n  - enabled: false\nbody:\n  form_data:\n    - enabled: false\n")
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.headers), 1, "disabled empty header kept")
+    testing.expect(!r.headers[0].enabled, "header still disabled")
+    testing.expect_eq(len(r.params), 1, "disabled empty param kept")
+    testing.expect(!r.params[0].enabled, "param still disabled")
+    testing.expect_eq(len(r.body.form_data), 1, "disabled empty form pair kept")
+    testing.expect(!r.body.form_data[0].enabled, "form pair still disabled")
+}
+
 fn test_multipart_parts_table_ops() {
     // spec §7.3: insert/+ append a Text part, ctrl+x deletes,
     // alt+up/down reorder, ctrl+r toggles enabled.
@@ -892,6 +908,17 @@ fn test_file_body_path_and_stat() {
     testing.expect_streq(r.body.file, COLL_SCRATCH + "/real.bin", "path written")
     testing.expect_streq(r.body.content_type, "application/octet-stream", "ctype carried")
     testing.expect(!r.body.has_content, "no content block emitted")
+    // a FIFO's f5 probe can't block the event loop — stat reads
+    // metadata only, so a writerless pipe lands on "exists" with the
+    // size left unknown (the old open+read probe would hang here).
+    mf := mkslice(str, 0)
+    mf = push(mf, COLL_SCRATCH + "/pipe.bin")
+    mk := exec.cmd("mkfifo", mf)
+    [mst, mke] = mk.run()
+    testing.expect(mke == nil && mst == 0, "mkfifo ran")
+    a.body_file = new_line_edit(COLL_SCRATCH + "/pipe.bin")
+    dispatch(a, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a.file_stat, "exists", "fifo probe never blocks, size unknown")
 }
 
 fn test_body_draft_capture_restore_roundtrip() {
