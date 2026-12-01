@@ -213,6 +213,35 @@ fn sug_set(a: mut App, s: SugSession, text: str, cur: int) {
     }
 }
 
+// sug_snap marks the bound editor's pre-accept state undoable. Accept
+// rewrites a span atomically, so ctrl+z must restore the whole pre-
+// completion text rather than only the last typed rune.
+fn sug_snap(a: mut App, s: SugSession) {
+    if s.field == SugFUrl {
+        a.url.snap()
+    } else if s.field == SugFSaveResp {
+        a.sresp_in.snap()
+    } else if s.field == SugFSaveFile {
+        a.save_file.snap()
+    } else if s.field == SugFSaveFolder {
+        a.save_folder.snap()
+    } else if s.field == SugFKv {
+        if s.aux == 0 {
+            a.headers.edit.snap()
+        } else if s.aux == 1 {
+            a.query_kv.edit.snap()
+        } else if s.aux == 2 {
+            a.path_kv.edit.snap()
+        } else if s.aux == 3 {
+            a.oauth_kv.edit.snap()
+        } else if s.aux == 4 {
+            a.proto_files.edit.snap()
+        } else if s.aux == 5 {
+            a.proto_paths.edit.snap()
+        }
+    }
+}
+
 // sug_apply replaces field text [anchor, cur) with the selected
 // candidate's insert — the field adapter half of accept(sel).
 fn sug_apply(a: mut App) {
@@ -231,6 +260,7 @@ fn sug_apply(a: mut App) {
         start = cur
     }
     nt := substr(text, 0, start) + ins + substr(text, cur, len(text))
+    sug_snap(a, s)
     sug_set(a, s, nt, start + len(ins))
     if s.field == SugFUrl {
         sync_path_kv(a)
@@ -329,9 +359,11 @@ fn sug_providers_for(a: ref App, f: SugFieldRef) -> []int {
         }
         return out
     }
-    if f.field == SugFSaveResp || f.field == SugFSaveFile || f.field == SugFSaveFolder {
-        out = push(out, SugPFilePath)
-    }
+    // Save-response/save-request fields are not host filesystem path
+    // fields: the first two validate as plain filenames and folder is
+    // collection-relative. The generic cwd filesystem provider would
+    // complete values those validators reject, so those surfaces stay
+    // unmounted until they get constrained field-specific adapters.
     return out
 }
 
@@ -364,15 +396,33 @@ fn sug_anchor_env(a: ref App, text: str, cur: int) -> SugAnchor {
 fn url_host_path(u: str) -> UrlParts {
     p := UrlParts{host: "", path: u, path_off: 0}
     i := find(u, "://")
-    if i <= 0 {
+    h0 := 0
+    if i > 0 {
+        h0 = i + 3
+    } else if len(u) == 0 || byteat(u, 0) == 47 {
+        // Already path-shaped (/api/...): no authority to match on.
         return p
     }
-    h0 := i + 3
     h1 := h0
     for h1 < len(u) && byteat(u, h1) != 47 {
         h1 = h1 + 1
     }
-    p.host = lower_ascii(substr(u, h0, h1))
+    // Send treats schemeless text as http://<authority>/... — completion
+    // parses it the same way. Userinfo is credential material, not the
+    // host key; strip everything through the last '@' in authority.
+    auth := substr(u, h0, h1)
+    at := -1
+    ai := 0
+    for ai < len(auth) {
+        if byteat(auth, ai) == 64 {
+            at = ai
+        }
+        ai = ai + 1
+    }
+    if at >= 0 {
+        auth = substr(auth, at + 1, len(auth))
+    }
+    p.host = lower_ascii(auth)
     p.path = substr(u, h1, len(u))
     p.path_off = h1
     return p
@@ -718,7 +768,7 @@ fn sug_name_safe(n: str) -> bool {
     i := 0
     for i < len(n) {
         c := byteat(n, i)
-        if c < 32 || c == 127 {
+        if c < 32 || c == 127 || (c >= 128 && c < 160) {
             return false
         }
         i = i + 1
@@ -753,12 +803,20 @@ fn sug_ls(dir: str) -> []SugLsEnt {
 // open, then cached per dir).
 fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
     out := mkslice(SugCand, 0)
-    // dir = field text through the separator before the token
+    // dir = field text through the separator before the token. gRPC
+    // proto/import paths resolve collection-relative at send time, so
+    // complete relative listings from the collection root rather than
+    // the process cwd.
     dir := substr(text, 0, an.start)
+    list_dir := dir
+    f := sug_active_field(a)
+    if f.ok && f.field == SugFKv && (f.aux == 4 || f.aux == 5) && len(dir) > 0 && byteat(dir, 0) != 47 && len(a.coll_dir) > 0 {
+        list_dir = a.coll_dir + "/" + dir
+    }
     ents := a.sug.lst_ents
     if a.sug.lst_dir != dir {
-        ents = sug_ls(dir)
-        a.sug.lst_dir = dir
+        ents = sug_ls(list_dir)
+        a.sug.lst_dir = list_dir
         a.sug.lst_ents = ents
     }
     i := 0
@@ -805,7 +863,10 @@ fn sug_cands(a: mut App, p: int, an: SugAnchor, text: str, cur: int) -> []SugCan
     out := mkslice(SugCand, 0)
     i := 0
     for i < len(cs) {
-        if cs[i].insert != span {
+        // Identity filtering is a KV/path-provider safeguard against
+        // sessions pinning enter/arrows. The env-var provider keeps the
+        // pre-refactor behavior byte-identical (spec phase-1 pin).
+        if p == SugPEnvVar || cs[i].insert != span {
             out = push(out, cs[i])
         }
         i = i + 1
@@ -972,7 +1033,7 @@ fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
     nc := ev.key as term.Key.Named
     // grammar keys are plain presses only — ctrl/alt chords (e.g.
     // ctrl+enter) fall through to the widget/modal bindings.
-    if ev.ctrl || ev.alt {
+    if ev.ctrl || ev.alt || ev.shift {
         return false
     }
     if nc.code == term.KeyUp || nc.code == term.KeyDown {

@@ -268,13 +268,16 @@ fn test_sug_identity_candidate_dropped() {
 fn test_sug_filepath_mounts_and_accept() {
     sug_mkdir()
     a := new_app()
-    push_modal(a, MSaveReq)
-    a.save_field = 1
-    a.save_file = new_line_edit(SUG_DIR + "/a")
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/a")
     sug_consider(a, false)
     testing.expect(a.sug.on, "file-path session open")
     testing.expect_eq(a.sug.provider, SugPFilePath, "file-path provider")
-    testing.expect_eq(a.sug.field, SugFSaveFile, "save_file field")
+    testing.expect_eq(a.sug.field, SugFKv, "proto kv field")
     found := false
     i := 0
     for i < len(a.sug.cands) {
@@ -286,7 +289,7 @@ fn test_sug_filepath_mounts_and_accept() {
     }
     testing.expect(found, "a.txt offered")
     dispatch(a, knamed(term.KeyEnter))
-    testing.expect_streq(a.save_file.text, SUG_DIR + "/a.txt", "path completed")
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a.txt", "path completed")
     testing.expect(!a.sug.on, "closed")
 }
 
@@ -309,9 +312,12 @@ fn test_sug_filepath_dir_marker_and_backslash_anchor() {
 fn test_sug_filepath_missing_dir_and_cap() {
     a := new_app()
     // missing dir → empty listing → no session
-    push_modal(a, MSaveReq)
-    a.save_field = 1
-    a.save_file = new_line_edit("/tmp/oxttp-sug-no-such-dir-xyz/fo")
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("/tmp/oxttp-sug-no-such-dir-xyz/fo")
     sug_consider(a, false)
     testing.expect(!a.sug.on, "missing dir opens nothing")
     // the <=512 corpus cap truncates synthetic listings
@@ -360,13 +366,14 @@ fn test_sug_draft_restore_closes_session() {
 }
 
 fn test_sug_modal_close_kills_session() {
-    sug_mkdir()
     a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOK", "x")
+    a.url.text = "$TO"
+    a.url.cur = 3
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "url session open")
     push_modal(a, MSaveResp)
-    a.sresp_in = new_line_edit(SUG_DIR + "/a")
-    sug_consider(a, false)
-    testing.expect(a.sug.on, "sresp session")
-    testing.expect_eq(a.sug.field, SugFSaveResp, "sresp field")
     pop_modal(a)
     testing.expect(!a.sug.on, "pop_modal closes session")
 }
@@ -425,9 +432,12 @@ fn test_sug_filepath_dir_insert_gets_slash() {
     // descends — pinned against the real fixture listing.
     sug_mkdir()
     a := new_app()
-    push_modal(a, MSaveReq)
-    a.save_field = 1
-    a.save_file = new_line_edit(SUG_DIR + "/")
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/")
     sug_consider(a, false)
     testing.expect(a.sug.on, "session open at dir boundary")
     found := false
@@ -448,9 +458,12 @@ fn test_sug_filepath_control_byte_names_dropped() {
     sug_mkdir()
     os.writefile_(SUG_DIR + "/\x1b[2Jevil", "x")
     a := new_app()
-    push_modal(a, MSaveReq)
-    a.save_field = 1
-    a.save_file = new_line_edit(SUG_DIR + "/")
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/")
     sug_consider(a, false)
     testing.expect(a.sug.on, "session open")
     i := 0
@@ -500,4 +513,57 @@ fn test_sug_urlseg_tree_built_from_collection() {
         i = i + 1
     }
     testing.expect(found, "users segment offered")
+}
+
+fn test_sug_urlseg_schemeless_and_userinfo_hosts() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    // schemeless URLs are implicitly http://host/... on send — completion
+    // uses the same authority extraction.
+    a.url.text = "example.com/ap"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "schemeless host completes")
+    testing.expect_streq(a.sug.cands[0].label, "api", "schemeless api")
+    // userinfo is not part of the host key.
+    a2 := new_app()
+    a2.url_segs = sug_tree()
+    a2.focus = FUrl
+    a2.url.text = "http://user@example.com/ap"
+    a2.url.cur = len(a2.url.text)
+    sug_consider(a2, false)
+    testing.expect(a2.sug.on, "userinfo host completes")
+    testing.expect_streq(a2.sug.cands[0].label, "api", "userinfo api")
+}
+
+fn test_sug_env_identity_keeps_legacy_session() {
+    // Phase-1 byte-parity pin: unlike header/path providers, the env-var
+    // provider does not drop an identity candidate — a sole exact match
+    // keeps the legacy popup/session behavior.
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "ONLY", "x")
+    a.url.text = "$ONLY"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "exact env match keeps legacy session")
+    testing.expect_eq(a.sug.provider, SugPEnvVar, "env provider")
+}
+
+fn test_sug_save_fields_do_not_mount_host_paths() {
+    // Save file/response fields validate as plain filenames, not host
+    // filesystem paths — the generic path provider must not complete
+    // values their validators reject.
+    a := new_app()
+    push_modal(a, MSaveReq)
+    a.save_field = 1
+    a.save_file = new_line_edit("/tmp/a")
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "save_file unmounted")
+    a2 := new_app()
+    push_modal(a2, MSaveResp)
+    a2.sresp_in = new_line_edit("/tmp/a")
+    sug_consider(a2, false)
+    testing.expect(!a2.sug.on, "save_response unmounted")
 }

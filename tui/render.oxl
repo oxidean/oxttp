@@ -504,19 +504,19 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
         sug_refresh(a)
         if a.sug.on {
             if a.sug.aux == 0 {
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch), w, false)
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch) + 1, w, false)
             } else if a.sug.aux == 4 {
                 fh := (ch - 5) / 2
                 if fh < 2 {
                     fh = 2
                 }
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh), w, false)
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh) + 1, w, false)
             } else if a.sug.aux == 5 {
                 fh := (ch - 5) / 2
                 if fh < 2 {
                     fh = 2
                 }
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh), w, false)
+                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh) + 1, w, false)
             }
         }
     }
