@@ -1505,7 +1505,7 @@ fn test_marshal_redacted_wi28_fragments_names_and_mixed_templates() {
 fn test_marshal_redacted_wi28_structured_json() {
     // A4: graphql.variables and grpc.message mask secret-named object
     // members recursively; pure-template values stay templates.
-    src := "name: N\nurl: https://h/x\ngraphql:\n  query: '{ q }'\n  variables: '{\"password\":\"p\",\"q\":\"x\",\"input\":{\"client_secret\":\"s\"},\"token\":\"$T\"}'\ngrpc:\n  method: /svc/M\n  message: '{\"auth\":{\"otp\":\"123\"},\"ok\":1}'\nvariable_scope:\n  variables:\n    T: json-credential\n"
+    src := "name: N\nurl: https://h/x\ngraphql:\n  query: '{ q }'\n  variables: '{\"password\": \"***\",\"q\":\"x\",\"input\":{\"client_secret\":\"s\"},\"token\":\"$T\"}'\ngrpc:\n  method: /svc/M\n  message: '{\"auth\":{\"otp\":\"123\"},\"ok\":1}'\nvariable_scope:\n  variables:\n    T: json-credential\n"
     [r, e] = decode_src(src)
     testing.expect(e == nil, "json fixture decodes")
     [red, re] = marshal_redacted(r)
@@ -1523,7 +1523,7 @@ fn test_marshal_redacted_wi28_structured_json() {
 
     // body.content gets the same object/array walk; invalid/non-JSON
     // content keeps the existing free-form behavior.
-    src2 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"password\":\"body-secret\",\"ok\":1}'\n  content_type: application/json\n"
+    src2 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"password\": \"***\",\"ok\":1}'\n  content_type: application/json\n"
     [r2, e2] = decode_src(src2)
     testing.expect(e2 == nil, "body json fixture decodes")
     [red2, re2] = marshal_redacted(r2)
@@ -1538,4 +1538,103 @@ fn test_marshal_redacted_wi28_structured_json() {
     [red3, re3] = marshal_redacted(r3)
     testing.expect(re3 == nil, "non-json redacted marshal")
     testing.expect(find(red3, "not json password=body-secret") >= 0, "non-json freeform unchanged: " + red3)
+}
+
+fn test_marshal_redacted_review_round10() {
+    // F1: fragment $-refs join the dependency walk — a callback URL's
+    // #access_token=$TOK drops TOK's literal definition while the kept
+    // template still names the variable.
+    src1 := "name: N\nurl: https://h/cb#access_token=$TOK&state=ok\nvariable_scope:\n  variables:\n    TOK: frag-secret\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "frag fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "frag redacted marshal")
+    testing.expect(find(red1, "frag-secret") < 0, "frag ref dep-rooted: " + red1)
+    testing.expect(find(red1, "$TOK") >= 0, "frag template kept: " + red1)
+    testing.expect(find(red1, "state=ok") >= 0, "frag plain pair kept: " + red1)
+
+    // F2: a template resolving '?...#...' keeps the fragment marker —
+    // text after the reference is fragment pair text, not query text,
+    // and masks the same way.
+    svars2 := mkslice(model.KV, 0)
+    svars2 = push(svars2, model.KV{name: "D", value: "?d=1#", enabled: true})
+    u2 := redact_url_sv("https://h/x${D}token=sek", svars2)
+    testing.expect(find(u2, "sek") < 0, "tpl frag-tail secret masked: " + u2)
+    testing.expect(find(u2, "token=***") >= 0, "tpl frag-tail pair masked: " + u2)
+    testing.expect(find(u2, "${D}") >= 0, "tpl delimiter ref kept: " + u2)
+
+    // F3: percent-encoded non-absolute values decode, classify and
+    // re-encode — a '?'-tail's secret-named pair roots dep-refs and
+    // masks literals.
+    src3 := "name: N\nurl: https://h/x?next=a%40b.com%3Ftoken%3D$K&cb=a%40b.com%3Ftoken%3Dsekrit\nvariable_scope:\n  variables:\n    K: tail-key\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "enc-tail fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "enc-tail redacted marshal")
+    testing.expect(find(red3, "tail-key") < 0, "encoded tail ref dep-rooted: " + red3)
+    testing.expect(find(red3, "sekrit") < 0, "encoded tail literal masked: " + red3)
+
+    // F4: mixed literal+template userinfo in a scheme-less free value
+    // strips like fully literal ($U:sekrit@h) — the colon-split purity
+    // rule matches URL userinfo; pure $U:$P still survives.
+    src4 := "name: N\nurl: https://h/x\nparams:\n  - name: cb\n    value: $U:sekrit@h?a=1\n  - name: cb2\n    value: $U:$P@h?a=1\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "mixed-ui fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "mixed-ui redacted marshal")
+    testing.expect(find(red4, "sekrit") < 0, "mixed free userinfo stripped: " + red4)
+    testing.expect(find(red4, "$U:$P@h") >= 0, "pure free userinfo kept: " + red4)
+
+    // F5: non-secret JSON string leaves take free-value redaction —
+    // {"cb":"https://u:p@h"} loses userinfo and a leaf's credential
+    // position roots the dep walk.
+    src5 := "name: N\nurl: https://h/x\ngraphql:\n  variables: '{\"cb\":\"https://u:p@h/x\",\"next\":\"https://h?token=$T\",\"n\":7}'\nvariable_scope:\n  variables:\n    T: leaf-key\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "json-leaf fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "json-leaf redacted marshal")
+    testing.expect(find(red5, "u:p@") < 0, "json leaf userinfo masked: " + red5)
+    testing.expect(find(red5, "leaf-key") < 0, "json leaf ref dep-rooted: " + red5)
+
+    // F6: a masked secret pair can't swallow a reference fragment
+    // opener — '?token=sek${F}y=2' with F='#' keeps the ${F} text.
+    svars6 := mkslice(model.KV, 0)
+    svars6 = push(svars6, model.KV{name: "F", value: "#", enabled: true})
+    u6 := redact_url_sv("https://h/x?token=sek${F}y=2", svars6)
+    testing.expect(find(u6, "sek") < 0, "secret pair masked: " + u6)
+    testing.expect(find(u6, "${F}") >= 0, "fragment opener ref kept: " + u6)
+
+    // F7: websocket.message redacts like body content — JSON walk on
+    // credential positions, dep walk under substitute_body_variables.
+    src7 := "kind: websocket\nname: N\nurl: wss://h/ws\nwebsocket:\n  message: '{\"token\":\"$T\",\"cb\":\"https://u:p@h\",\"n\":1}'\nvariable_scope:\n  variables:\n    T: ws-secret\n"
+    [r7, e7] = decode_src(src7)
+    testing.expect(e7 == nil, "ws fixture decodes")
+    [red7, re7] = marshal_redacted(r7)
+    testing.expect(re7 == nil, "ws redacted marshal")
+    testing.expect(find(red7, "ws-secret") < 0, "ws json ref dep-rooted: " + red7)
+    testing.expect(find(red7, "u:p@") < 0, "ws leaf userinfo masked: " + red7)
+
+    // F8: substitute_body_variables off — JSON '$'-text is literal
+    // credential material under secret names (masks, never kept as a
+    // template), member names classify literally, and the dep walk
+    // skips the payload entirely.
+    src8 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"password\":\"$DEMO\",\"${KN}\":\"visible-v\"}'\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n    KN: token\n"
+    [r8, e8] = decode_src(src8)
+    testing.expect(e8 == nil, "suboff-json fixture decodes")
+    [red8, re8] = marshal_redacted(r8)
+    testing.expect(re8 == nil, "suboff-json redacted marshal")
+    testing.expect(find(red8, "$DEMO") < 0, "suboff literal $-text masked: " + red8)
+    testing.expect(find(red8, "visible-v") >= 0, "literal member name not resolved: " + red8)
+    testing.expect(find(red8, "unrelated-local") >= 0, "suboff var kept: " + red8)
+
+    // F9: the nesting cap fails closed — a '?next=' chain deeper than
+    // the walk can follow masks its tail rather than emitting it.
+    deep := "http://h.test/x?next="
+    i := 0
+    for i < 20 {
+        deep = deep + "http%3A%2F%2Fh.test%2Fx%3F"
+        i = i + 1
+    }
+    u9 := redact_url(deep + "token%3Dsekrit-tail")
+    testing.expect(find(u9, "sekrit-tail") < 0, "deep tail fail-closed: " + u9)
 }
