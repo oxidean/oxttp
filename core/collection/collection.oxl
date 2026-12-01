@@ -1229,12 +1229,68 @@ fn has_var_ref(s: str) -> bool {
     return len(cred_ref_names(s)) > 0
 }
 
+// all_var_refs reports whether s consists solely of whitespace and
+// $-variable references — the only shape redacted snapshots may keep
+// from a credential position. Any literal byte mixed with a template
+// ($K:suffix, abc$TOK) loses the keep: substitution would materialize
+// that literal secret text into the outgoing request.
+fn all_var_refs(s: str) -> bool {
+    i := 0
+    seen := false
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1
+            continue
+        }
+        if c != 36 {
+            return false
+        }
+        i = i + 1
+        if i < len(s) && byteat(s, i) == 123 {
+            j := i + 1
+            for j < len(s) && byteat(s, j) != 125 {
+                j = j + 1
+            }
+            if j >= len(s) || j == i + 1 {
+                return false
+            }
+            i = j + 1
+            seen = true
+            continue
+        }
+        if i >= len(s) || !cred_name_start(byteat(s, i)) {
+            return false
+        }
+        for i < len(s) && cred_name_char(byteat(s, i)) {
+            i = i + 1
+        }
+        seen = true
+    }
+    return seen
+}
+
+// template_or_empty is the keep rule for a credential field: empty
+// means no literal secret material; otherwise only a value composed
+// solely of variable references is safe to preserve in history.
+fn template_or_empty(s: str) -> bool {
+    return len(s) == 0 || all_var_refs(s)
+}
+
 // auth_header reports whether a request header name conventionally
 // carries credential material — the fixed subset cred_header extends
 // with the secret-name heuristic.
 fn auth_header(n: str) -> bool {
     l := ascii_lower(n)
     return l == "authorization" || l == "proxy-authorization" || l == "cookie"
+}
+
+// secret_segment_term matches the short ambiguous credential terms as
+// whole name segments. Segment matching is deliberate: auth/code/sig
+// must hit X-Auth, zip_code and signature without bleeding into author,
+// oauth, decode, opcode, or design.
+fn secret_segment_term(seg: str) -> bool {
+    return seg == "pass" || seg == "key" || seg == "code" || seg == "otp" || seg == "pin" || seg == "csrf" || seg == "auth" || seg == "creds" || seg == "signature" || seg == "sig"
 }
 
 // secret_var_name mirrors the TUI env-masking heuristic — a variable
@@ -1270,7 +1326,7 @@ fn secret_var_name(n: str) -> bool {
         if boundary {
             if i > start {
                 seg := substr(l, start, i)
-                if seg == "pass" || seg == "key" {
+                if secret_segment_term(seg) {
                     return true
                 }
             }
@@ -1308,7 +1364,7 @@ fn secret_var_name(n: str) -> bool {
         if boundary {
             if i > start {
                 seg := ascii_lower(substr(n, start, i))
-                if seg == "pass" || seg == "key" {
+                if secret_segment_term(seg) {
                     return true
                 }
             }
@@ -1468,7 +1524,23 @@ fn strip_url_userinfo(u: str, svars: []model.KV) -> str {
     if sp.uend < 0 {
         return u
     }
-    if has_var_ref(substr(u, sp.ustart, sp.uend)) {
+    ui := substr(u, sp.ustart, sp.uend)
+    pure := true
+    part := ""
+    k := 0
+    for k <= len(ui) {
+        if k == len(ui) || byteat(ui, k) == 58 {
+            if !all_var_refs(part) {
+                pure = false
+                break
+            }
+            part = ""
+        } else {
+            part = part + substr(ui, k, k + 1)
+        }
+        k = k + 1
+    }
+    if pure && len(ui) > 0 {
         return u
     }
     return substr(u, 0, sp.ustart) + substr(u, sp.uend + sp.utok, len(u))
@@ -1479,7 +1551,7 @@ fn strip_url_userinfo(u: str, svars: []model.KV) -> str {
 // surfaces redact_url masks or keeps as templates.
 // QRegion carries a URL's query-string bounds — qs < 0 when there is
 // no '?' before the fragment.
-struct QRegion { qs: int, qe: int }
+struct QRegion { qs: int, qe: int, fs: int }
 
 // tpl_skip returns the index just past a ${...} reference (or a $$
 // escape pair) opening at i, or i when none does — '&', '=' and '#'
@@ -1516,7 +1588,7 @@ fn tpl_skip(u: str, i: int) -> int {
 // (h/x${SEP}token=demo with SEP='?') — the region then opens just
 // past the reference; unresolved or env-only templates leave qs < 0.
 fn query_region(u: str, svars: []model.KV) -> QRegion {
-    qr := QRegion{qs: -1, qe: -1}
+    qr := QRegion{qs: -1, qe: -1, fs: -1}
     qi := -1
     hi := -1
     i := 0
@@ -1539,6 +1611,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                         // template — a '?' after it is fragment text,
                         // and everything past the reference is fragment.
                         hi = ni
+                        qr.fs = ni
                         break
                     }
                     if qp >= 0 {
@@ -1571,6 +1644,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
                 hp := find(tv, "#")
                 if hp >= 0 && (qp < 0 || hp < qp) {
                     hi = j
+                    qr.fs = j
                     break
                 }
                 if qp >= 0 {
@@ -1588,6 +1662,7 @@ fn query_region(u: str, svars: []model.KV) -> QRegion {
         }
         if c == 35 {
             hi = i
+            qr.fs = i + 1
             break
         }
         i = i + 1
@@ -1739,7 +1814,7 @@ fn subst_iter(s: str, vars: []model.KV) -> str {
     set.layers = push(set.layers, env.EnvLayer{name: "variable_scope", source: "file", vars: vars})
     out := s
     i := 0
-    for i < 8 {
+    for i < 32 {
         [nxt, ne] = env.substitute(out, set, false)
         if ne != nil || nxt == out {
             return out
@@ -2247,6 +2322,114 @@ fn row_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets 
     return free_cred_refs_d(ns, s, svars, d + 1)
 }
 
+// json_subtree_refs roots every $-ref in string leaves of a JSON
+// subtree. Used when the subtree itself sits in a credential position —
+// object shape does not make nested literal expansion safe.
+fn json_subtree_refs(ns: NameSets, j: ref json.Json) -> NameSets {
+    if j.kind == 3 {
+        return ns_refs(ns, j.s, true)
+    }
+    if j.kind == 4 || j.kind == 5 {
+        c := j.child
+        for c != nil {
+            ns = json_subtree_refs(ns, c)
+            c = c.next
+        }
+    }
+    return ns
+}
+
+// json_cred_refs walks object/array JSON and roots refs whose values
+// sit under secret-named members, recursively. Non-secret subtrees
+// still recurse so input.client_secret shapes are covered.
+fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV) -> NameSets {
+    if j.kind == 4 {
+        m := j.child
+        for m != nil {
+            nm := m.key
+            if has_var_ref(nm) && len(svars) > 0 {
+                nm = subst_iter(nm, svars)
+            }
+            if secret_var_name(nm) {
+                ns = json_subtree_refs(ns, m)
+            } else {
+                ns = json_tree_cred_refs(ns, m, svars)
+            }
+            m = m.next
+        }
+        return ns
+    }
+    if j.kind == 5 {
+        e := j.child
+        for e != nil {
+            ns = json_tree_cred_refs(ns, e, svars)
+            e = e.next
+        }
+    }
+    return ns
+}
+
+fn json_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    j := json.jparse(s)
+    if j == nil || (j.kind != 4 && j.kind != 5) {
+        return ns
+    }
+    return json_tree_cred_refs(ns, j, svars)
+}
+
+// redact_json_tree deep-copies a parsed JSON value, masking object
+// members whose names classify as credential-bearing. Pure $-template
+// string values survive (they name variables); literal secrets become
+// "***". Arrays and non-secret object subtrees recurse so nested
+// input.client_secret shapes are covered.
+fn redact_json_tree(j: ref json.Json, svars: []model.KV) -> own json.Json {
+    if j.kind == 4 {
+        out := json.jobj()
+        m := j.child
+        for m != nil {
+            nm := m.key
+            if has_var_ref(nm) && len(svars) > 0 {
+                nm = subst_iter(nm, svars)
+            }
+            let val: own json.Json = nil
+            if secret_var_name(nm) {
+                if m.kind == 3 && all_var_refs(m.s) {
+                    val = json.jstr(m.s)
+                } else {
+                    val = json.jstr("***")
+                }
+            } else {
+                val = redact_json_tree(m, svars)
+            }
+            json.jadd(out, m.key, val)
+            m = m.next
+        }
+        return out
+    }
+    if j.kind == 5 {
+        out2 := json.jarr()
+        e := j.child
+        for e != nil {
+            json.jadd(out2, "", redact_json_tree(e, svars))
+            e = e.next
+        }
+        return out2
+    }
+    return json.jclone(j)
+}
+
+// redact_json_value masks credential-named members in JSON object/array
+// text. Parse failures and scalar JSON pass through unchanged — the
+// redactor is conservative, never a rewrite of free-form content.
+fn redact_json_value(s: str, svars: []model.KV) -> str {
+    j := json.jparse(s)
+    if j == nil || (j.kind != 4 && j.kind != 5) {
+        return s
+    }
+    r := redact_json_tree(j, svars)
+    return json.tojson(r)
+}
+
 // redact_url strips userinfo and masks literal values of secret-named
 // query params (api_key, access_token, ...), recursing into query
 // values that are themselves URLs (?next=https://u:p@h/). $-templates
@@ -2267,6 +2450,13 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
     u = strip_url_userinfo(u, svars)
     qr := query_region(u, svars)
     if qr.qs < 0 {
+        // No query — the fragment still carries credential pair text
+        // for implicit-flow callback URLs (#access_token=…). fs is the
+        // first byte after the fragment opener, whether that opener is
+        // literal '#' or a template resolving to one.
+        if qr.fs >= 0 {
+            return substr(u, 0, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, d + 1)
+        }
         return u
     }
     qi := qr.qs
@@ -2280,7 +2470,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
         j := sc.pend
         mask := false
         if sc.ne > i {
-            mask = pair_name_secret(substr(u, i, sc.ne), svars) && !has_var_ref(substr(u, sc.vs, j))
+            mask = pair_name_secret(substr(u, i, sc.ne), svars) && !all_var_refs(substr(u, sc.vs, j))
         }
         if !first {
             // the separator is whatever sits between the pairs — '&'
@@ -2324,6 +2514,12 @@ fn redact_url_sv_d(u: str, svars: []model.KV, d: int) -> str {
     if prev_pend < end {
         // trailing separator — '&' or a template resolving to '&'s.
         out = out + substr(u, prev_pend, end)
+    }
+    if qr.fs >= end {
+        // Query parsing stops at the fragment opener. Preserve the
+        // opener text (literal '#' or the reference resolving to it)
+        // and redact the fragment as pair/free text.
+        return out + substr(u, end, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, d + 1)
     }
     return out + substr(u, end, len(u))
 }
@@ -2446,7 +2642,14 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
         }
         if subbody_on(r) {
             ns = row_cred_refs(ns, r.body.content, svars)
+            ns = json_cred_refs(ns, r.body.content, svars)
         }
+    }
+    if r.graphql != nil && len(r.graphql.variables) > 0 {
+        ns = json_cred_refs(ns, r.graphql.variables, svars)
+    }
+    if r.grpc != nil && len(r.grpc.message) > 0 {
+        ns = json_cred_refs(ns, r.grpc.message, svars)
     }
     if r.variable_scope != nil {
         i = 0
@@ -2550,7 +2753,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             for i < len(r.headers) {
                 h := r.headers[i]
                 i = i + 1
-                if cred_header(scope_resolve(h.name, r)) && !has_var_ref(h.value) {
+                if cred_header(scope_resolve(h.name, r)) && !all_var_refs(h.value) {
                     continue
                 }
                 h.value = redact_value_sv(h.value, svars)
@@ -2570,7 +2773,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             for i < len(r.params) {
                 kv := r.params[i]
                 i = i + 1
-                if secret_var_name(scope_resolve(kv.name, r)) && !has_var_ref(kv.value) {
+                if secret_var_name(scope_resolve(kv.name, r)) && !all_var_refs(kv.value) {
                     continue
                 }
                 kv.value = redact_value_sv(kv.value, svars)
@@ -2590,7 +2793,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         for i < len(r.path_params) {
             row := r.path_params[i]
             i = i + 1
-            if redact && secret_var_name(row.name) && !has_var_ref(row.value) {
+            if redact && secret_var_name(row.name) && !all_var_refs(row.value) {
                 continue
             }
             it := new(yaml.YNode)
@@ -2613,6 +2816,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             cv := b.content
             if redact {
                 cv = redact_value_sv(cv, svars)
+                cv = redact_json_value(cv, svars)
             }
             yput_str(bm, "content", cv)
         }
@@ -2631,7 +2835,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     // substitution off → the value is literal text, so
                     // '$'-shaped content is credential material, not a
                     // template — drop the row like any literal secret.
-                    if secret_var_name(fnm) && !(sub_on && has_var_ref(kv.value)) {
+                    if secret_var_name(fnm) && !(sub_on && all_var_refs(kv.value)) {
                         continue
                     }
                     kv.value = redact_value_sv(kv.value, svars)
@@ -2651,7 +2855,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 for i < len(b.multipart) {
                     mp := b.multipart[i]
                     i = i + 1
-                    if secret_var_name(mp.name) && !(subbody_on(r) && (has_var_ref(mp.value) || has_var_ref(mp.file))) {
+                    if secret_var_name(mp.name) && !(subbody_on(r) && template_or_empty(mp.value) && template_or_empty(mp.file)) {
                         continue
                     }
                     mp.value = redact_value_sv(mp.value, svars)
@@ -2684,7 +2888,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput_str(gm, "query", r.graphql.query)
         }
         if len(r.graphql.variables) > 0 {
-            yput_str(gm, "variables", r.graphql.variables)
+            gv := r.graphql.variables
+            if redact {
+                gv = redact_json_value(gv, svars)
+            }
+            yput_str(gm, "variables", gv)
         }
         if len(r.graphql.operation_name) > 0 {
             yput_str(gm, "operation_name", r.graphql.operation_name)
@@ -2698,7 +2906,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput_str(g2, "method", r.grpc.method)
         }
         if len(r.grpc.message) > 0 {
-            yput_str(g2, "message", r.grpc.message)
+            gm2 := r.grpc.message
+            if redact {
+                gm2 = redact_json_value(gm2, svars)
+            }
+            yput_str(g2, "message", gm2)
         }
         if len(r.grpc.authority) > 0 {
             yput_str(g2, "authority", r.grpc.authority)
@@ -2735,7 +2947,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             bm2 := new(yaml.YNode)
             bm2.kind = 1
             yput_str(bm2, "username", r.auth.basic.username)
-            if !redact || has_var_ref(r.auth.basic.password) {
+            if !redact || all_var_refs(r.auth.basic.password) {
                 yput_str(bm2, "password", r.auth.basic.password)
             }
             yput(am, "basic", bm2)
@@ -2744,7 +2956,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             dm := new(yaml.YNode)
             dm.kind = 1
             yput_str(dm, "username", r.auth.digest.username)
-            if !redact || has_var_ref(r.auth.digest.password) {
+            if !redact || all_var_refs(r.auth.digest.password) {
                 yput_str(dm, "password", r.auth.digest.password)
             }
             yput(am, "digest", dm)
@@ -2752,7 +2964,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if r.auth.bearer_token != nil {
             tm := new(yaml.YNode)
             tm.kind = 1
-            if !redact || has_var_ref(r.auth.bearer_token.token) {
+            if !redact || all_var_refs(r.auth.bearer_token.token) {
                 yput_str(tm, "token", r.auth.bearer_token.token)
             }
             yput(am, "bearer_token", tm)
@@ -2781,7 +2993,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
             }
-            if len(o2.client_secret) > 0 && (!redact || has_var_ref(o2.client_secret)) {
+            if len(o2.client_secret) > 0 && (!redact || all_var_refs(o2.client_secret)) {
                 yput_str(om, "client_secret", o2.client_secret)
             }
             if len(o2.scope) > 0 {
@@ -2871,7 +3083,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         for i < len(r.variable_scope.variables) {
             kv2 := r.variable_scope.variables[i]
             i = i + 1
-            if redact && (name_listed(cred_vars, kv2.name) || (secret_var_name(kv2.name) && !has_var_ref(kv2.value))) {
+            if redact && (name_listed(cred_vars, kv2.name) || (secret_var_name(kv2.name) && !all_var_refs(kv2.value))) {
                 continue
             }
             vv := kv2.value
