@@ -802,10 +802,11 @@ fn test_multipart_inspector_fields() {
     dispatch(a, knamed(term.KeyEnter)) // enter → part-open → inspector
     testing.expect_eq(top_modal(a), MPartInsp, "inspector open")
     testing.expect_eq(a.pi_part, 0, "inspector on part 0")
-    // field 0 = type: right arrow switches to File tab, clearing value
+    // field 0 = type: right arrow switches to File tab — the value
+    // scratch is retained; commit still enforces value|file.
     dispatch(a, knamed(term.KeyRight))
     testing.expect(a.pi_tab_file, "right → File tab")
-    testing.expect_eq(len(a.pi_value.text), 0, "value cleared on switch")
+    testing.expect_streq(a.pi_value.text, "old", "value retained on switch")
     // field 2 on File tab is the path — type a path
     dispatch(a, knamed(term.KeyTab)) // → name
     dispatch(a, knamed(term.KeyTab)) // → path
@@ -956,16 +957,22 @@ fn test_alt_down_non_form_kv_keeps_search_tabs() {
 }
 
 fn test_multipart_inspector_file_to_text() {
-    // spec §2.3 pin, reverse direction: File → Text clears the path so
-    // value|file stays exactly-one-of.
+    // spec §2.3 pin, reverse direction: File → Text keeps the path
+    // scratch — serialization still writes exactly one of value|file.
     a := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: ./f.bin\n      filename: f.bin\n")
     part_inspect_open(a)
     testing.expect(a.pi_tab_file, "file part opens on File tab")
     testing.expect_streq(a.pi_path.text, "./f.bin", "path seeded")
     dispatch(a, knamed(term.KeyLeft)) // field 0 left → Text tab
     testing.expect(!a.pi_tab_file, "left → Text tab")
-    testing.expect_eq(len(a.pi_path.text), 0, "path cleared on switch")
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path retained on switch")
     testing.expect_eq(len(a.pi_stat), 0, "stat hint cleared")
+    // the path survives a round-trip — flipping back and forth
+    // loses nothing even though only one side serializes.
+    dispatch(a, knamed(term.KeyRight))
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path survives round-trip")
+    dispatch(a, knamed(term.KeyLeft))
+    testing.expect(!a.pi_tab_file, "back on Text tab")
     // field 2 on the Text tab is the value — tab twice to reach it
     dispatch(a, knamed(term.KeyTab))
     dispatch(a, knamed(term.KeyTab))
@@ -974,6 +981,32 @@ fn test_multipart_inspector_file_to_text() {
     p := a.body_parts[0]
     testing.expect_streq(p.value, "typed", "value committed")
     testing.expect_eq(len(p.file), 0, "file stays empty — invariant")
+}
+
+fn test_multipart_inspector_commit_strips_crlf() {
+    // inspector edits strip CR/LF on commit — a newline seeded or
+    // pasted into a header-bound field can't carry wire framing.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    a.pi_name = new_line_edit("bad\nname")
+    a.pi_ctype = new_line_edit("text/plain\r\nX-Evil: 1")
+    dispatch(a, knamed(term.KeyEscape))
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "badname", "name CR/LF stripped on commit")
+    testing.expect_streq(p.content_type, "text/plainX-Evil: 1", "ctype CR/LF stripped on commit")
+}
+
+fn test_draft_to_request_never_writes_both() {
+    // a part holding BOTH fields — unreachable via the UI but possible
+    // via direct state mutation — must serialize exactly one side.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    a.body_parts[0].file = "./also.bin"
+    a.body_parts[0].is_file = true
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    p := r.body.multipart[0]
+    testing.expect_eq(len(p.value), 0, "is_file part drops value")
+    testing.expect_streq(p.file, "./also.bin", "is_file part keeps file")
 }
 
 fn test_part_inspect_draft_roundtrip() {

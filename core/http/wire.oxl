@@ -243,6 +243,11 @@ fn render_multipart(ps: ref []model.Part) -> [RenderedBody, err] {
         }
         out = push_str(out, disp + "\r\n")
         if len(p.content_type) > 0 {
+            // content_type isn't quoted — a CR/LF here splices raw
+            // header framing, so reject like mp_quote's params.
+            if find(p.content_type, "\r") >= 0 || find(p.content_type, "\n") >= 0 {
+                return RenderedBody{ctype: "", data: nil}, errors.new("http: multipart content type contains CR/LF")
+            }
             out = push_str(out, "Content-Type: " + p.content_type + "\r\n")
         }
         out = push_str(out, "\r\n")

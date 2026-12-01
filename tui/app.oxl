@@ -1219,8 +1219,21 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("shift+right", "pi-sel-right"))
         bs = push(bs, bind("home", "pi-home"))
         bs = push(bs, bind("end", "pi-end"))
+        bs = push(bs, bind("shift+home", "pi-sel-home"))
+        bs = push(bs, bind("shift+end", "pi-sel-end"))
+        bs = push(bs, bind("ctrl+left", "pi-word-back"))
+        bs = push(bs, bind("alt+b", "pi-word-back"))
+        bs = push(bs, bind("ctrl+right", "pi-word-fwd"))
+        bs = push(bs, bind("alt+f", "pi-word-fwd"))
+        bs = push(bs, bind("ctrl+a", "pi-home"))
         bs = push(bs, bind("backspace", "pi-backspace"))
         bs = push(bs, bind("delete", "pi-del"))
+        bs = push(bs, bind("ctrl+w", "pi-del-word"))
+        bs = push(bs, bind("alt+backspace", "pi-del-word"))
+        bs = push(bs, bind("ctrl+u", "pi-del-start"))
+        bs = push(bs, bind("ctrl+k", "pi-del-end"))
+        bs = push(bs, bind("ctrl+z", "pi-undo"))
+        bs = push(bs, bind("ctrl+shift+z", "pi-redo"))
         bs = push(bs, bind("f5", "pi-stat"))
         return bs
     }
@@ -1847,7 +1860,13 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
     } else if act == "export-curl" {
         curl_export(a)
     } else if act == "body-ct" {
-        push_modal(a, MBodyCT)
+        if a.kind == KHttp && !body_nontext(a) {
+            push_modal(a, MBodyCT)
+        } else if a.kind == KHttp {
+            a.toast(0, "Body content type does not apply to this body kind")
+        } else {
+            a.toast(0, "Body content type applies to HTTP requests")
+        }
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -2773,23 +2792,23 @@ fn pi_set_file(a: mut App, on: bool) {
         return
     }
     a.pi_tab_file = on
-    if on {
-        a.pi_value = new_line_edit("")
-    } else {
-        a.pi_path = new_line_edit("")
-    }
-    a.pi_stat = ""
+    // Scratch fields keep their text across type flips — commit
+    // still enforces the serialized value|file exclusivity, so a
+    // Text→File→Text round-trip loses nothing. The stat hint
+    // refreshes for the path that survives into the File tab; no
+    // pin here — pi_commit's field diff owns preview dirtiness.
     if on && len(a.pi_path.text) > 0 {
         a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a), false)
+    } else {
+        a.pi_stat = ""
     }
-    pin_tab(a)
 }
 
 // hdr_safe strips only characters that cannot occur in a wire header
 // line. Quotes and backslashes survive verbatim here — render_multipart
 // quoted-string-escapes them at the wire layer — so editing a part no
 // longer silently rewrites real filenames or names.
-fn hdr_safe(s: str, quoted: bool) -> str {
+fn hdr_safe(s: str) -> str {
     out := "" as []byte
     i := 0
     for i < len(s) {
@@ -2818,19 +2837,19 @@ fn pi_commit(a: mut App) {
     // values, so an unchanged scratch writes back verbatim and an
     // open+close is a no-op.
     if a.pi_name.text != p.name {
-        p.name = hdr_safe(a.pi_name.text, true)
+        p.name = hdr_safe(a.pi_name.text)
     }
     if a.pi_filename.text != p.filename {
-        p.filename = hdr_safe(a.pi_filename.text, true)
+        p.filename = hdr_safe(a.pi_filename.text)
     }
     if a.pi_ctype.text != p.content_type {
-        p.content_type = hdr_safe(a.pi_ctype.text, false)
+        p.content_type = hdr_safe(a.pi_ctype.text)
     }
     p.enabled = a.pi_enabled
     p.is_file = a.pi_tab_file
     if a.pi_tab_file {
         if a.pi_path.text != p.file {
-            p.file = hdr_safe(a.pi_path.text, false)
+            p.file = hdr_safe(a.pi_path.text)
         }
         p.value = ""
     } else {
@@ -2935,6 +2954,121 @@ fn pi_le_del(a: mut App) {
     }
 }
 
+// pi_le_word moves the active field's cursor by a word (fields 0/5
+// are toggles — no-op). Cursor-only: no pin, no stat drop.
+fn pi_le_word(a: mut App, fwd: bool) {
+    f := a.pi_field
+    if f == 1 {
+        if fwd {
+            a.pi_name.word_fwd()
+        } else {
+            a.pi_name.word_back()
+        }
+    } else if f == 2 {
+        if a.pi_tab_file {
+            if fwd {
+                a.pi_path.word_fwd()
+            } else {
+                a.pi_path.word_back()
+            }
+        } else {
+            if fwd {
+                a.pi_value.word_fwd()
+            } else {
+                a.pi_value.word_back()
+            }
+        }
+    } else if f == 3 {
+        if fwd {
+            a.pi_filename.word_fwd()
+        } else {
+            a.pi_filename.word_back()
+        }
+    } else if f == 4 {
+        if fwd {
+            a.pi_ctype.word_fwd()
+        } else {
+            a.pi_ctype.word_back()
+        }
+    }
+}
+
+// pi_le_cut applies a deleting op to the active text field —
+// "word" back-delete, "start"/"end" kill ranges, "undo"/"redo"
+// history steps (fields 0/5 no-op). A real text change pins the
+// preview; file-path edits drop the stat hint.
+fn pi_le_cut(a: mut App, op: str) {
+    before := pi_le_text(a)
+    f := a.pi_field
+    if f == 1 {
+        if op == "word" {
+            a.pi_name.del_word_back()
+        } else if op == "start" {
+            a.pi_name.del_to_start()
+        } else if op == "end" {
+            a.pi_name.del_to_end()
+        } else if op == "undo" {
+            a.pi_name.undo()
+        } else {
+            a.pi_name.redo()
+        }
+    } else if f == 2 {
+        if a.pi_tab_file {
+            if op == "word" {
+                a.pi_path.del_word_back()
+            } else if op == "start" {
+                a.pi_path.del_to_start()
+            } else if op == "end" {
+                a.pi_path.del_to_end()
+            } else if op == "undo" {
+                a.pi_path.undo()
+            } else {
+                a.pi_path.redo()
+            }
+            a.pi_stat = ""
+        } else {
+            if op == "word" {
+                a.pi_value.del_word_back()
+            } else if op == "start" {
+                a.pi_value.del_to_start()
+            } else if op == "end" {
+                a.pi_value.del_to_end()
+            } else if op == "undo" {
+                a.pi_value.undo()
+            } else {
+                a.pi_value.redo()
+            }
+        }
+    } else if f == 3 {
+        if op == "word" {
+            a.pi_filename.del_word_back()
+        } else if op == "start" {
+            a.pi_filename.del_to_start()
+        } else if op == "end" {
+            a.pi_filename.del_to_end()
+        } else if op == "undo" {
+            a.pi_filename.undo()
+        } else {
+            a.pi_filename.redo()
+        }
+    } else if f == 4 {
+        if op == "word" {
+            a.pi_ctype.del_word_back()
+        } else if op == "start" {
+            a.pi_ctype.del_to_start()
+        } else if op == "end" {
+            a.pi_ctype.del_to_end()
+        } else if op == "undo" {
+            a.pi_ctype.undo()
+        } else {
+            a.pi_ctype.redo()
+        }
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
+}
+
 fn pi_le_move(a: mut App, to: int, shift: bool) {
     f := a.pi_field
     if f == 1 {
@@ -3022,7 +3156,6 @@ fn pi_action(a: mut App, act: str) -> int {
             pi_set_file(a, act == "pi-right")
         } else if a.pi_field == 5 {
             a.pi_enabled = !a.pi_enabled
-            pin_tab(a)
         } else {
             d := 1
             if act == "pi-left" {
@@ -3044,6 +3177,24 @@ fn pi_action(a: mut App, act: str) -> int {
         pi_le_bs(a)
     } else if act == "pi-del" {
         pi_le_del(a)
+    } else if act == "pi-word-back" {
+        pi_le_word(a, false)
+    } else if act == "pi-word-fwd" {
+        pi_le_word(a, true)
+    } else if act == "pi-del-word" {
+        pi_le_cut(a, "word")
+    } else if act == "pi-del-start" {
+        pi_le_cut(a, "start")
+    } else if act == "pi-del-end" {
+        pi_le_cut(a, "end")
+    } else if act == "pi-undo" {
+        pi_le_cut(a, "undo")
+    } else if act == "pi-redo" {
+        pi_le_cut(a, "redo")
+    } else if act == "pi-sel-home" {
+        pi_le_move(a, 0, true)
+    } else if act == "pi-sel-end" {
+        pi_le_move(a, pi_le_len(a), true)
     } else if act == "pi-stat" {
         // f5: File tab + non-empty path only — Text tab/empty is a
         // no-op; missing files show "missing" without disabling.
