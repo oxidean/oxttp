@@ -389,7 +389,7 @@ fn test_render_part_inspector_hscrolls_and_sanitizes() {
     a.r_req_w = 80
     a.pi_part = 0
     a.pi_field = 1
-    a.pi_name = new_line_edit("abcdefghijklmnopqrstuvwxyz\x1bEND")
+    a.pi_name = new_line_edit("abcdefghijklmnopqrstuvwxyz" + "\x1b" + "END")
     scr := term.new_ansi(80, 24)
     render_part_insp(a, scr, 80, 24)
     found_tail := false
