@@ -2221,10 +2221,24 @@ fn redact_value_sv_d(s: str, svars: []model.KV, d: int) -> str {
     if kind == 1 {
         return redact_url_sv_d(s, svars, d + 1)
     }
+    qr := query_region(s, svars)
     if kind == 2 {
-        qr := query_region(s, svars)
         tail := redact_url_sv_d("?" + substr(s, qr.qs + 1, qr.qe), svars, d + 1)
-        return redact_free_prefix_d(substr(s, 0, qr.qs), svars, d + 1) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + substr(s, qr.qe, len(s))
+        suffix := substr(s, qr.qe, len(s))
+        if qr.fs >= 0 {
+            // query_region stops the query at the fragment opener;
+            // pair-shaped fragment text is credential material too.
+            suffix = substr(s, qr.qe, qr.fs) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, d + 1)
+        }
+        return redact_free_prefix_d(substr(s, 0, qr.qs), svars, d + 1) + substr(s, qr.qs, qr.qs + 1) + substr(tail, 1, len(tail)) + suffix
+    }
+    if qr.qs < 0 && qr.fs >= 0 {
+        // No query — '#' comes first, so a '?' inside the fragment is
+        // fragment text rather than a query delimiter. Treat the
+        // fragment as free/pair text conservatively; the prefix keeps
+        // the ordinary free-prefix rules (colon-userinfo strips, bare
+        // email-shaped user@host stays).
+        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, d + 1) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, d + 1)
     }
     if find(s, "=") < 0 || !pairtext_ok(s) {
         return redact_free_prefix_d(s, svars, d + 1)
