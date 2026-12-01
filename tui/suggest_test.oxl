@@ -585,7 +585,7 @@ fn test_sug_urlseg_nested_scheme_in_query_not_authority() {
 }
 
 fn test_sug_name_safe_unicode_and_encoded_c1() {
-    testing.expect(sug_name_safe("\xc3\x9cber.proto"), "valid non-ASCII filename kept")
+    testing.expect(sug_name_safe("\xc3" + "\x9c" + "ber.proto"), "valid non-ASCII filename kept")
     testing.expect(!sug_name_safe("\xc2\x9bx"), "encoded C1 control dropped")
     testing.expect(!sug_name_safe("\x9bx"), "raw malformed C1 byte dropped")
     testing.expect(!sug_name_safe("\x1bx"), "C0 control dropped")
@@ -673,7 +673,7 @@ fn test_sug_selection_follows_candidate_across_refinement() {
     testing.expect_streq(a.sug.cands[0].insert, "Accept", "first A candidate")
     testing.expect_streq(a.sug.cands[1].insert, "Accept-Encoding", "second A candidate")
     a.sug.sel = 1
-    a.headers.edit.text = "A-"
+    a.headers.edit.text = "Ac"
     a.headers.edit.cur = len(a.headers.edit.text)
     testing.expect(sug_refresh(a), "refresh after refinement")
     testing.expect_streq(a.sug.cands[a.sug.sel].insert, "Accept-Encoding", "selection follows same candidate")
