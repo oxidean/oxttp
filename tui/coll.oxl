@@ -1722,8 +1722,23 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
         // variable_scope so a secret-named param still masks its literal
         // value in the persisted URL (matches req_yaml's redact_url_sv).
         svars := mkslice(model.KV, 0)
-        if a.pending_preq.variable_scope != nil {
-            svars = a.pending_preq.variable_scope.variables
+        // Redaction classification must resolve names through the same
+        // layers send-time substitution uses — env files, the request's
+        // variable_scope, then session overrides. Passing only
+        // variable_scope would leave ${QN}=sekrit literal when QN lives
+        // in posting.env or session vars.
+        se := collection.scoped_env(a.pending_preq, a.env)
+        li := 0
+        for li < len(se.layers) {
+            vi := 0
+            for vi < len(se.layers[li].vars) {
+                kv := se.layers[li].vars[vi]
+                if kv.enabled {
+                    svars = push(svars, kv)
+                }
+                vi = vi + 1
+            }
+            li = li + 1
         }
         u = collection.redact_url_sv(u, svars)
         [req_yaml, rye] = collection.marshal_redacted(a.pending_preq)

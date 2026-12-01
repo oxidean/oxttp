@@ -245,6 +245,21 @@ fn test_history_url_redacts_scope_resolved_secret_param() {
     testing.expect(find(hu, "ok=1") >= 0, "non-secret param kept: " + hu)
 }
 
+fn test_history_url_redacts_session_resolved_secret_param() {
+    // The same template-name leak applies when QN lives in session/env
+    // vars rather than variable_scope: classification must use the full
+    // send-time scoped environment, not just the file-local scope.
+    a := new_app()
+    session_set(a, "QN", "token")
+    stage_send(a, "https://h/x?${QN}=sekrit&ok=1")
+    r := fake_resp(200, "application/json", "{\"ok\":true}", nil)
+    install_resp(a, r, "https://h/x?${QN}=sekrit&ok=1")
+    hu := a.history[0].url
+    testing.expect(find(hu, "sekrit") < 0, "session-resolved literal masked: " + hu)
+    testing.expect(find(hu, "${QN}=***") >= 0, "template name kept, value masked: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "non-secret param kept: " + hu)
+}
+
 fn test_install_resp_hops_and_nojson() {
     a := new_app()
     stage_send(a, "http://x")
