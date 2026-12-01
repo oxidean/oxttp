@@ -2230,7 +2230,10 @@ fn redact_free_prefix_d(p: str, svars: []model.KV, d: int) -> str {
     }
     if find(p, "=") >= 0 && pairtext_ok(p) {
         out := redact_url_sv_d("?" + p, svars, d + 1)
-        return substr(out, 1, len(out))
+        if len(out) > 0 && byteat(out, 0) == 63 {
+            return substr(out, 1, len(out))
+        }
+        return out
     }
     sp := url_spans(p, svars)
     if sp.uend >= 0 {
@@ -2291,7 +2294,10 @@ fn redact_value_sv_d(s: str, svars: []model.KV, d: int) -> str {
         return redact_free_prefix_d(s, svars, d + 1)
     }
     out := redact_url_sv_d("?" + s, svars, d + 1)
-    return substr(out, 1, len(out))
+    if len(out) > 0 && byteat(out, 0) == 63 {
+        return substr(out, 1, len(out))
+    }
+    return out
 }
 
 // free_cred_refs roots $-refs in credential positions of non-URL text —
@@ -2746,6 +2752,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             ns = json_cred_refs(ns, r.graphql.variables, svars)
         }
         if r.grpc != nil && len(r.grpc.message) > 0 {
+            ns = row_cred_refs(ns, r.grpc.message, svars)
             ns = json_cred_refs(ns, r.grpc.message, svars)
         }
         if r.websocket != nil && len(r.websocket.message) > 0 {
@@ -3254,9 +3261,15 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // and JSON string leaves only redact when they are URL-shaped or
 // pair-shaped; captures are response selectors, not credentials. URL
 // fragments redact like query text (implicit-flow #access_token=
-// masks), and reopening a redacted history entry resends with empty
-// credential fields — history is a record, not a credential store;
-// the user re-enters secrets on resend.
+// masks). Percent-encoded nested values re-encode normalized — a
+// kept $-template inside one degrades to %24…, wire-equivalent on
+// decode but no longer a send-time reference. The colon-split
+// userinfo strip applies to whitespace-free literals anywhere a
+// free/scheme-less value appears — JSON leaves and ws/grpc messages
+// included — so an a:b@h-shaped non-URL literal loses its userinfo
+// half there too, and reopening a redacted history entry resends
+// with empty credential fields — history is a record, not a
+// credential store; the user re-enters secrets on resend.
 fn marshal_redacted(r: ref PRequest) -> [str, err] {
     [n, e] = encode_mode(r, true)
     if e != nil {
