@@ -664,18 +664,16 @@ fn (t UrlSegTree) url_seg_host_idx(host: str) -> int {
 // (lowercased) authority.
 fn (t mut UrlSegTree) add(url: str) {
     hp := url_host_path(url)
-    if len(hp.path) <= 1 {
-        return
-    }
     // split path on '/'; query/fragment never mint segments (a
     // '?x=/a/b' tail would otherwise become suggestable path text).
-    // Empty interior segments are significant in RFC 3986 paths, but
-    // this v1 tree has no representation for them — exclude those
-    // routes rather than suggesting them under the wrong parent. The
-    // check precedes host registration: a rejected route must not
-    // leave an empty root behind.
+    // Paths that trim to ""|"/" carry no segment, and empty interior
+    // segments are significant in RFC 3986 paths this v1 tree has no
+    // representation for — exclude those routes rather than
+    // suggesting them under the wrong parent. Both checks precede
+    // host registration: a rejected route must not leave an empty
+    // root behind.
     p := substr(hp.path, 0, url_path_end(hp.path, 0))
-    if find(p, "//") >= 0 {
+    if len(p) <= 1 || find(p, "//") >= 0 {
         return
     }
     hi := t.url_seg_host_idx(hp.host)

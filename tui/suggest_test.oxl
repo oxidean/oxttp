@@ -735,6 +735,8 @@ fn test_sug_empty_segments_and_env_ownership() {
     t.add("http://x/v1//users")
     testing.expect_eq(len(t.nodes), 0, "empty-segment route excluded from index")
     testing.expect_eq(len(t.hosts), 0, "rejected route registers no host")
+    t.add("http://h?x=1")
+    testing.expect_eq(len(t.hosts), 0, "query-only path registers no host")
 
     t2 := new_url_seg_tree()
     t2.add("http://h/f$x")
