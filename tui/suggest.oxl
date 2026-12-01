@@ -19,6 +19,7 @@ package main
 //                  MaxVisible 8
 
 import "std/os"
+import "std/unicode/utf8"
 import "github.com/oxidean/oxttp/core/term"
 
 // ---------- small helpers ----------
@@ -261,6 +262,9 @@ fn sug_apply(a: mut App) {
     }
     nt := substr(text, 0, start) + ins + substr(text, cur, len(text))
     sug_snap(a, s)
+    if nt != text {
+        pin_tab(a)
+    }
     sug_set(a, s, nt, start + len(ins))
     if s.field == SugFUrl {
         sync_path_kv(a)
@@ -398,13 +402,33 @@ fn url_host_path(u: str) -> UrlParts {
     i := find(u, "://")
     h0 := 0
     if i > 0 {
-        h0 = i + 3
-    } else if len(u) == 0 || byteat(u, 0) == 47 {
+        // A "://" inside the query/fragment (redirect params often carry
+        // nested URLs) is text, not a scheme marker. Honor the marker only
+        // when no path/query/fragment delimiter precedes it.
+        use_scheme := true
+        k := 0
+        for k < i {
+            c0 := byteat(u, k)
+            if c0 == 47 || c0 == 63 || c0 == 35 {
+                use_scheme = false
+                break
+            }
+            k = k + 1
+        }
+        if use_scheme {
+            h0 = i + 3
+        }
+    }
+    if h0 == 0 && (len(u) == 0 || byteat(u, 0) == 47) {
         // Already path-shaped (/api/...): no authority to match on.
         return p
     }
     h1 := h0
-    for h1 < len(u) && byteat(u, h1) != 47 {
+    for h1 < len(u) {
+        c1 := byteat(u, h1)
+        if c1 == 47 || c1 == 63 || c1 == 35 {
+            break
+        }
         h1 = h1 + 1
     }
     // Send treats schemeless text as http://<authority>/... — completion
@@ -767,11 +791,16 @@ fn sug_cap_entries(xs: []str) -> []str {
 fn sug_name_safe(n: str) -> bool {
     i := 0
     for i < len(n) {
-        c := byteat(n, i)
-        if c < 32 || c == 127 || (c >= 128 && c < 160) {
+        d := utf8.decode(n, i)
+        if d.n == 0 {
+            break
+        }
+        // Reject malformed byte strings too: a raw C1 byte outside a
+        // valid UTF-8 sequence can still reach the terminal as a control.
+        if d.r == 65533 || d.r < 32 || d.r == 127 || (d.r >= 128 && d.r < 160) {
             return false
         }
-        i = i + 1
+        i = i + d.n
     }
     return true
 }
@@ -814,7 +843,7 @@ fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
         list_dir = a.coll_dir + "/" + dir
     }
     ents := a.sug.lst_ents
-    if a.sug.lst_dir != dir {
+    if a.sug.lst_dir != list_dir {
         ents = sug_ls(list_dir)
         a.sug.lst_dir = list_dir
         a.sug.lst_ents = ents
@@ -897,8 +926,23 @@ fn sug_refresh(a: mut App) -> bool {
         sug_close(a)
         return false
     }
+    sel_ins := ""
+    if a.sug.sel >= 0 && a.sug.sel < len(a.sug.cands) {
+        sel_ins = a.sug.cands[a.sug.sel].insert
+    }
     a.sug.anchor = an.start
     a.sug.cands = cs
+    a.sug.sel = 0
+    if len(sel_ins) > 0 {
+        i := 0
+        for i < len(cs) {
+            if cs[i].insert == sel_ins {
+                a.sug.sel = i
+                break
+            }
+            i = i + 1
+        }
+    }
     sug_clamp_sel(a)
     return true
 }

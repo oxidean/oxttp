@@ -567,3 +567,133 @@ fn test_sug_save_fields_do_not_mount_host_paths() {
     sug_consider(a2, false)
     testing.expect(!a2.sug.on, "save_response unmounted")
 }
+
+fn test_sug_urlseg_nested_scheme_in_query_not_authority() {
+    // redirect-style query params often carry nested URLs; their "://" is
+    // query text, never the outer URL's scheme/authority marker.
+    hp := url_host_path("example.com/redir?u=http://evil/ap")
+    testing.expect_streq(hp.host, "example.com", "outer host wins")
+    testing.expect(hp.path_off < find("example.com/redir?u=http://evil/ap", "?"), "path starts before query")
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "example.com/redir?u=http://example.com/ap"
+    a.url.cur = len(a.url.text)
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "nested-url query suppressed")
+    hp2 := url_host_path("http://example.com?next=http://x/ap")
+    testing.expect_streq(hp2.host, "example.com", "query does not join authority")
+}
+
+fn test_sug_name_safe_unicode_and_encoded_c1() {
+    testing.expect(sug_name_safe("\xc3\x9cber.proto"), "valid non-ASCII filename kept")
+    testing.expect(!sug_name_safe("\xc2\x9bx"), "encoded C1 control dropped")
+    testing.expect(!sug_name_safe("\x9bx"), "raw malformed C1 byte dropped")
+    testing.expect(!sug_name_safe("\x1bx"), "C0 control dropped")
+}
+
+fn test_sug_filepath_relative_listing_cache_key() {
+    // collection-relative proto listings cache under the resolved dir —
+    // a refresh must not rescan on every keystroke/repaint.
+    sug_mkdir()
+    os.mkdir_all(SUG_DIR + "/protos")
+    os.writefile_(SUG_DIR + "/protos/one.proto", "one")
+    a := new_app()
+    a.coll_dir = SUG_DIR
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("protos/")
+    an := sug_anchor_filepath(a, "protos/", len("protos/"))
+    testing.expect(an.ok, "relative proto anchor")
+    cs := sug_cands_filepath(a, an, "protos/")
+    testing.expect(len(cs) > 0, "initial listing populated")
+    testing.expect_streq(a.sug.lst_dir, SUG_DIR + "/protos/", "cache keyed by resolved dir")
+    os.writefile_(SUG_DIR + "/protos/two.proto", "two")
+    cs2 := sug_cands_filepath(a, an, "protos/")
+    saw_two := false
+    i := 0
+    for i < len(cs2) {
+        if cs2[i].label == "two.proto" {
+            saw_two = true
+        }
+        i = i + 1
+    }
+    testing.expect(!saw_two, "second lookup hits cache instead of rescanning")
+}
+
+fn test_sug_proto_accept_undo_restores_atomically() {
+    // completion accept snapshots the proto KV cell; ctrl+z through the
+    // real dispatch binding restores the pre-accept text in one step.
+    sug_mkdir()
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.rows = push(a.proto_files.rows, KVRow{name: SUG_DIR + "/a", value: "", enabled: true})
+    a.proto_files.cur = 0
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/a")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "file session open")
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a.txt", "completion accepted")
+    dispatch(a, kev("z", true, false, false))
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a", "ctrl+z restores pre-accept text")
+}
+
+fn test_sug_control_edits_do_not_open_env_session() {
+    // ctrl+delete/undo-style edits may mutate the URL, but only a typed
+    // '$' mints a new env-var completion session.
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOKEN", "x")
+    a.url.text = "http://x/$TOKEN"
+    a.url.cur = len(a.url.text)
+    dispatch(a, kev("k", true, false, false))
+    testing.expect(!a.sug.on, "ctrl+k no-op does not open env completion")
+}
+
+fn test_sug_selection_follows_candidate_across_refinement() {
+    // refinement reindexes candidates; the highlighted row follows the
+    // same insert instead of silently moving to the next candidate.
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0
+    a.headers.rows = push(a.headers.rows, KVRow{name: "A", value: "", enabled: true})
+    a.headers.cur = 0
+    a.headers.col = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("A")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "header session open")
+    testing.expect_streq(a.sug.cands[0].insert, "Accept", "first A candidate")
+    testing.expect_streq(a.sug.cands[1].insert, "Accept-Encoding", "second A candidate")
+    a.sug.sel = 1
+    a.headers.edit.text = "A-"
+    a.headers.edit.cur = len(a.headers.edit.text)
+    testing.expect(sug_refresh(a), "refresh after refinement")
+    testing.expect_streq(a.sug.cands[a.sug.sel].insert, "Accept-Encoding", "selection follows same candidate")
+}
+
+fn test_sug_proto_backspace_delete_dispatch() {
+    // proto KV cells share the ordinary cell edit mutations — completion
+    // mounted there must not leave backspace/delete dead.
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.rows = push(a.proto_files.rows, KVRow{name: "abc", value: "", enabled: true})
+    a.proto_files.cur = 0
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("abc")
+    dispatch(a, knamed(term.KeyBackspace))
+    testing.expect_streq(a.proto_files.rows[0].name, "ab", "backspace edits proto cell")
+    a.proto_files.edit.cur = 0
+    dispatch(a, knamed(term.KeyDelete))
+    testing.expect_streq(a.proto_files.rows[0].name, "b", "delete edits proto cell")
+}

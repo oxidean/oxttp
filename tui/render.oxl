@@ -498,27 +498,40 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
             put_text_lines(scr, txt, x, cy, w, ch)
         }
     }
-    // live KV-cell suggestion session — paint under the edited row
-    // using each table's render origin (headers / proto lists).
-    if a.sug.on && a.sug.field == SugFKv {
-        sug_refresh(a)
-        if a.sug.on {
-            if a.sug.aux == 0 {
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch) + 1, w, false)
-            } else if a.sug.aux == 4 {
-                fh := (ch - 5) / 2
-                if fh < 2 {
-                    fh = 2
-                }
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh) + 1, w, false)
-            } else if a.sug.aux == 5 {
-                fh := (ch - 5) / 2
-                if fh < 2 {
-                    fh = 2
-                }
-                sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh) + 1, w, false)
-            }
+}
+
+// render_ksug paints the live KV-cell suggestion session after both
+// panes. The popup can extend below the request pane in the default
+// vertical split; painting it inside render_req_pane lets the response
+// pane overwrite its lower rows.
+fn render_ksug(a: mut App, scr: mut term.AnsiScreen) {
+    if !a.sug.on || a.sug.field != SugFKv || a.r_req_h <= 0 {
+        return
+    }
+    sug_refresh(a)
+    if !a.sug.on {
+        return
+    }
+    x := a.r_req_x
+    y := a.r_req_y
+    w := a.r_req_w
+    h := a.r_req_h
+    cy := y + 2
+    ch := h - 3
+    if a.sug.aux == 0 {
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.headers, cy, ch) + 1, w, false)
+    } else if a.sug.aux == 4 {
+        fh := (ch - 5) / 2
+        if fh < 2 {
+            fh = 2
         }
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_files, cy + 4, fh) + 1, w, false)
+    } else if a.sug.aux == 5 {
+        fh := (ch - 5) / 2
+        if fh < 2 {
+            fh = 2
+        }
+        sug_paint(a, scr, x + 6, kv_row_screen_y(a.proto_paths, cy + 5 + fh, ch - 5 - fh) + 1, w, false)
     }
 }
 
@@ -1365,6 +1378,7 @@ fn render(a: mut App, scr: mut term.AnsiScreen, ver: str) {
         a.r_resp_x = mx + rw
         a.r_resp_w = mw - rw
     }
+    render_ksug(a, scr)
     render_vsug(a, scr, cols, hy)
     render_toasts(a, scr, cols, rows)
     render_footer(a, scr, cols, rows)

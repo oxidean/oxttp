@@ -735,6 +735,10 @@ fn req_pane_bindings(a: ref App) -> []Binding {
                 bs = push(bs, bind("enter", "kv-edit"))
                 bs = push(bs, bind("backspace", "edit-backspace"))
                 bs = push(bs, bind("delete", "edit-del-right"))
+                if kv_editing(a) {
+                    bs = push(bs, bind("ctrl+z", "edit-undo"))
+                    bs = push(bs, bind("ctrl+shift+z", "edit-redo"))
+                }
             }
             bs = push(bs, bind("ctrl+down", "proto-next"))
             bs = push(bs, bind("ctrl+up", "proto-prev"))
@@ -1462,7 +1466,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.undo()
             sync_path_kv(a)
-            sug_consider(a, true)
+            sug_consider(a, false)
         }
     } else if act == "edit-redo" {
         if kv_editing(a) {
@@ -1470,20 +1474,20 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.redo()
             sync_path_kv(a)
-            sug_consider(a, true)
+            sug_consider(a, false)
         }
     } else if act == "edit-del-word" {
         a.url.del_word_back()
         sync_path_kv(a)
-        sug_consider(a, true)
+        sug_consider(a, false)
     } else if act == "edit-del-start" {
         a.url.del_to_start()
         sync_path_kv(a)
-        sug_consider(a, true)
+        sug_consider(a, false)
     } else if act == "edit-del-end" {
         a.url.del_to_end()
         sync_path_kv(a)
-        sug_consider(a, true)
+        sug_consider(a, false)
     } else if act == "url-enter" {
         if is_curl_text(a.url.text) {
             apply_curl(a, a.url.text)
@@ -2127,6 +2131,14 @@ fn kv_cell_bs(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.backspace()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.ensure_edit()
+        a.proto_files.edit.backspace()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.ensure_edit()
+        a.proto_paths.edit.backspace()
+        a.proto_paths.apply_edit()
     }
 }
 
@@ -2152,6 +2164,14 @@ fn kv_cell_del(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.del_right()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.ensure_edit()
+        a.proto_files.edit.del_right()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.ensure_edit()
+        a.proto_paths.edit.del_right()
+        a.proto_paths.apply_edit()
     }
 }
 
@@ -2172,6 +2192,12 @@ fn kv_cell_undo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.undo()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.edit.undo()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.edit.undo()
+        a.proto_paths.apply_edit()
     }
     sug_consider(a, false)
 }
@@ -2190,6 +2216,12 @@ fn kv_cell_redo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.redo()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.edit.redo()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.edit.redo()
+        a.proto_paths.apply_edit()
     }
     sug_consider(a, false)
 }
