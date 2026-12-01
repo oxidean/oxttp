@@ -986,3 +986,48 @@ fn test_part_inspect_draft_roundtrip() {
     dispatch(a2, knamed(term.KeyEscape))
     testing.expect_streq(a2.body_parts[0].name, "p-edited", "commit after restore")
 }
+
+fn test_inspector_noop_preserves_verbatim() {
+    // review fix: open+close without edits must round-trip loaded
+    // values byte-exact — hdr_safe only applies to edited fields,
+    // so quotes/backslashes in name/filename/content_type survive.
+    a := wi26_body_app("body:\n  multipart:\n    - name: 'a\"b'\n      value: v\n      filename: 'x\"y.bin'\n      content_type: text/plain\n")
+    part_inspect_open(a)
+    testing.expect_streq(a.pi_name.text, "a\"b", "name seeded verbatim")
+    testing.expect_streq(a.pi_filename.text, "x\"y.bin", "filename seeded verbatim")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.modals), 0, "escape closed")
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "a\"b", "unedited name kept verbatim")
+    testing.expect_streq(p.filename, "x\"y.bin", "unedited filename kept")
+    // an actual edit still sanitizes
+    part_inspect_open(a)
+    dispatch(a, knamed(term.KeyTab)) // field 0 → 1 (name)
+    feed_text(a, "!")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_streq(a.body_parts[0].name, "ab!", "edited name sanitized")
+}
+
+fn test_multipart_disabled_and_empty_fields_writeback() {
+    // review fix: enabled:false and empty filename/content_type
+    // survive draft_to_request (spec AC — omitempty fidelity).
+    a := wi26_body_app("body:\n  multipart:\n    - name: off\n      value: v\n      enabled: false\n")
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.body.multipart), 1, "part written")
+    testing.expect(!r.body.multipart[0].enabled, "enabled:false preserved")
+    testing.expect_eq(len(r.body.multipart[0].filename), 0, "filename stays empty")
+    testing.expect_eq(len(r.body.multipart[0].content_type), 0, "ctype stays empty")
+}
+
+fn test_kv_reorder_pins_preview_tab() {
+    // review fix: alt+up/down on the form_data KV table is a draft
+    // mutation — it must pin a preview tab like every other edit.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: b\n      value: \"2\"\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "opened tab is preview")
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false)) // alt+up on row 0? sel starts 0
+    // reorder may be a no-op at sel 0 — move down first is also a
+    // mutation path; assert via a real reorder: select row 1 then up
+    a.form_kv.cur = 1
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect(!a.tabs[a.cur_tab].preview, "reorder pinned preview tab")
+}

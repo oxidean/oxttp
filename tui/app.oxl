@@ -1666,47 +1666,59 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         // f5 re-stat (spec §2.4): empty path is a no-op; the hint is
         // display-only and never mutates the body.
         if len(a.body_file.text) > 0 {
-            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text, a.env)
+            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text, a.env, sub_body_vars(a))
         }
         pin_tab(a)
     } else if act == "file-path-left" {
         a.body_file.move(a.body_file.cur - 1, false)
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-right" {
         a.body_file.move(a.body_file.cur + 1, false)
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-word-back" {
         a.body_file.word_back()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-word-fwd" {
         a.body_file.word_fwd()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-home" {
         a.body_file.move(0, false)
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-end" {
         a.body_file.move(len(a.body_file.text), false)
         pin_tab(a)
     } else if act == "file-path-backspace" {
         a.body_file.backspace()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-del" {
         a.body_file.del_right()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-del-word" {
         a.body_file.del_word_back()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-del-start" {
         a.body_file.del_to_start()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-del-end" {
         a.body_file.del_to_end()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-undo" {
         a.body_file.undo()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "file-path-redo" {
         a.body_file.redo()
+        a.file_stat = ""
         pin_tab(a)
     } else if act == "body-pager" {
         // f3 pager — resp body uses pager_json when the body is JSON.
@@ -2142,7 +2154,9 @@ fn kv_reorder(a: mut App, d: int) {
     } else if w == 3 {
         a.oauth_kv.move_row(d)
     } else if w == 6 {
-        a.form_kv.move_row(d)
+        if a.form_kv.move_row(d) {
+            pin_tab(a)
+        }
     }
 }
 
@@ -2732,7 +2746,7 @@ fn part_inspect_open(a: mut App) {
     a.pi_stat = ""
     if a.pi_tab_file && len(a.pi_path.text) > 0 {
         // initial stat (spec §2.3): missing shows as a hint only.
-        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a))
     }
     push_modal(a, MPartInsp)
     pin_tab(a)
@@ -2754,7 +2768,7 @@ fn pi_set_file(a: mut App, on: bool) {
     }
     a.pi_stat = ""
     if on && len(a.pi_path.text) > 0 {
-        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a))
     }
 }
 
@@ -2789,13 +2803,24 @@ fn pi_commit(a: mut App) {
         return
     }
     p := a.body_parts[i]
-    p.name = hdr_safe(a.pi_name.text, true)
-    p.filename = hdr_safe(a.pi_filename.text, true)
-    p.content_type = hdr_safe(a.pi_ctype.text, false)
+    // sanitize only edited fields — the part still holds the loaded
+    // values, so an unchanged scratch writes back verbatim and an
+    // open+close is a no-op.
+    if a.pi_name.text != p.name {
+        p.name = hdr_safe(a.pi_name.text, true)
+    }
+    if a.pi_filename.text != p.filename {
+        p.filename = hdr_safe(a.pi_filename.text, true)
+    }
+    if a.pi_ctype.text != p.content_type {
+        p.content_type = hdr_safe(a.pi_ctype.text, false)
+    }
     p.enabled = a.pi_enabled
     p.is_file = a.pi_tab_file
     if a.pi_tab_file {
-        p.file = hdr_safe(a.pi_path.text, false)
+        if a.pi_path.text != p.file {
+            p.file = hdr_safe(a.pi_path.text, false)
+        }
         p.value = ""
     } else {
         p.value = a.pi_value.text
@@ -2815,6 +2840,7 @@ fn pi_le_insert(a: mut App, ch: str) {
     } else if f == 2 {
         if a.pi_tab_file {
             a.pi_path.insert(ch)
+            a.pi_stat = ""
         } else {
             a.pi_value.insert(ch)
         }
@@ -2832,6 +2858,7 @@ fn pi_le_bs(a: mut App) {
     } else if f == 2 {
         if a.pi_tab_file {
             a.pi_path.backspace()
+            a.pi_stat = ""
         } else {
             a.pi_value.backspace()
         }
@@ -2849,6 +2876,7 @@ fn pi_le_del(a: mut App) {
     } else if f == 2 {
         if a.pi_tab_file {
             a.pi_path.del_right()
+            a.pi_stat = ""
         } else {
             a.pi_value.del_right()
         }
@@ -2971,7 +2999,7 @@ fn pi_action(a: mut App, act: str) -> int {
         // f5: File tab + non-empty path only — Text tab/empty is a
         // no-op; missing files show "missing" without disabling.
         if a.pi_tab_file && len(a.pi_path.text) > 0 {
-            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env)
+            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a))
         } else {
             a.pi_stat = ""
         }
@@ -2989,6 +3017,12 @@ fn body_locked(a: ref App) -> bool {
         return false
     }
     return !a.preq.body.has_form_data && !a.preq.body.has_multipart && !a.preq.body.has_file
+}
+
+// sub_body_vars mirrors collection.subbody_on for the stat hint —
+// substitute_body_variables off means send sees the literal $-text.
+fn sub_body_vars(a: ref App) -> bool {
+    return a.preq == nil || a.preq.options == nil || a.preq.options.substitute_body_variables
 }
 
 // body_nontext — the loaded body kind owns a dedicated editor (KV
@@ -3812,8 +3846,10 @@ fn run_named_action(a: mut App, act: str) -> int {
         return ENone
     }
     if act == "body-ct" {
-        if a.kind == KHttp {
+        if a.kind == KHttp && !body_nontext(a) {
             push_modal(a, MBodyCT)
+        } else if a.kind == KHttp {
+            a.toast(0, "Body content type does not apply to this body kind")
         } else {
             a.toast(0, "Body content type applies to HTTP requests")
         }

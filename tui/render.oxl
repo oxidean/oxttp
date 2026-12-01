@@ -639,7 +639,7 @@ fn render_gql_query(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
 // the KV tables; disabled parts stay listed (marked, not sent).
 fn render_parts(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
     put_str(scr, x + 1, y, " [x] name           type   value / path", 7, term.AttrBold + term.AttrUnderline)
-    visible := h - 1
+    visible := h - 2
     if visible < 1 {
         visible = 1
     }
@@ -1266,15 +1266,19 @@ fn render_part_insp(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) 
         en = "on"
     }
     fields := mkslice(str, 6)
-    fields[0] = "type    " + typev
-    fields[1] = "name    " + a.pi_name.text
-    fields[2] = lblv + "  " + valv
+    fields[0] = "type     " + typev
+    fields[1] = "name     " + a.pi_name.text
+    pre2 := lblv + "  "
+    for len(pre2) < 9 {
+        pre2 = pre2 + " "
+    }
+    fields[2] = pre2 + valv
     for len(fields[2]) < 16 {
         fields[2] = fields[2] + " "
     }
-    fields[3] = "filename" + a.pi_filename.text
-    fields[4] = "ctype   " + a.pi_ctype.text
-    fields[5] = "enabled " + en
+    fields[3] = "filename " + a.pi_filename.text
+    fields[4] = "ctype    " + a.pi_ctype.text
+    fields[5] = "enabled  " + en
     i := 0
     for i < 6 {
         y := r[1] + 2 + i
@@ -1292,12 +1296,7 @@ fn render_part_insp(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) 
     if a.pi_field >= 1 && a.pi_field <= 4 {
         y := r[1] + 2 + a.pi_field
         if a.pi_field == 2 {
-            // value/path label width differs from the fixed 9-col pad
-            pre := lblv + "  "
-            for len(pre) < 9 {
-                pre = pre + " "
-            }
-            scr.cursor(r[0] + 2 + len(pre) + pi_le_cur(a), y, true)
+            scr.cursor(r[0] + 2 + 9 + pi_le_cur(a), y, true)
         } else {
             scr.cursor(r[0] + 2 + 9 + pi_le_cur(a), y, true)
         }

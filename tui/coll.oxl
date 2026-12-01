@@ -729,7 +729,7 @@ fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str, es: 
     } else if r.body != nil && r.body.has_file {
         // WI-0026: minimal path affordance + f5 stat hint.
         d.body_file = new_line_edit(r.body.file)
-        d.file_stat = file_stat_hint(coll_dir, r.body.file, es)
+        d.file_stat = file_stat_hint(coll_dir, r.body.file, es, r.options == nil || r.options.substitute_body_variables)
         d.body_seed = d.body_seed | 4
     }
     if d.kind == KGraphql && r.graphql != nil {
@@ -2249,16 +2249,17 @@ fn size_str(n: int) -> str {
 // path's os.readfile_ already has); tracked upstream.
 let STAT_READ_CAP = 67108864
 
-fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet) -> str {
+fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool) -> str {
     if len(path) == 0 {
         return ""
     }
     // mirror the send path: body variables substitute before the
-    // coll_dir-relative resolve (plan_req gates on
-    // substitute_body_variables, default true — the hint shows what
-    // send would see). Substitute failure keeps the raw text.
+    // coll_dir-relative resolve only when the request's
+    // substitute_body_variables option allows it (default true —
+    // the hint shows what send would see). Substitute failure keeps
+    // the raw text.
     sp := path
-    if es != nil {
+    if sub_body && es != nil {
         [sv, se] = env.substitute(path, es, false)
         if se == nil {
             sp = sv

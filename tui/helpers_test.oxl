@@ -24,6 +24,7 @@ fn scratch_coll() {
     rm_quiet(COLL_SCRATCH + "/requests/get-users (copy 2).posting.yaml")
     rm_quiet(COLL_SCRATCH + "/requests/aaa-first (copy).posting.yaml")
     rm_quiet(COLL_SCRATCH + "/requests/nested/create-user (copy).posting.yaml")
+    rm_quiet(COLL_SCRATCH + "/requests/body.posting.yaml")
     rm_quiet(COLL_SCRATCH + "/my-new-req.posting.yaml")
     rm_quiet(COLL_SCRATCH + "/sub/deep.posting.yaml")
     rm_quiet(COLL_SCRATCH + "/sub")
@@ -93,4 +94,21 @@ fn knamed(code: int) -> term.KeyEvent {
 
 fn knamed_mod(code: int, ctrl: bool, alt: bool, shift: bool) -> term.KeyEvent {
     return term.KeyEvent{key: term.Key.Named{code: code}, ctrl: ctrl, alt: alt, shift: shift, meta: false, sup: false}
+}
+
+fn oauth_preq() -> own collection.PRequest {
+    pr := new(collection.PRequest)
+    pr.method = "GET"
+    pr.url = "https://api.example.test/data"
+    pr.headers = push(pr.headers, model.KV{name: "Authorization", value: "Bearer stale", enabled: true})
+    pr.headers = push(pr.headers, model.KV{name: "Authorization", value: "Bearer disabled", enabled: false})
+    pr.auth = new(collection.PAuth)
+    pr.auth.type = "oauth2"
+    pr.auth.oauth2 = new(collection.POAuth2)
+    pr.auth.oauth2.grant_type = "client_credentials"
+    pr.auth.oauth2.token_url = "https://issuer.example.test/token"
+    pr.auth.oauth2.client_id = "cid"
+    pr.auth.oauth2.client_secret = "sec"
+    pr.auth.oauth2.scope = "read"
+    return pr
 }
