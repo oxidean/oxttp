@@ -1600,7 +1600,15 @@ fn sresp_default(a: ref App) -> str {
     }
     b := basename(u)
     if len(b) == 0 || !str_contains(b, ".") {
-        return "response"
+        b = "response"
+    }
+    // WI-0025 (corpus response_save.go): image bodies save under the
+    // sniffed format's extension unless the name already carries it.
+    if a.img_fmt != IFmtNone {
+        ext := img_ext(a.img_fmt)
+        if len(ext) > 0 && !strings.endswith(lower_ascii(b), ext) {
+            b = b + ext
+        }
     }
     return b
 }
@@ -1621,9 +1629,35 @@ fn sresp_save(a: mut App) -> bool {
         a.toast(2, "save response: " + f + " exists — never overwrites")
         return false
     }
-    body := a.resp_body
-    n := os.writefile_(f, body)
-    if n < 0 {
+    // WI-0025 (corpus response_save.go): O_EXCL create at 0600 — the
+    // never-overwrite check above is advisory; the exclusive create is
+    // the enforcement, for image AND text bodies alike. The body goes
+    // out as raw bytes so binary responses save byte-faithfully.
+    body := a.resp_body as []byte
+    fd := rt_open_write_mode(f, 384, f)
+    if fd < 0 {
+        if os.exists(f) {
+            a.toast(2, "save response: " + f + " exists — never overwrites")
+        } else {
+            a.toast(2, "save response: write failed")
+        }
+        return false
+    }
+    off := 0
+    ok := true
+    for off < len(body) {
+        w := rt_fd_write(fd, body[off:])
+        if w <= 0 {
+            ok = false
+            break
+        }
+        off = off + w
+    }
+    if rt_fd_close(fd) < 0 {
+        ok = false
+    }
+    if !ok {
+        os.remove(f)
         a.toast(2, "save response: write failed")
         return false
     }
