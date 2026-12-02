@@ -7,6 +7,7 @@ package main
 
 import "std/errors"
 import "std/os"
+import "std/os/exec"
 import "std/net/tls"
 import "std/encoding/base64"
 import "std/encoding/json"
@@ -350,7 +351,7 @@ fn open_into_draft(a: mut App, path: str, preview: bool) {
     if len(t) == 0 {
         t = file_stem(path)
     }
-    d := draft_from_request(r, path)
+    d := draft_from_request(r, path, a.coll_dir, a.env)
     // preview-tab rule: a preview open replaces a preview tab in
     // place; anything else pushes (multi-select's later files always
     // land new non-preview tabs, corpus §4.9).
@@ -693,7 +694,7 @@ fn oauth_seed(a: mut App, r: ref collection.PRequest) {
 // editable fields fill the widgets; auth/options/info render into the
 // read-only panes; the decoded request itself stays on the draft so
 // sends and saves can carry the non-widget fields through.
-fn draft_from_request(r: own collection.PRequest, path: str) -> RDraft {
+fn draft_from_request(r: own collection.PRequest, path: str, coll_dir: str, es: ref env.EnvSet) -> RDraft {
     d := new_draft()
     d.url = new_line_edit(r.url)
     d.method = r.method
@@ -726,11 +727,22 @@ fn draft_from_request(r: own collection.PRequest, path: str) -> RDraft {
         d.body = new_text_view(r.body.content)
         d.body_ct = ct_idx(r.body.content_type)
     } else if r.body != nil && r.body.has_form_data {
-        d.body = new_text_view("(form_data body — edit in the request file)")
+        // WI-0026: form_data edits through the shared KV table —
+        // same name/value/enabled rows + trailing sentinel as
+        // headers/query (spec §2.1).
+        d.form_kv = kv_from(r.body.form_data)
+        d.body_seed = d.body_seed | 1
     } else if r.body != nil && r.body.has_multipart {
-        d.body = new_text_view("(multipart body — edit in the request file)")
+        // WI-0026: one row per model.Part + inspector modal.
+        d.body_parts = copy_parts(r.body.multipart)
+        d.body_parts_sel = 0
+        d.body_parts_top = 0
+        d.body_seed = d.body_seed | 2
     } else if r.body != nil && r.body.has_file {
-        d.body = new_text_view("(file body: " + r.body.file + ")")
+        // WI-0026: minimal path affordance + f5 stat hint.
+        d.body_file = new_line_edit(r.body.file)
+        d.file_stat = file_stat_hint(coll_dir, r.body.file, es, r.options == nil || r.options.substitute_body_variables, false)
+        d.body_seed = d.body_seed | 4
     }
     if d.kind == KGraphql && r.graphql != nil {
         d.gql_query = new_text_view(r.graphql.query)
@@ -833,8 +845,9 @@ fn opts_render(r: ref collection.PRequest) -> str {
 // draft_to_request rebuilds a PRequest from the live widget state —
 // editable fields come from the widgets; non-widget fields (auth,
 // options, scripts, captures, kind blocks) carry over from the file's
-// decoded request when there is one.
-fn draft_to_request(a: ref App) -> own collection.PRequest {
+// decoded request when there is one. mut App: the multipart write-back
+// toasts on a value|file invariant violation rather than erroring.
+fn draft_to_request(a: mut App) -> own collection.PRequest {
     r := new(collection.PRequest)
     r.method = a.method
     if a.kind == KGraphql || a.kind == KGrpc || a.kind == KWs {
@@ -849,7 +862,7 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
     i := 0
     for i < len(a.headers.rows) {
         row := a.headers.rows[i]
-        if len(row.name) > 0 || len(row.value) > 0 {
+        if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
             r.headers = push(r.headers, model.KV{name: row.name, value: row.value, enabled: row.enabled})
         }
         i = i + 1
@@ -857,7 +870,7 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
     i = 0
     for i < len(a.query_kv.rows) {
         row := a.query_kv.rows[i]
-        if len(row.name) > 0 || len(row.value) > 0 {
+        if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
             r.params = push(r.params, model.KV{name: row.name, value: row.value, enabled: row.enabled})
         }
         i = i + 1
@@ -870,11 +883,69 @@ fn draft_to_request(a: ref App) -> own collection.PRequest {
         }
         i = i + 1
     }
-    // non-editable body kinds (form_data/multipart/file): the pane
-    // shows a placeholder, never the body — keep the file's block
-    // verbatim instead of writing the placeholder out as content.
-    locked := a.preq != nil && a.preq.body != nil && !a.preq.body.has_content
-    if a.kind == KHttp && !locked {
+    // WI-0026: the three editable body kinds serialize from their
+    // widgets when the draft seeded them (body_seed bits 1/2/4). An
+    // unseeded non-content body — a hand-built fixture or a kind the
+    // editor doesn't own — still carries the file's block verbatim.
+    seeded_body := false
+    if a.kind == KHttp && a.preq != nil && a.preq.body != nil {
+        if a.preq.body.has_form_data && (a.body_seed & 1) != 0 {
+            b := new(collection.PBody)
+            b.has_form_data = true
+            b.content_type = a.preq.body.content_type
+            i = 0
+            for i < len(a.form_kv.rows) {
+                row := a.form_kv.rows[i]
+                if len(row.name) > 0 || len(row.value) > 0 || !row.enabled {
+                    b.form_data = push(b.form_data, model.KV{name: row.name, value: row.value, enabled: row.enabled})
+                }
+                i = i + 1
+            }
+            r.body = b
+            seeded_body = true
+        } else if a.preq.body.has_multipart && (a.body_seed & 2) != 0 {
+            b := new(collection.PBody)
+            b.has_multipart = true
+            b.content_type = a.preq.body.content_type
+            b.multipart = copy_parts(a.body_parts)
+            // defensive value|file pass — the editor enforces the
+            // invariant (tab switch clears the other field, commit
+            // rewrites it ""), but a part that still violates it must
+            // surface rather than silently write (spec §3).
+            i = 0
+            for i < len(b.multipart) {
+                p := b.multipart[i]
+                bad := (p.is_file && len(p.value) > 0) || (!p.is_file && len(p.file) > 0)
+                if bad {
+                    a.toast(2, "multipart part " + itoa(i + 1) + ": value|file invariant violated")
+                    // never write both — the file keeps exactly one of
+                    // value|file; the editor's tab switch is the real
+                    // guard, this is the last line of defense.
+                    if p.is_file {
+                        b.multipart[i].value = ""
+                    } else {
+                        b.multipart[i].file = ""
+                    }
+                }
+                i = i + 1
+            }
+            r.body = b
+            seeded_body = true
+        } else if a.preq.body.has_file && (a.body_seed & 4) != 0 {
+            b := new(collection.PBody)
+            b.has_file = true
+            b.file = a.body_file.text
+            // spec §2.4: body.content_type is the file body's CT
+            // field — carried from the loaded block, never body_ct.
+            b.content_type = a.preq.body.content_type
+            r.body = b
+            seeded_body = true
+        }
+    }
+    // non-editable/unseeded body kinds keep the file's block verbatim
+    // — the placeholder buffer is never written out as content.
+    locked := a.preq != nil && a.preq.body != nil && !a.preq.body.has_content && !seeded_body
+    if a.kind == KHttp && !locked && !seeded_body {
         text := join_lines(a.body.lines)
         if len(text) > 0 {
             b := new(collection.PBody)
@@ -2198,6 +2269,90 @@ fn size_str(n: int) -> str {
     return itoa(t / 10) + "." + itoa(t - (t / 10) * 10) + " MB"
 }
 
+// file_stat_hint — the WI-0026 f5/initial-stat display hint (spec
+// §2.3/§2.4): "" for an empty path, "missing" for absent/dir,
+// "exists" for automatic hints, and "exists, size=N bytes" for an
+// explicit f5 probe on a regular file; "unreadable" when it can't be
+// read. Display only — never mutates the part/body (ADR-0077).
+// std/os 0.26.0 has no stat/size API, so the explicit probe execs
+// `stat -c "%s %f"` — a metadata call, never an open, so a FIFO or
+// device can't block the event loop the way a read probe would (no
+// read means no read cap: the size is exact at any length). The raw
+// mode's top hex nibble marks regular files (8); fifo/socket/device
+// leave the size unknown, as do a missing stat (Windows, minimal
+// envs) or a stat failure — the safe probe is unavailable there and
+// send keeps its documented os.readfile_ exposure. Relative paths
+// resolve against coll_dir, the same base plan_req uses at send time.
+
+fn file_stat_hint(coll_dir: str, path: str, es: ref env.EnvSet, sub_body: bool, probe_size: bool) -> str {
+    if len(path) == 0 {
+        return ""
+    }
+    // mirror the send path: body variables substitute before the
+    // coll_dir-relative resolve only when the request's
+    // substitute_body_variables option allows it (default true —
+    // the hint shows what send would see). Substitute failure keeps
+    // the raw text.
+    sp := path
+    if sub_body && es != nil {
+        [sv, se] = env.substitute(path, es, false)
+        if se == nil {
+            sp = sv
+        }
+    }
+    rp := collection.resolve_rel(coll_dir, sp)
+    if !os.exists(rp) || os.isdir(rp) {
+        return "missing"
+    }
+    if !probe_size {
+        // Automatic hints stay on the cheap existence/path-state
+        // surface — only an explicit f5 probes size.
+        return "exists"
+    }
+    // The size probe never opens the path: os.open on a writerless
+    // FIFO would block the event loop before any read cap could
+    // apply, and there is no thread to move the open onto. stat's
+    // "%s %f" is one bounded metadata call — same exposure
+    // os.exists/isdir take above — and its mode nibble keeps
+    // non-regular files on "exists". -L resolves links so a symlinked
+    // body file reports its target's size/type.
+    sargs := mkslice(str, 0)
+    sargs = push(sargs, "-L")
+    sargs = push(sargs, "-c")
+    sargs = push(sargs, "%s %f")
+    sargs = push(sargs, rp)
+    scm := exec.cmd("stat", sargs)
+    [so, se] = scm.output()
+    if se != nil {
+        return "exists"
+    }
+    if so.status != 0 {
+        // stat ran and failed (dangling link, fs error) — the send
+        // path's open fails the same way.
+        return "unreadable"
+    }
+    out := so.stdout as str
+    si := 0
+    for si < len(out) && byteat(out, si) != 32 {
+        si = si + 1
+    }
+    if si <= 0 || si + 1 >= len(out) || byteat(out, si + 1) != 56 {
+        return "exists"
+    }
+    // regular file — test -r keeps the unreadable signal the old
+    // open probe gave; access(2) is metadata-only and can't block.
+    // A missing test binary skips the check — the size is still real.
+    targs := mkslice(str, 0)
+    targs = push(targs, "-r")
+    targs = push(targs, rp)
+    tcm := exec.cmd("test", targs)
+    [ts, te] = tcm.run()
+    if te == nil && ts != 0 {
+        return "unreadable"
+    }
+    return "exists, size=" + substr(out, 0, si) + " bytes"
+}
+
 // json_pretty re-indents a JSON body 2sp — returns "" when the body
 // isn't JSON so callers keep the verbatim text.
 fn json_pretty(text: str) -> str {
@@ -2306,7 +2461,7 @@ fn hist_open(a: mut App) {
     if len(t) == 0 {
         t = ent.method + " " + ent.url
     }
-    d := draft_from_request(r, "")
+    d := draft_from_request(r, "", a.coll_dir, a.env)
     d.resp_view = new_text_view(ent.resp_text)
     d.resp_body = ent.resp_text
     d.resp_hdr_rows = copy_strs(ent.resp_hdr_rows)
