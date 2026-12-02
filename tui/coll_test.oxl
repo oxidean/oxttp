@@ -7,6 +7,7 @@ package main
 // fixture tree is read-only for tests.
 
 import "std/testing"
+import "std/os/exec"
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/term"
 import "github.com/oxidean/oxttp/core/yaml"
@@ -504,9 +505,10 @@ fn test_env_switch_nav_via_dispatch() {
 }
 
 fn test_draft_preserves_noneditable_body() {
-    // form_data/multipart/file bodies render as a placeholder —
-    // draft_to_request must carry the file's block over verbatim,
-    // never write the placeholder out as content.
+    // WI-0026: form_data/multipart/file bodies are editable — the
+    // placeholder buffer is never written out as content. A body
+    // block with NO editable kind (none of the has_* flags) is the
+    // only residual locked case and still carries verbatim.
     scratch_coll()
     os.writefile_(COLL_SCRATCH + "/requests/up.posting.yaml",
         "name: Up\nmethod: post\nurl: http://x/up\nbody:\n  multipart:\n    - name: f\n      file: ./a.bin\n")
@@ -514,13 +516,16 @@ fn test_draft_preserves_noneditable_body() {
     a.focus = FSidebar
     a.coll.cur = node_idx(a, "Up")
     tree_open(a)
-    testing.expect(body_locked(a), "placeholder body locked")
-    // edits are refused on a locked buffer
+    testing.expect(!body_locked(a), "multipart body editable (WI-0026)")
+    // the parts table seeded from the file, not the placeholder
+    testing.expect_eq(len(a.body_parts), 1, "one part seeded")
+    testing.expect_streq(a.body_parts[0].file, "./a.bin", "file part kept")
+    // runes do not land in the placeholder buffer
     n := len(a.body.lines)
     body_insert(a, "x")
-    testing.expect_eq(len(a.body.lines), n, "insert ignored on locked body")
+    testing.expect_eq(len(a.body.lines), n, "insert ignored on nontext body")
     body_backspace(a)
-    testing.expect_eq(len(a.body.lines), n, "backspace ignored on locked body")
+    testing.expect_eq(len(a.body.lines), n, "backspace ignored on nontext body")
     r := draft_to_request(a)
     testing.expect(r.body != nil, "body carried over")
     testing.expect(r.body.has_multipart, "multipart kind kept")
@@ -713,4 +718,452 @@ fn test_coll_node_attrs_49() {
     testing.expect((a1 & term.AttrItalic) > 0, "preview tab italic")
     d := a.coll.nodes[0]
     testing.expect_eq(coll_node_attrs(a, d), 0, "unopened node unstyled")
+}
+
+// ---------- WI-0026: form_data / multipart / file body editors ----------
+
+// wi26_body_app loads a scratch request whose body block is
+// body_yaml, then focuses the request pane on the Body tab (KHttp
+// tab order: Headers=0, Body=1).
+fn wi26_body_app(body_yaml: str) -> own App {
+    scratch_coll()
+    os.writefile_(COLL_SCRATCH + "/requests/body.posting.yaml",
+        "name: Body\nmethod: post\nurl: http://x/b\n" + body_yaml)
+    a := app_in(COLL_SCRATCH)
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Body")
+    tree_open(a)
+    a.focus = FReqPane
+    a.req_tab = 1
+    return a
+}
+
+fn test_form_data_body_kv_roundtrip() {
+    // spec §2.1/§7.2: form_data renders the shared KV table; edits
+    // serialize back as form_data pairs, enabled:false preserved,
+    // sentinel never lands in the file.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: off\n      value: x\n      enabled: false\n")
+    testing.expect(a.preq.body.has_form_data, "form_data kind loaded")
+    testing.expect(!body_locked(a), "form_data editable")
+    testing.expect_eq(len(a.form_kv.rows), 3, "2 rows + sentinel")
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "row0 name")
+    testing.expect_streq(a.form_kv.rows[1].name, "off", "row1 name")
+    testing.expect(!a.form_kv.rows[1].enabled, "enabled:false kept")
+    // toggle row1 on through the real action path, then serialize
+    a.form_kv.cur = 1
+    kv_toggle(a)
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_form_data, "form_data written back")
+    testing.expect_eq(len(r.body.form_data), 2, "two pairs, sentinel dropped")
+    testing.expect_streq(r.body.form_data[1].name, "off", "pair name kept")
+    testing.expect(r.body.form_data[1].enabled, "toggle landed")
+    testing.expect(!r.body.has_content, "no content block emitted")
+}
+
+fn test_draft_keeps_disabled_empty_pairs() {
+    // review fix: a loaded enabled:false pair with empty name+value is
+    // a real collection row — ykv_list writes it back — so the sentinel
+    // filters keep it while dropping only the editor's enabled-empty
+    // sentinel. Same rule on all three KV lists.
+    a := wi26_body_app("headers:\n  - enabled: false\nparams:\n  - enabled: false\nbody:\n  form_data:\n    - enabled: false\n")
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.headers), 1, "disabled empty header kept")
+    testing.expect(!r.headers[0].enabled, "header still disabled")
+    testing.expect_eq(len(r.params), 1, "disabled empty param kept")
+    testing.expect(!r.params[0].enabled, "param still disabled")
+    testing.expect_eq(len(r.body.form_data), 1, "disabled empty form pair kept")
+    testing.expect(!r.body.form_data[0].enabled, "form pair still disabled")
+}
+
+fn test_multipart_parts_table_ops() {
+    // spec §7.3: insert/+ append a Text part, ctrl+x deletes,
+    // alt+up/down reorder, ctrl+r toggles enabled.
+    a := wi26_body_app("body:\n  multipart:\n    - name: one\n      value: v1\n    - name: two\n      file: ./f.bin\n      filename: f.bin\n")
+    testing.expect(a.preq.body.has_multipart, "multipart kind loaded")
+    testing.expect_eq(len(a.body_parts), 2, "two parts seeded")
+    testing.expect_streq(a.body_parts[0].value, "v1", "text part value")
+    testing.expect_streq(a.body_parts[1].file, "./f.bin", "file part path")
+    testing.expect(!body_locked(a), "multipart editable")
+    // + adds a part and selects it (sel=2)
+    dispatch(a, kev("+", false, false, false))
+    testing.expect_eq(len(a.body_parts), 3, "+ appended a part")
+    testing.expect(!a.body_parts[2].is_file, "new part defaults Text")
+    testing.expect(a.body_parts[2].enabled, "new part enabled")
+    testing.expect_eq(a.body_parts_sel, 2, "cursor on new part")
+    // alt+up reorders — cursor follows the part
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_streq(a.body_parts[1].name, "", "new part moved up")
+    testing.expect_streq(a.body_parts[2].name, "two", "two moved down")
+    testing.expect_eq(a.body_parts_sel, 1, "cursor follows part")
+    // ctrl+x deletes the selected (empty) part — no confirm
+    dispatch(a, kev("x", true, false, false))
+    testing.expect_eq(len(a.body_parts), 2, "ctrl+x deleted")
+    testing.expect_streq(a.body_parts[0].name, "one", "one kept")
+    testing.expect_streq(a.body_parts[1].name, "two", "two kept")
+    // ctrl+r toggles enabled on the current row
+    was := a.body_parts[a.body_parts_sel].enabled
+    dispatch(a, kev("r", true, false, false))
+    testing.expect(a.body_parts[a.body_parts_sel].enabled != was, "ctrl+r toggled")
+    // draft round-trip keeps the parts verbatim
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    testing.expect_eq(len(r.body.multipart), 2, "parts survive draft")
+    testing.expect(!r.body.has_content, "no content block emitted")
+}
+
+fn test_multipart_inspector_fields() {
+    // spec §7.4: enter opens MPartInsp; field edits commit on close;
+    // Text↔File tab switch never leaves both value+file set.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: old\n")
+    dispatch(a, knamed(term.KeyEnter)) // enter → part-open → inspector
+    testing.expect_eq(top_modal(a), MPartInsp, "inspector open")
+    testing.expect_eq(a.pi_part, 0, "inspector on part 0")
+    // field 0 = type: right arrow switches to File tab — the value
+    // scratch is retained; commit still enforces value|file.
+    dispatch(a, knamed(term.KeyRight))
+    testing.expect(a.pi_tab_file, "right → File tab")
+    testing.expect_streq(a.pi_value.text, "old", "value retained on switch")
+    // field 2 on File tab is the path — type a path
+    dispatch(a, knamed(term.KeyTab)) // → name
+    dispatch(a, knamed(term.KeyTab)) // → path
+    feed_text(a, "./up.bin")
+    testing.expect_streq(a.pi_path.text, "./up.bin", "path typed")
+    // tab to filename, content_type, enabled; toggle enabled off
+    dispatch(a, knamed(term.KeyTab)) // filename
+    feed_text(a, "up.bin")
+    dispatch(a, knamed(term.KeyTab)) // content_type
+    feed_text(a, "application/octet-stream")
+    dispatch(a, knamed(term.KeyTab)) // enabled
+    dispatch(a, knamed(term.KeyRight)) // toggle off
+    testing.expect(!a.pi_enabled, "enabled toggled off")
+    // name edit: back to field 1 via shift+tab from enabled? step back twice
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → content_type
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → filename
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → path
+    dispatch(a, knamed_mod(term.KeyTab, false, false, true)) // → name
+    // name LineEdit already holds "p"; append "2" → "p2"
+    feed_text(a, "2")
+    dispatch(a, knamed(term.KeyEscape)) // commit + close
+    testing.expect_eq(len(a.modals), 0, "escape closed inspector")
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "p2", "name committed")
+    testing.expect(p.is_file, "is_file committed")
+    testing.expect_streq(p.file, "./up.bin", "path committed")
+    testing.expect_eq(len(p.value), 0, "value stays empty — invariant")
+    testing.expect_streq(p.filename, "up.bin", "filename committed")
+    testing.expect_streq(p.content_type, "application/octet-stream", "ctype committed")
+    testing.expect(!p.enabled, "enabled committed")
+    // draft write-back emits file: not value:
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.body.multipart), 1, "one part out")
+    testing.expect_eq(len(r.body.multipart[0].value), 0, "value empty in file")
+    testing.expect_streq(r.body.multipart[0].file, "./up.bin", "file path out")
+}
+
+fn test_multipart_inspector_f5_stat() {
+    // spec §7.5: f5 on the File tab stats the path — missing shows
+    // "missing" and never disables/removes the part.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: /nonexistent/wi26-nope.bin\n")
+    part_inspect_open(a)
+    // part is already a file part → File tab active, stat ran at open
+    testing.expect_streq(a.pi_stat, "missing", "missing file hint at open")
+    dispatch(a, knamed(term.KeyF1 + 4)) // f5 re-stat
+    testing.expect_streq(a.pi_stat, "missing", "f5 keeps missing hint")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.body_parts), 1, "missing file did not remove part")
+    testing.expect(a.body_parts[0].enabled, "missing file did not disable part")
+    // a real file stats to exists+size
+    os.writefile_(COLL_SCRATCH + "/payload.bin", "hello")
+    a2 := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: " + COLL_SCRATCH + "/payload.bin\n")
+    part_inspect_open(a2)
+    // Automatic hints prove only path state — they must not open the
+    // path (a FIFO could block the UI). Explicit f5 probes the size.
+    testing.expect_streq(a2.pi_stat, "exists", "automatic hint stays open-free")
+    dispatch(a2, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a2.pi_stat, "exists, size=5 bytes", "f5 size counted")
+}
+
+fn test_file_body_path_and_stat() {
+    // spec §7.6: file body renders a path editor; edits + f5 stat;
+    // draft keeps file + content_type shape.
+    a := wi26_body_app("body:\n  file: ./old.bin\n  content_type: application/octet-stream\n")
+    testing.expect(a.preq.body.has_file, "file kind loaded")
+    testing.expect(!body_locked(a), "file body editable")
+    testing.expect_streq(a.body_file.text, "./old.bin", "path seeded")
+    testing.expect_streq(a.file_stat, "missing", "initial stat missing")
+    // runes land in the path LineEdit via the widget text path
+    feed_text(a, "x")
+    testing.expect_streq(a.body_file.text, "./old.binx", "typed into path")
+    // f5 on a real file
+    os.writefile_(COLL_SCRATCH + "/real.bin", "12345")
+    a.body_file = new_line_edit(COLL_SCRATCH + "/real.bin")
+    dispatch(a, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a.file_stat, "exists, size=5 bytes", "f5 stat")
+    cur := a.body_file.cur
+    dispatch(a, knamed(term.KeyLeft))
+    testing.expect_eq(a.body_file.cur, cur - 1, "cursor moved")
+    testing.expect_streq(a.file_stat, "exists, size=5 bytes", "cursor move keeps stat")
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_file, "file kind written back")
+    testing.expect_streq(r.body.file, COLL_SCRATCH + "/real.bin", "path written")
+    testing.expect_streq(r.body.content_type, "application/octet-stream", "ctype carried")
+    testing.expect(!r.body.has_content, "no content block emitted")
+    // a FIFO's f5 probe can't block the event loop — stat reads
+    // metadata only, so a writerless pipe lands on "exists" with the
+    // size left unknown (the old open+read probe would hang here).
+    mf := mkslice(str, 0)
+    mf = push(mf, COLL_SCRATCH + "/pipe.bin")
+    mk := exec.cmd("mkfifo", mf)
+    [mst, mke] = mk.run()
+    testing.expect(mke == nil && mst == 0, "mkfifo ran")
+    a.body_file = new_line_edit(COLL_SCRATCH + "/pipe.bin")
+    dispatch(a, knamed(term.KeyF1 + 4))
+    testing.expect_streq(a.file_stat, "exists", "fifo probe never blocks, size unknown")
+}
+
+fn test_body_draft_capture_restore_roundtrip() {
+    // spec §7.1: draft_capture/draft_restore carry the WI-0026 body
+    // editor state — the parts table, seed bits and preq round-trip
+    // (this is the tab-switch path: each tab's draft owns its preq).
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    a.body_parts[0].name = "edited"
+    a.body_parts_sel = 0
+    d := draft_capture(a)
+    a2 := new_app()
+    draft_restore(a2, d)
+    testing.expect_eq(len(a2.body_parts), 1, "parts restored")
+    testing.expect_streq(a2.body_parts[0].name, "edited", "edit survived restore")
+    testing.expect_eq(a2.body_seed & 2, 2, "multipart seed bit restored")
+    testing.expect(a2.preq != nil && a2.preq.body != nil && a2.preq.body.has_multipart,
+        "preq restored with the draft")
+    r := draft_to_request(a2)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    testing.expect_streq(r.body.multipart[0].name, "edited", "edit serialized")
+}
+
+fn test_form_data_body_kv_reorder() {
+    // spec §2.1: alt+up/down on the form_data Body tab swaps rows via
+    // kv-move-*; the cursor follows the row and the sentinel never
+    // participates.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: b\n      value: \"2\"\n")
+    a.form_kv.cur = 0
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_eq(a.form_kv.cur, 0, "alt+up at top no-op")
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "top row kept")
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_streq(a.form_kv.rows[0].name, "b", "alt+down swapped")
+    testing.expect_streq(a.form_kv.rows[1].name, "a", "row order swapped")
+    testing.expect_eq(a.form_kv.cur, 1, "cursor follows row")
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect_streq(a.form_kv.rows[0].name, "a", "alt+up swaps back")
+    testing.expect_eq(a.form_kv.cur, 0, "cursor back on row")
+    r := draft_to_request(a)
+    testing.expect_streq(r.body.form_data[0].name, "a", "order written back")
+    // sentinel row is never a reorder target
+    a.form_kv.cur = len(a.form_kv.rows) - 1
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_eq(a.form_kv.cur, len(a.form_kv.rows) - 1, "sentinel cursor pinned")
+}
+
+fn test_alt_down_non_form_kv_keeps_search_tabs() {
+    // regression (review): kv-move-* binds only on the form_data Body
+    // tab — alt+down on the Headers KV tab must still resolve to the
+    // global search-tabs binding and leave row order alone.
+    scratch_coll()
+    a := app_in(COLL_SCRATCH)
+    a.focus = FSidebar
+    a.coll.cur = node_idx(a, "Get users")
+    tree_open(a)
+    a.focus = FReqPane
+    a.req_tab = 0 // Headers
+    a.headers.cur = 0
+    dispatch(a, knamed_mod(term.KeyDown, false, true, false))
+    testing.expect_streq(a.headers.rows[0].name, "Accept", "header row unmoved")
+    testing.expect_streq(a.headers.rows[1].name, "X-Off", "header row unmoved")
+    testing.expect_eq(a.headers.cur, 0, "cursor unmoved")
+}
+
+fn test_multipart_inspector_file_to_text() {
+    // spec §2.3 pin, reverse direction: File → Text keeps the path
+    // scratch — serialization still writes exactly one of value|file.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      file: ./f.bin\n      filename: f.bin\n")
+    part_inspect_open(a)
+    testing.expect(a.pi_tab_file, "file part opens on File tab")
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path seeded")
+    dispatch(a, knamed(term.KeyLeft)) // field 0 left → Text tab
+    testing.expect(!a.pi_tab_file, "left → Text tab")
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path retained on switch")
+    testing.expect_eq(len(a.pi_stat), 0, "stat hint cleared")
+    // the path survives a round-trip — flipping back and forth
+    // loses nothing even though only one side serializes.
+    dispatch(a, knamed(term.KeyRight))
+    testing.expect_streq(a.pi_path.text, "./f.bin", "path survives round-trip")
+    dispatch(a, knamed(term.KeyLeft))
+    testing.expect(!a.pi_tab_file, "back on Text tab")
+    // field 2 on the Text tab is the value — tab twice to reach it
+    dispatch(a, knamed(term.KeyTab))
+    dispatch(a, knamed(term.KeyTab))
+    feed_text(a, "typed")
+    dispatch(a, knamed(term.KeyEscape))
+    p := a.body_parts[0]
+    testing.expect_streq(p.value, "typed", "value committed")
+    testing.expect_eq(len(p.file), 0, "file stays empty — invariant")
+}
+
+fn test_multipart_inspector_commit_strips_crlf() {
+    // inspector edits strip CR/LF on commit — a newline seeded or
+    // pasted into a header-bound field can't carry wire framing.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    a.pi_name = new_line_edit("bad\nname")
+    a.pi_ctype = new_line_edit("text/plain\r\nX-Evil: 1")
+    dispatch(a, knamed(term.KeyEscape))
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "badname", "name CR/LF stripped on commit")
+    testing.expect_streq(p.content_type, "text/plainX-Evil: 1", "ctype CR/LF stripped on commit")
+}
+
+fn test_draft_to_request_never_writes_both() {
+    // a part holding BOTH fields — unreachable via the UI but possible
+    // via direct state mutation — must serialize exactly one side.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    a.body_parts[0].file = "./also.bin"
+    a.body_parts[0].is_file = true
+    r := draft_to_request(a)
+    testing.expect(r.body != nil && r.body.has_multipart, "multipart written back")
+    p := r.body.multipart[0]
+    testing.expect_eq(len(p.value), 0, "is_file part drops value")
+    testing.expect_streq(p.file, "./also.bin", "is_file part keeps file")
+}
+
+fn test_part_inspect_draft_roundtrip() {
+    // spec §4/§7.1: an open part inspector survives a tab switch —
+    // pi_open round-trips through draft_capture/draft_restore with its
+    // scratch fields intact.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    dispatch(a, knamed(term.KeyTab)) // field 0 → 1 (name)
+    feed_text(a, "-edited")
+    testing.expect_eq(top_modal(a), MPartInsp, "inspector open")
+    d := draft_capture(a)
+    testing.expect(d.pi_open, "pi_open captured")
+    a2 := new_app()
+    draft_restore(a2, d)
+    testing.expect_eq(top_modal(a2), MPartInsp, "inspector restored open")
+    testing.expect_streq(a2.pi_name.text, "p-edited", "name scratch survived")
+    dispatch(a2, knamed(term.KeyEscape))
+    testing.expect_streq(a2.body_parts[0].name, "p-edited", "commit after restore")
+}
+
+fn test_inspector_noop_preserves_verbatim() {
+    // review fix: open+close without edits must round-trip loaded
+    // values byte-exact — hdr_safe only applies to edited fields,
+    // so quotes/backslashes in name/filename/content_type survive.
+    a := wi26_body_app("body:\n  multipart:\n    - name: 'a\"b'\n      value: v\n      filename: 'x\"y.bin'\n      content_type: text/plain\n")
+    part_inspect_open(a)
+    testing.expect_streq(a.pi_name.text, "a\"b", "name seeded verbatim")
+    testing.expect_streq(a.pi_filename.text, "x\"y.bin", "filename seeded verbatim")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_eq(len(a.modals), 0, "escape closed")
+    p := a.body_parts[0]
+    testing.expect_streq(p.name, "a\"b", "unedited name kept verbatim")
+    testing.expect_streq(p.filename, "x\"y.bin", "unedited filename kept")
+    // an actual edit still preserves quote bytes verbatim
+    part_inspect_open(a)
+    dispatch(a, knamed(term.KeyTab)) // field 0 → 1 (name)
+    feed_text(a, "!")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect_streq(a.body_parts[0].name, "a\"b!", "edited name kept verbatim")
+}
+
+fn test_multipart_disabled_and_empty_fields_writeback() {
+    // review fix: enabled:false and empty filename/content_type
+    // survive draft_to_request (spec AC — omitempty fidelity).
+    a := wi26_body_app("body:\n  multipart:\n    - name: off\n      value: v\n      enabled: false\n")
+    r := draft_to_request(a)
+    testing.expect_eq(len(r.body.multipart), 1, "part written")
+    testing.expect(!r.body.multipart[0].enabled, "enabled:false preserved")
+    testing.expect_eq(len(r.body.multipart[0].filename), 0, "filename stays empty")
+    testing.expect_eq(len(r.body.multipart[0].content_type), 0, "ctype stays empty")
+}
+
+fn test_kv_reorder_pins_preview_tab() {
+    // review fix: alt+up/down on the form_data KV table is a draft
+    // mutation — it must pin a preview tab like every other edit.
+    a := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n    - name: b\n      value: \"2\"\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "opened tab is preview")
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false)) // alt+up on row 0? sel starts 0
+    // reorder may be a no-op at sel 0 — move down first is also a
+    // mutation path; assert via a real reorder: select row 1 then up
+    a.form_kv.cur = 1
+    dispatch(a, knamed_mod(term.KeyUp, false, true, false))
+    testing.expect(!a.tabs[a.cur_tab].preview, "reorder pinned preview tab")
+}
+
+fn test_wi26_noop_edits_do_not_pin_preview() {
+    // destructive file-path edits and form sentinel operations pin only
+    // when they really mutate the draft.
+    a := wi26_body_app("body:\n  file: ./old.bin\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "file body opened as preview")
+    a.body_file.cur = 0
+    dispatch(a, knamed(term.KeyBackspace))
+    a.body_file.cur = len(a.body_file.text)
+    dispatch(a, knamed(term.KeyDelete))
+    dispatch(a, kev("z", true, false, false))
+    testing.expect(a.tabs[a.cur_tab].preview, "no-op path edits do not pin")
+    a.body_file.cur = len(a.body_file.text)
+    dispatch(a, knamed(term.KeyBackspace))
+    testing.expect(!a.tabs[a.cur_tab].preview, "real path deletion pins")
+
+    a2 := wi26_body_app("body:\n  form_data:\n    - name: a\n      value: \"1\"\n")
+    testing.expect(a2.tabs[a2.cur_tab].preview, "form body opened as preview")
+    a2.form_kv.cur = len(a2.form_kv.rows) - 1
+    dispatch(a2, kev("r", true, false, false))
+    dispatch(a2, kev("x", true, false, false))
+    testing.expect(a2.tabs[a2.cur_tab].preview, "sentinel toggle/delete do not pin")
+    a2.form_kv.cur = 0
+    dispatch(a2, kev("r", true, false, false))
+    testing.expect(!a2.tabs[a2.cur_tab].preview, "real form toggle pins")
+}
+
+fn test_part_inspect_restore_clears_stale_modal() {
+    // restore is deterministic: an incoming draft whose inspector was
+    // closed clears an inspector left live by the outgoing editor.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    part_inspect_open(a)
+    dopen := draft_capture(a)
+    a.modals = mkslice(int, 0)
+    dclosed := draft_capture(a)
+    draft_restore(a, dopen)
+    testing.expect_eq(top_modal(a), MPartInsp, "open state restored")
+    draft_restore(a, dclosed)
+    testing.expect_eq(len(a.modals), 0, "closed incoming draft clears stale inspector")
+    testing.expect_streq(a.body_parts[0].name, "p", "incoming part unchanged")
+}
+
+fn test_wi26_view_ops_do_not_pin_preview() {
+    // preview tabs pin on draft mutation only — inspector open/close,
+    // file-path cursor movement, and stat refresh are view operations.
+    a := wi26_body_app("body:\n  multipart:\n    - name: p\n      value: v\n")
+    testing.expect(a.tabs[a.cur_tab].preview, "opened as preview")
+    part_inspect_open(a)
+    testing.expect(a.tabs[a.cur_tab].preview, "opening inspector does not pin")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect(a.tabs[a.cur_tab].preview, "unchanged inspector close does not pin")
+    part_inspect_open(a)
+    a.pi_field = 1
+    feed_text(a, "x")
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect(!a.tabs[a.cur_tab].preview, "edited inspector close pins")
+
+    a2 := wi26_body_app("body:\n  file: ./old.bin\n")
+    testing.expect(a2.tabs[a2.cur_tab].preview, "file body opened as preview")
+    dispatch(a2, knamed(term.KeyLeft))
+    dispatch(a2, knamed(term.KeyRight))
+    dispatch(a2, knamed(term.KeyHome))
+    dispatch(a2, knamed(term.KeyEnd))
+    dispatch(a2, knamed(term.KeyF1 + 4))
+    testing.expect(a2.tabs[a2.cur_tab].preview, "path cursor/stat do not pin")
+    feed_text(a2, "x")
+    testing.expect(!a2.tabs[a2.cur_tab].preview, "path edit pins")
 }

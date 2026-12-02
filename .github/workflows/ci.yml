@@ -34,14 +34,14 @@ jobs:
 
 
       # The TUI compile peaks far above the hosted runner's memory
-      # ceiling (oxidean/oxl#232) — ~38GiB for the package+closure alone
-      # as of WI-0021. Give the build leg the same transient swap
+      # ceiling (oxidean/oxl#232) — ~44.5GiB for the package+closure alone
+      # as of WI-0026. Give the build leg the same transient swap
       # headroom as the test matrix; keep the path distinct from the
       # hosted image's active /swapfile.
       - name: add swap for oxl build memory peak
         run: |
           # ~20GiB of unused SDKs/images stand between the stock disk
-          # and the ~48GiB commit the compile peak now needs. Reclaim
+          # and the ~64GiB commit the compile peak now needs. Reclaim
           # the documented big dirs first so the swapfile can grow.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /usr/share/swift /usr/lib/mono \
@@ -49,7 +49,7 @@ jobs:
           docker image prune -af >/dev/null 2>&1 || true
           cur_kb=$(awk '/^SwapTotal/ {print $2}' /proc/meminfo)
           mem_kb=$(awk '/^MemTotal/ {print $2}' /proc/meminfo)
-          want_kb=$((48 * 1024 * 1024 - mem_kb - cur_kb))
+          want_kb=$((64 * 1024 * 1024 - mem_kb - cur_kb))
           avail_kb=$(df -k --output=avail / | tail -1)
           disk_kb=$((avail_kb - 3 * 1024 * 1024))
           [ "$want_kb" -gt "$disk_kb" ] && want_kb=$disk_kb
@@ -80,8 +80,9 @@ jobs:
   # while the compiler only carries the target package's test variants.
   # The tui closure outgrew the ~40GiB runner commit ceiling (WI-0021
   # added grpc+websocket+stream to it) — `oxl build` alone peaks at
-  # ~38GiB, so a test-file split can't help; the swap steps below
-  # reclaim unused runner images/SDKs and size swap for ~48GiB commit.
+  # ~44.5GiB as of WI-0026, so a test-file split can't help; the swap
+  # steps below reclaim unused runner images/SDKs and size swap for
+  # ~64GiB commit where the runner disk affords it.
   test:
     name: oxl-test-$suite
     if: github.event.action != 'edited'
@@ -139,14 +140,14 @@ jobs:
           # to it fails ETXTBSY, so this one uses a unique path. The
           # tui closure now peaks ~39GiB (WI-0021), past the ~40GiB
           # commit the stock disk affords — reclaim the documented big
-          # SDK/image dirs first so the file can reach ~48GiB total.
+          # SDK/image dirs first so the file can reach ~64GiB total.
           sudo rm -rf /usr/local/lib/android /usr/share/dotnet /opt/ghc \
             /usr/local/.ghcup /usr/share/swift /usr/lib/mono \
             /usr/local/julia* /opt/hostedtoolcache/CodeQL 2>/dev/null || true
           docker image prune -af >/dev/null 2>&1 || true
           cur_kb=$(awk '/^SwapTotal/ {print $2}' /proc/meminfo)
           mem_kb=$(awk '/^MemTotal/ {print $2}' /proc/meminfo)
-          want_kb=$((48 * 1024 * 1024 - mem_kb - cur_kb))
+          want_kb=$((64 * 1024 * 1024 - mem_kb - cur_kb))
           avail_kb=$(df -k --output=avail / | tail -1)
           disk_kb=$((avail_kb - 3 * 1024 * 1024))
           [ "$want_kb" -gt "$disk_kb" ] && want_kb=$disk_kb
