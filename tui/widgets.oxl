@@ -381,6 +381,27 @@ fn (t mut KVTable) move(d: int) {
     }
 }
 
+// move_row swaps the current row with its neighbor — alt+up/down
+// reorder (WI-0026 spec §2.1). The trailing empty sentinel never
+// participates: a sentinel cursor or an empty last row are no-ops.
+fn (t mut KVTable) move_row(d: int) -> bool {
+    if t.is_sentinel() {
+        return false
+    }
+    j := t.cur + d
+    if j < 0 || j >= len(t.rows) {
+        return false
+    }
+    if j == len(t.rows) - 1 && t.rows[j].name == "" && t.rows[j].value == "" {
+        return false
+    }
+    tmp := t.rows[t.cur]
+    t.rows[t.cur] = t.rows[j]
+    t.rows[j] = tmp
+    t.cur = j
+    return true
+}
+
 fn (t mut KVTable) toggle() {
     if t.is_sentinel() {
         return
