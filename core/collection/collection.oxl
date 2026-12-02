@@ -2129,7 +2129,10 @@ fn brace_join(base: str, app: str) -> str {
     for s > 0 && cred_name_char(byteat(base, s - 1)) {
         s = s - 1
     }
-    if s == e || s == 0 || byteat(base, s - 1) != 36 {
+    if s == e || s == 0 || byteat(base, s - 1) != 36 || !cred_name_start(byteat(base, s)) {
+        // no trailing name tail, no '$' before it, or the tail can't
+        // open a bare name ('$1' is literal text, never a reference —
+        // bracing it to '${1}' would resolve a '1' variable on resend).
         return base + app
     }
     // the '$' ahead of the name tail must be a live reference — an
@@ -2347,13 +2350,20 @@ fn pend_name_secret(u: str, i: int, sc: QScan, pn: str, svars: []model.KV) -> bo
 // text compares against its decoded baseline so re-encode case
 // noise ('%3d' → '%3D') never reads as a change.
 fn value_holds_cred(tv: str, svars: []model.KV, d: int) -> bool {
+    if redact_value_sv_d(tv, mkslice(model.KV, 0), false, d + 1) != tv {
+        return true
+    }
+    // the decoded form classifies too — 'token=fixture%26note%2Bname=x'
+    // fails pairtext_ok decoded ('note+name' is not a pair name) yet
+    // the raw encoding is still a credential pair; and 'token%3Dsample'
+    // is only credential-shaped decoded. Either representation decides.
     if find(tv, "%") >= 0 {
         [dv, de] = dec_keep_dollar(tv)
         if de == nil && dv != tv {
             return redact_value_sv_d(dv, mkslice(model.KV, 0), false, d + 1) != dv
         }
     }
-    return redact_value_sv_d(tv, mkslice(model.KV, 0), false, d + 1) != tv
+    return false
 }
 
 // ns_name_refs roots the name-slice refs whose expansions carry more
@@ -3775,13 +3785,12 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             } else {
                 out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, sub, d + 1)
             }
-        } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
-            out = out + substr(u, i, sc.vs) + redact_url_sv_d(substr(u, sc.vs, j), svars, sub, d + 1)
         } else if sc.ne > i {
-            // not URL-shaped itself, but it can still carry a
-            // '?'-tail, secret-named pairs (?next=a@b.com?token=…),
-            // or percent-encoded nested text (?next=a%3Ftoken%3Dsek)
-            // — the decode-aware nested path covers them all.
+            // the joined-value check runs before the URL-shaped
+            // branch — a URL value whose separator prefix completes a
+            // credential pair ('...?to' + 'ken%3Dfixture') emits the
+            // joined redacted form rather than the raw slice while the
+            // separator emitter drops the prefix bytes entirely.
             v := substr(u, sc.vs, j)
             jv := subst_once(v, svars) + pd.pre
             if value_holds_cred(jv, svars, d) && (len(pd.pre) > 0 || (find(jv, "=") >= 0 && pairtext_ok(jv))) {
@@ -3793,7 +3802,13 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
                 // the value alone keep the raw template (the scheme-
                 // less userinfo residual).
                 out = out + substr(u, i, sc.vs) + lit_dollar_esc(redact_nested_value_sv(jv, svars, false, d + 1))
+            } else if urlish(v) {
+                out = out + substr(u, i, sc.vs) + redact_url_sv_d(v, svars, sub, d + 1)
             } else {
+                // not URL-shaped itself, but it can still carry a
+                // '?'-tail, secret-named pairs (?next=a@b.com?token=…),
+                // or percent-encoded nested text (?next=a%3Ftoken%3Dsek)
+                // — the decode-aware nested path covers them all.
                 out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, sub, d + 1)
             }
         } else {

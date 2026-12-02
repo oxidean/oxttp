@@ -2230,3 +2230,41 @@ fn test_marshal_redacted_review_round18() {
     testing.expect(find(red5, "$Atail") < 0, "baretail no extended name: " + red5)
     testing.expect(find(red5, "${S}") < 0, "baretail ref gone: " + red5)
 }
+
+fn test_marshal_redacted_review_round19() {
+    // A bare '$'-led name tail that can't open a reference stays
+    // literal — '$1' is not a variable (names never start with a
+    // digit), so appended expansion text must not brace it.
+    src := "name: N\nurl: https://h/x?view=$1${S}2\nvariable_scope:\n  variables:\n    S: 'tail&token=fixture&ok='\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "digitref fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "digitref redacted marshal")
+    testing.expect(find(red, "view=$1tail&token=***&ok=2") >= 0, "digitref literal kept: " + red)
+    testing.expect(find(red, "${1}") < 0, "digitref no brace: " + red)
+    testing.expect(find(red, "fixture") < 0, "digitref credential gone: " + red)
+
+    // The raw and decoded joined values both classify — a decode that
+    // breaks pairtext shape ('note+name') must not hide that the raw
+    // encoding is still a credential pair.
+    src2 := "name: N\nurl: https://h/x?a=1${S}en=fixture%26note%2Bname=x\nvariable_scope:\n  variables:\n    S: '&next=tok'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "encpair fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "encpair redacted marshal")
+    testing.expect(find(red2, "a=1&next=***") >= 0, "encpair masked emit: " + red2)
+    testing.expect(find(red2, "fixture") < 0, "encpair credential gone: " + red2)
+    testing.expect(find(red2, "${S}") < 0, "encpair ref gone: " + red2)
+
+    // A URL-shaped pair value still takes the joined-credential path
+    // first — 'to' + 'ken%3Dfixture' masks inside the nested URL
+    // instead of emitting the raw slice and losing the prefix.
+    src3 := "name: N\nurl: https://h/x?next=https://inner.test/x?to${S}1\nvariable_scope:\n  variables:\n    S: 'ken%3Dfixture&ok='\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "urljoin fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "urljoin redacted marshal")
+    testing.expect(find(red3, "next=https%3A%2F%2Finner.test%2Fx%3Ftoken%3D%2A%2A%2A&ok=1") >= 0, "urljoin masked emit: " + red3)
+    testing.expect(find(red3, "fixture") < 0, "urljoin credential gone: " + red3)
+    testing.expect(find(red3, "ken%3Dfixture") < 0, "urljoin prefix not copied: " + red3)
+}
