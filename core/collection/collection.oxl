@@ -1998,8 +1998,11 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV, sub: bool) -> QS
 // PairPend is the open pair a template-supplied tail or separator
 // leaves behind: name is the last '&'-segment's name text and eq is
 // true when its '=' already landed — literal text then continues the
-// value; without '=' it continues the name.
-struct PairPend { name: str, eq: bool }
+// value; without '=' it continues the name. For separators, pre is
+// the expansion's bytes before its first '&' (they join the
+// PRECEDING pair's value — credential material when that value is)
+// and tail the text from that '&' onward.
+struct PairPend { name: str, eq: bool, pre: str, tail: str }
 
 // pair_tail_pending reads a template-supplied pair-text tail for the
 // open pair it leaves behind. Empty name/eq when the tail ends on a
@@ -2016,9 +2019,9 @@ fn pair_tail_pending(tail: str) -> PairPend {
     seg := substr(tail, amp + 1, len(tail))
     eq := find(seg, "=")
     if eq >= 0 {
-        return PairPend{name: substr(seg, 0, eq), eq: true}
+        return PairPend{name: substr(seg, 0, eq), eq: true, pre: "", tail: ""}
     }
-    return PairPend{name: seg, eq: false}
+    return PairPend{name: seg, eq: false, pre: "", tail: ""}
 }
 
 // sep_pending derives the open pair a query separator leaves behind:
@@ -2028,13 +2031,38 @@ fn pair_tail_pending(tail: str) -> PairPend {
 // with it — the same boundary a literal '&' supplies.
 fn sep_pending(sep: str, svars: []model.KV) -> PairPend {
     if len(sep) == 0 || byteat(sep, 0) != 36 {
-        return PairPend{name: "", eq: false}
+        return PairPend{name: "", eq: false, pre: "", tail: ""}
     }
     tv := subst_once(sep, svars)
     if tv == sep || find(tv, "&") < 0 {
-        return PairPend{name: "", eq: false}
+        return PairPend{name: "", eq: false, pre: "", tail: ""}
     }
-    return pair_tail_pending(tv)
+    // the expansion's bytes before its first '&' continue the
+    // preceding pair's value — a 'prefix&ok=' separator carries that
+    // value's tail inside the variable's own definition.
+    amp := find(tv, "&")
+    pd := pair_tail_pending(tv)
+    pd.pre = substr(tv, 0, amp)
+    pd.tail = substr(tv, amp, len(tv))
+    return pd
+}
+
+// sep_tail_safe returns a separator expansion's emit-safe form: the
+// text from its first '&' through the pending pair's 'name=' — any
+// post-'=' bytes join a masked value and stay out of history.
+fn sep_tail_safe(pd: PairPend) -> str {
+    i := len(pd.tail) - 1
+    for i >= 0 && byteat(pd.tail, i) != 38 {
+        i = i - 1
+    }
+    if i < 0 {
+        return pd.tail
+    }
+    out := substr(pd.tail, 0, i + 1) + pd.name
+    if pd.eq {
+        out = out + "="
+    }
+    return out
 }
 
 // scope_lookup returns the last variable_scope definition for name,
@@ -2154,6 +2182,36 @@ fn scan_name(u: str, i: int, sc: QScan) -> str {
         return sc.rn
     }
     return substr(u, i, sc.ne)
+}
+
+// scan_pair_secret classifies a scanned pair name for secrecy: sc.rn
+// is already resolved text — a '$$'-collapsed '$K' inside it is a
+// literal the scanner kept, not a live reference — so it
+// percent-decodes only. A raw name slice still resolves refs.
+fn scan_pair_secret(u: str, i: int, sc: QScan, svars: []model.KV) -> bool {
+    if len(sc.rn) > 0 {
+        return secret_var_name_dec(sc.rn)
+    }
+    return pair_name_secret(substr(u, i, sc.ne), svars)
+}
+
+// pend_name_secret classifies a separator-pending pair name joined
+// with this pair's name material: pn and sc.rn are resolved text
+// (percent-decode only — re-substituting would resolve literal '$'
+// bytes the escape produced), while a raw name slice still resolves.
+fn pend_name_secret(u: str, i: int, sc: QScan, pn: str, svars: []model.KV) -> bool {
+    if len(sc.rn) > 0 {
+        return secret_var_name_dec(pn + sc.rn)
+    }
+    return secret_var_name_dec(pn + subst_once(substr(u, i, sc.ne), svars))
+}
+
+// value_holds_cred reports whether substituted value text tv carries
+// credential material the redact side would mask or strip — the same
+// classification, applied where source text hides the structure
+// inside expansions (reference-supplied '=' and pair text).
+fn value_holds_cred(tv: str, svars: []model.KV, d: int) -> bool {
+    return redact_value_sv_d(tv, svars, true, d + 1) != tv
 }
 
 // ns_name_refs roots the name-slice refs whose expansions carry more
@@ -2297,42 +2355,46 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars, true)
         j := sc.pend
+        // psec tracks whether this pair's wire value is credential
+        // material — a following separator whose expansion carries
+        // pre-'&' bytes drops: those bytes joined this value, so the
+        // variable's saved definition would retain part of it.
+        psec := false
         if len(pn) > 0 {
             // a separator template opened this pair mid-expansion: pe
             // means it supplied 'name=' so the literal text is all
             // value; otherwise the literal head extends its name.
-            nmp := pn
             vs := -1
+            nsec := false
             if pe {
                 vs = i
+                nsec = secret_var_name_dec(pn)
             } else if sc.ne >= 0 {
                 // an assignment found at any point joins the pending
                 // name — literal 'lit=' or the pair-start reference
                 // ('${E}' → '=part-'), where vs == i makes the whole
                 // span the value; 'assignment here' is distinct from
                 // 'no assignment' (flag continuation).
-                if len(sc.rn) > 0 {
-                    nmp = pn + sc.rn
-                } else {
-                    nmp = pn + substr(u, i, sc.ne)
-                }
                 vs = sc.vs
+                nsec = pend_name_secret(u, i, sc, pn, svars)
             }
-            if vs >= 0 && pair_name_secret(nmp, svars) {
+            if vs >= 0 && nsec {
                 // the separator's name material ('&token=') is
                 // credential-reachable too — its variable must drop
                 // or a reopened draft resurrects the secret name.
                 ns = ns_refs(ns, substr(u, spend, i), true)
                 ns = ns_refs(ns, substr(u, vs, j), true)
+                psec = true
             } else if vs >= 0 {
                 v := substr(u, vs, j)
+                psec = value_holds_cred(subst_once(v, svars), svars, d)
                 if urlish(v) {
                     ns = url_cred_refs_d(ns, v, svars, d + 1)
                 } else {
                     ns = nested_cred_refs_d(ns, v, svars, d + 1)
                 }
             }
-        } else if sc.ne > i && pair_name_secret(scan_name(u, i, sc), svars) {
+        } else if sc.ne > i && scan_pair_secret(u, i, sc, svars) {
             // a template inside the name slice is rooted only when its
             // expansion supplies delimiter or value bytes ('tok${E}',
             // E: 'en=y') — a pure-name reference ('${QN}' → 'token')
@@ -2340,14 +2402,24 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
             // the name.
             ns = ns_name_refs(ns, substr(u, i, sc.ne), svars)
             ns = ns_refs(ns, substr(u, sc.vs, j), true)
-        } else if sc.ne == i && sc.vs > i {
-            // empty pair name — a leading '=' (literal or
-            // template-resolved, ?${EQ}token=$TOK) — the value is
-            // itself pair-shaped text; root credential positions
-            // inside it rather than skipping classification.
-            ns = nested_cred_refs_d(ns, substr(u, sc.vs, j), svars, d + 1)
+            psec = true
+        } else if sc.ne == i && sc.vs >= i {
+            // empty pair name — a leading '=' (literal or a
+            // pair-start reference supplying '=v'). The value is
+            // itself pair-shaped text; a reference-supplied '='
+            // (sc.vs == i) hides that structure inside the expansion,
+            // so classify the substituted value and root the span's
+            // refs when it holds credential material — the same reach
+            // the redact side walks.
+            psec = value_holds_cred(subst_once(substr(u, sc.vs, j), svars), svars, d)
+            if psec {
+                ns = ns_refs(ns, substr(u, i, j), true)
+            } else {
+                ns = nested_cred_refs_d(ns, substr(u, sc.vs, j), svars, d + 1)
+            }
         } else if sc.ne > i {
             v := substr(u, sc.vs, j)
+            psec = value_holds_cred(subst_once(v, svars), svars, d)
             if urlish(v) {
                 ns = url_cred_refs_d(ns, v, svars, d + 1)
             } else {
@@ -2362,6 +2434,12 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
             }
         }
         pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        if psec && len(pd.pre) > 0 {
+            // this separator's pre-'&' expansion bytes joined the
+            // pair's credential value — the variable's definition
+            // retains part of the secret unless it drops.
+            ns = ns_refs(ns, substr(u, sc.pend, sc.next), true)
+        }
         pn = pd.name
         pe = pd.eq
         spend = sc.pend
@@ -3076,15 +3154,37 @@ fn json_subtree_refs(ns: NameSets, j: ref json.Json) -> NameSets {
 // non-secret string leaves take the row-value walk — a credentialed
 // URL or k=v secret inside "next"/"callback" text is credential
 // material even though the member name is innocent.
+// json_key_dec decodes JSON string escapes in a substituted member
+// name for classification — a scope value can carry '\u0074oken'
+// escapes the sender's JSON parser resolves after substitution.
+// Falls back to the undecoded text when the spelling no longer
+// parses as a string.
+fn json_key_dec(nm: str) -> str {
+    j := json.jparse("\"" + nm + "\"")
+    if j == nil || j.kind != 3 {
+        return nm
+    }
+    return j.s
+}
+
+// json_member_name classifies an object member name as it arrives on
+// the wire: the raw token substitutes first (scope values can carry
+// JSON escapes like '\u0074oken'), then the result decodes so escaped
+// credential names classify. With substitution off the draft key is
+// literal — m.key is already the decoded form, so nothing applies.
+fn json_member_name(key: str, ktok: str, svars: []model.KV, sub: bool) -> str {
+    if !sub || !has_var_ref(key) || len(svars) == 0 {
+        return key
+    }
+    return json_key_dec(subst_once(raw_ref_sentinel(key, ktok), svars))
+}
+
 fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, cur: ref TokCur) -> NameSets {
     if j.kind == 4 {
         m := j.child
         for m != nil {
             ktok := next_tok(cur)
-            nm := m.key
-            if has_var_ref(nm) && len(svars) > 0 {
-                nm = subst_once(raw_ref_sentinel(nm, ktok), svars)
-            }
+            nm := json_member_name(m.key, ktok, svars, true)
             if secret_var_name(nm) {
                 ns = json_subtree_refs(ns, m)
                 json_skip_toks(cur, m)
@@ -3232,10 +3332,7 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: b
         for m != nil {
             ktok := next_tok(cur)
             cur.emap = push(cur.emap, cur.i - 1)
-            nm := m.key
-            if has_var_ref(nm) && sub && len(svars) > 0 {
-                nm = subst_once(raw_ref_sentinel(nm, ktok), svars)
-            }
+            nm := json_member_name(m.key, ktok, svars, sub)
             let val: own json.Json = nil
             if secret_var_name(nm) {
                 if m.kind == 3 {
@@ -3354,14 +3451,28 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
     prev_pend := scan_end
     pn := ""
     pe := false
+    // psec/ppre/ptail carry the previous iteration's state for the
+    // separator emit: psec marks a credential wire value, and when the
+    // separator template's expansion carried pre-'&' bytes those bytes
+    // were part of it — the variable drops, so only the expansion's
+    // safe tail ('&name=' shape) can emit in place of the reference.
+    psec := false
+    ppre := ""
+    ptail := ""
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars, sub)
         j := sc.pend
         mask := false
+        nsec := false
+        vstart := j
         if len(pn) > 0 && pe {
             // the pair's name and '=' live inside the separator —
-            // the literal text is all value continuation.
-            mask = pair_name_secret(pn, svars) && !(sub && all_var_refs(substr(u, i, j)))
+            // the literal text is all value continuation. pn is
+            // already resolved text: '$$'-collapsed '$' bytes inside
+            // it are literals, never re-substituted.
+            nsec = secret_var_name_dec(pn)
+            mask = nsec && !(sub && all_var_refs(substr(u, i, j)))
+            vstart = i
         } else if len(pn) > 0 {
             // the literal head extends the template-supplied name —
             // classify the joined name. Any assignment found counts,
@@ -3369,19 +3480,32 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // 'assignment here' vs 'no assignment' separates a masked
             // value from a flag continuation.
             if sc.ne >= 0 {
-                nmp := pn + substr(u, i, sc.ne)
-                if len(sc.rn) > 0 {
-                    nmp = pn + sc.rn
-                }
-                mask = pair_name_secret(nmp, svars) && !(sub && all_var_refs(substr(u, sc.vs, j)))
+                nsec = pend_name_secret(u, i, sc, pn, svars)
+                mask = nsec && !(sub && all_var_refs(substr(u, sc.vs, j)))
+                vstart = sc.vs
             }
         } else if sc.ne > i {
-            mask = pair_name_secret(scan_name(u, i, sc), svars) && !(sub && all_var_refs(substr(u, sc.vs, j)))
+            nsec = scan_pair_secret(u, i, sc, svars)
+            mask = nsec && !(sub && all_var_refs(substr(u, sc.vs, j)))
+            vstart = sc.vs
+        } else if sc.ne == i && sc.vs >= i {
+            vstart = sc.vs
         }
         if !first {
             // the separator is whatever sits between the pairs — '&'
-            // or a template resolving to '&'s, preserved verbatim.
-            out = out + substr(u, prev_pend, i)
+            // or a template resolving to '&'s, preserved verbatim;
+            // when its variable dropped, the resolved tail it
+            // supplied emits in its place.
+            if psec && len(ppre) > 0 {
+                out = out + ptail
+            } else if len(pn) > 0 && pe && nsec {
+                // the separator supplied '&name=' for a masked pair —
+                // its definition drops, so emit the resolved pair
+                // structure or reopening keeps a dangling reference.
+                out = out + "&" + pn + "="
+            } else {
+                out = out + substr(u, prev_pend, i)
+            }
         }
         first = false
         prev_pend = j
@@ -3402,14 +3526,21 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // nothing to mask.
             out = out + substr(u, i, j)
         } else if mask {
-            out = out + substr(u, i, sc.vs)
-            if sc.veq {
-                // the masked reference supplied '=' and more — emit a
-                // safe '=' so the pair keeps its k=v shape
-                // (?token=***, not the flag ?token***).
-                out = out + "="
+            if len(sc.rn) > 0 {
+                // the name and '=' lived inside the definition the
+                // mask drops — emit the resolved pair structure so
+                // reopening keeps a usable 'name=***' pair.
+                out = out + sc.rn + "=***"
+            } else {
+                out = out + substr(u, i, sc.vs)
+                if sc.veq {
+                    // the masked reference supplied '=' and more —
+                    // emit a safe '=' so the pair keeps its k=v shape
+                    // (?token=***, not the flag ?token***).
+                    out = out + "="
+                }
+                out = out + "***"
             }
-            out = out + "***"
         } else if sc.ne == i && sc.vs >= i {
             // empty pair name — a leading '=' (literal or
             // template-resolved), or a pair-start reference supplying
@@ -3429,8 +3560,11 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             out = out + substr(u, i, j)
         }
         pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        ppre = pd.pre
+        ptail = sep_tail_safe(pd)
         pn = pd.name
         pe = pd.eq
+        psec = nsec || value_holds_cred(subst_once(substr(u, vstart, j), svars), svars, d)
         i = sc.next
     }
     tail_lo := prev_pend
@@ -3823,8 +3957,11 @@ fn encode_mode_sv(r: ref PRequest, redact: bool, esvars: []model.KV) -> [own yam
                     }
                     mp.value = redact_value_sv_sub(mp.value, svars, subbody_on(r))
                     mp.file = redact_value_sv_sub(mp.file, svars, subbody_on(r))
-                    mp.filename = redact_value_sv_sub(mp.filename, svars, subbody_on(r))
-                    mp.content_type = redact_value_sv_sub(mp.content_type, svars, subbody_on(r))
+                    // filename and content_type never substitute at
+                    // send time — '$'-text inside them is literal
+                    // credential material, not a live reference.
+                    mp.filename = redact_value_sv_sub(mp.filename, svars, false)
+                    mp.content_type = redact_value_sv_sub(mp.content_type, svars, false)
                     kept = push(kept, mp)
                 }
                 // same as form_data: an empty list still decodes to

@@ -1635,7 +1635,7 @@ fn test_marshal_redacted_review_round10() {
     testing.expect(e8 == nil, "suboff-json fixture decodes")
     [red8, re8] = marshal_redacted(r8)
     testing.expect(re8 == nil, "suboff-json redacted marshal")
-    testing.expect(find(red8, "***") >= 0, "suboff $-ref secret leaf masked: " + red8)
+    testing.expect(find(red8, "\\\"password\\\":\\\"***\\\"") >= 0, "suboff password is exactly the mask: " + red8)
     testing.expect(find(red8, "$DEMO") < 0, "suboff literal $-text masked: " + red8)
     testing.expect(find(red8, "visible-v") >= 0, "literal member name not resolved: " + red8)
     testing.expect(find(red8, "unrelated-local") >= 0, "suboff var kept: " + red8)
@@ -1913,4 +1913,74 @@ fn test_marshal_redacted_review_round14() {
     testing.expect(find(red1, "\\\"x\\\"") < 0, "align subtree gone: " + red1)
     testing.expect(find(red1, "$ITEM") >= 0, "align ref kept substitutable: " + red1)
     testing.expect(find(red1, "u0024ITEM") < 0, "align ref not literalized: " + red1)
+}
+
+fn test_marshal_redacted_review_round15() {
+    // A separator template's pre-'&' expansion bytes join the
+    // preceding pair's value — 'prefix' is part of token's wire value,
+    // so the variable drops and only the safe tail emits.
+    src1 := "name: N\nurl: https://h/x?token=sample${S}1\nvariable_scope:\n  variables:\n    S: 'prefix&ok='\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "seppre fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "seppre redacted marshal")
+    testing.expect(find(red1, "token=***&ok=1") >= 0, "seppre emits safe tail: " + red1)
+    testing.expect(find(red1, "prefix") < 0, "seppre prefix dropped: " + red1)
+    // the same separator survives when the preceding value is ordinary.
+    src1b := "name: N\nurl: https://h/x?a=x${S}1\nvariable_scope:\n  variables:\n    S: 'prefix&ok='\n"
+    [r1b, e1b] = decode_src(src1b)
+    testing.expect(e1b == nil, "seppre-keep fixture decodes")
+    [red1b, re1b] = marshal_redacted(r1b)
+    testing.expect(re1b == nil, "seppre-keep redacted marshal")
+    testing.expect(find(red1b, "${S}") >= 0, "seppre-keep separator resolves: " + red1b)
+    testing.expect(find(red1b, "prefix&ok=") >= 0, "seppre-keep def survives: " + red1b)
+
+    // A pair-start reference supplying '=' opens pair-shaped value
+    // text — the dependency walk must reach inside the expansion like
+    // the redact side does (?${E}$K with E: '=token=sek').
+    src2 := "name: N\nurl: https://h/x?${E}$K\nvariable_scope:\n  variables:\n    E: '=token=sek-embedded'\n    K: leaktail\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "veq fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "veq redacted marshal")
+    testing.expect(find(red2, "sek-embedded") < 0, "veq ref-supplied pair masked: " + red2)
+    testing.expect(find(red2, "leaktail") < 0, "veq value-tail var dropped: " + red2)
+
+    // A resolved pair name must not substitute again — '$$K' is a
+    // literal '$K', not the K variable's 'token'.
+    src3 := "name: N\nurl: https://h/x?${P}-tail\nvariable_scope:\n  variables:\n    P: '$$K=ordinary'\n    K: token\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "resname fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "resname redacted marshal")
+    testing.expect(find(red3, "-tail") >= 0, "resname literal-dollar name keeps value: " + red3)
+    testing.expect(find(red3, "$$K=ordinary") >= 0, "resname def survives: " + red3)
+
+    // A reference supplying 'name=' loses its definition to the mask —
+    // emit the resolved pair structure so reopening keeps the pair.
+    src4 := "name: N\nurl: https://h/x?${P}-tail\nvariable_scope:\n  variables:\n    P: 'token=sample'\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "refname fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "refname redacted marshal")
+    testing.expect(find(red4, "token=***") >= 0, "refname resolved pair emitted: " + red4)
+    testing.expect(find(red4, "sample") < 0, "refname credential dropped: " + red4)
+
+    // JSON member names classify after raw substitution AND decoding —
+    // a scope value's '\u0074oken' spells 'token' on the wire.
+    src5 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"${FIELD}\":\"sample-value\"}'\nvariable_scope:\n  variables:\n    FIELD: '\\u0074oken'\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "jsonkey fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "jsonkey redacted marshal")
+    testing.expect(find(red5, "sample-value") < 0, "jsonkey escaped member masked: " + red5)
+
+    // Multipart filename/content_type never substitute — literal
+    // '$'-text there is credential material, not a live reference.
+    src6 := "name: N\nurl: https://h/x\nbody:\n  multipart:\n    - name: file\n      file: './x.bin'\n      filename: 'token=$hunter2'\n      content_type: 'text/plain'\n"
+    [r6, e6] = decode_src(src6)
+    testing.expect(e6 == nil, "multipart fixture decodes")
+    [red6, re6] = marshal_redacted(r6)
+    testing.expect(re6 == nil, "multipart redacted marshal")
+    testing.expect(find(red6, "hunter2") < 0, "multipart literal $-secret masked: " + red6)
 }
