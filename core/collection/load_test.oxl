@@ -1488,7 +1488,10 @@ fn test_marshal_redacted_wi28_fragments_names_and_mixed_templates() {
     testing.expect(find(redm, "Bearer $A") < 0, "mixed header row dropped: " + redm)
     testing.expect(find(redm, "value: $K") >= 0, "pure header template kept: " + redm)
 
-    // A5: the deeper bounded substitution pass resolves a ten-link chain.
+    // A5: send-time substitution is a single pass against the ordered
+    // scope — a forward ref resolves one level (the wire's own
+    // semantics), and an ordered backward alias resolves through
+    // scope_prepared like scoped_env's capture.
     vars := mkslice(model.KV, 0)
     vars = push(vars, model.KV{name: "A", value: "$B", enabled: true})
     vars = push(vars, model.KV{name: "B", value: "$C", enabled: true})
@@ -1500,7 +1503,12 @@ fn test_marshal_redacted_wi28_fragments_names_and_mixed_templates() {
     vars = push(vars, model.KV{name: "H", value: "$I", enabled: true})
     vars = push(vars, model.KV{name: "I", value: "$J", enabled: true})
     vars = push(vars, model.KV{name: "J", value: "done", enabled: true})
-    testing.expect_streq(subst_iter("$A", vars), "done", "ten-deep chain resolves")
+    testing.expect_streq(subst_once("$A", scope_prepared(vars)), "$B", "forward ref resolves one pass")
+    bk := mkslice(model.KV, 0)
+    bk = push(bk, model.KV{name: "J", value: "done", enabled: true})
+    bk = push(bk, model.KV{name: "I", value: "$J", enabled: true})
+    bk = push(bk, model.KV{name: "H", value: "$I", enabled: true})
+    testing.expect_streq(subst_once("$H", scope_prepared(bk)), "done", "ordered alias resolves")
 }
 
 fn test_marshal_redacted_wi28_structured_json() {
@@ -1622,7 +1630,7 @@ fn test_marshal_redacted_review_round10() {
     // credential material under secret names (masks, never kept as a
     // template), member names classify literally, and the dep walk
     // skips the payload entirely.
-    src8 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"password\": \"$DEMO\",\"${KN}\":\"visible-v\"}'\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n    KN: token\n"
+    src8 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"password\": \"***\",\"${KN}\":\"visible-v\"}'\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n    KN: token\n"
     [r8, e8] = decode_src(src8)
     testing.expect(e8 == nil, "suboff-json fixture decodes")
     [red8, re8] = marshal_redacted(r8)
@@ -1683,10 +1691,10 @@ fn test_marshal_redacted_review_round11() {
     testing.expect(find(red1b, "${AT}") < 0, "delimiter-only ref text gone: " + red1b)
 
     // R2: a self-referential scope value can't amplify a redaction
-    // pass into megabytes — subst_iter returns its last bounded form.
+    // pass into megabytes — a single send-parity pass never iterates.
     vars2 := mkslice(model.KV, 0)
     vars2 = push(vars2, model.KV{name: "X", value: "$X$X", enabled: true})
-    bounded := subst_iter("$X", vars2)
+    bounded := subst_once("$X", scope_prepared(vars2))
     testing.expect(len(bounded) <= 262144, "self-ref expansion bounded")
 
     // R3: the dep walk opens pair text at the same point the mask side
@@ -1728,4 +1736,110 @@ fn test_marshal_redacted_review_round11() {
     [red5b, re5b] = marshal_redacted(r5b)
     testing.expect(re5b == nil, "subon-form redacted marshal")
     testing.expect(find(red5b, "token=$DEMO") >= 0, "subon form ref kept: " + red5b)
+}
+
+fn test_marshal_redacted_review_round12() {
+    // R1: a '://' inside a braced reference name is reference text —
+    // the real scheme marker lands after the closing brace, so the
+    // resolved-scheme URL's userinfo still strips.
+    src1 := "name: N\nurl: ${SC://HEME}://u:sample@h.test/x\nvariable_scope:\n  variables:\n    'SC://HEME': https\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "ref-scheme fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "ref-scheme redacted marshal")
+    testing.expect(find(red1, "u:sample") < 0, "ref-scheme userinfo dropped: " + red1)
+    testing.expect(find(red1, "${SC://HEME}://h.test") >= 0, "ref-scheme URL kept: " + red1)
+
+    // R2: masking a reference that supplied '=' plus value bytes
+    // re-emits a safe '=' — '?token${E}tail' stays a pair, not a flag.
+    src2 := "name: N\nurl: https://h/x?token${E}tail&ok=1\nvariable_scope:\n  variables:\n    E: '=part-'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "veq fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "veq redacted marshal")
+    testing.expect(find(red2, "token=***") >= 0, "veq pair keeps '=': " + red2)
+    testing.expect(find(red2, "token***") < 0, "veq no flag shape: " + red2)
+
+    // R3: an assignment a pending pair finds at its own start — the
+    // separator's 'name' joins a reference-supplied '=' and the whole
+    // credential value drops with the definitions.
+    src3 := "name: N\nurl: https://h/x?q=1${P}${E}tail\nvariable_scope:\n  variables:\n    P: '&token'\n    E: '=part-'\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "pend-eq fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "pend-eq redacted marshal")
+    testing.expect(find(red3, "part-tail") < 0, "pend-eq value gone: " + red3)
+    testing.expect(find(red3, "${P}=***") >= 0, "pend-eq masked shape: " + red3)
+    testing.expect(find(red3, "&token") < 0, "pend-eq sep def dropped: " + red3)
+    testing.expect(find(red3, "'=part-'") < 0, "pend-eq eq def dropped: " + red3)
+
+    // R4: a 'name='-carrying expansion classifies by its resolved name —
+    // '${P}' → 'q=token' names 'q' (kept whole), while 'token=sek'
+    // names 'token' (masked, definition dropped for the value bytes).
+    src4 := "name: N\nurl: https://h/x?${P}-tail&ok=1\nvariable_scope:\n  variables:\n    P: 'q=token'\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "rname fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "rname redacted marshal")
+    testing.expect(find(red4, "${P}-tail") >= 0, "rname innocent pair kept: " + red4)
+    testing.expect(find(red4, "q=token") >= 0, "rname def kept: " + red4)
+    src4b := "name: N\nurl: https://h/x?${P2}-t&ok=1\nvariable_scope:\n  variables:\n    P2: 'token=sek'\n"
+    [r4b, e4b] = decode_src(src4b)
+    testing.expect(e4b == nil, "rname-secret fixture decodes")
+    [red4b, re4b] = marshal_redacted(r4b)
+    testing.expect(re4b == nil, "rname-secret redacted marshal")
+    testing.expect(find(red4b, "sek") < 0, "rname-secret value gone: " + red4b)
+    testing.expect(find(red4b, "'token=sek'") < 0, "rname-secret def dropped: " + red4b)
+
+    // R5: a send-time row name substitutes once — N: '$$K' captures
+    // the literal '$K', so the param stays an ordinary row instead of
+    // resolving a second time into a credential name.
+    src5 := "name: N\nurl: https://h/x\nparams:\n  - name: $N\n    value: ordinary\nvariable_scope:\n  variables:\n    N: '$$K'\n    K: X-Api-Key\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "esc-name fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "esc-name redacted marshal")
+    testing.expect(find(red5, "name: $N") >= 0, "esc-name row kept: " + red5)
+    testing.expect(find(red5, "value: ordinary") >= 0, "esc-name value kept: " + red5)
+
+    // R6: a reference supplying only a query name keeps its definition —
+    // reopening '?${QN}=***' can still resolve 'token'.
+    src6 := "name: N\nurl: https://h/x?${QN}=sample\nvariable_scope:\n  variables:\n    QN: token\n"
+    [r6, e6] = decode_src(src6)
+    testing.expect(e6 == nil, "nameonly fixture decodes")
+    [red6, re6] = marshal_redacted(r6)
+    testing.expect(re6 == nil, "nameonly redacted marshal")
+    testing.expect(find(red6, "${QN}=***") >= 0, "nameonly masked pair: " + red6)
+    testing.expect(find(red6, "QN: token") >= 0, "nameonly def kept: " + red6)
+
+    // R7: a JSON-escaped dollar stays literal across a reopen —
+    // 'ITEM' is emitted '\u0024', while an original DEL byte stays a
+    // DEL rather than converting to '$'.
+    src7 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"label\":\"\\u0024ITEM\"}'\nvariable_scope:\n  variables:\n    ITEM: blue\n"
+    [r7, e7] = decode_src(src7)
+    testing.expect(e7 == nil, "uesc fixture decodes")
+    [red7, re7] = marshal_redacted(r7)
+    testing.expect(re7 == nil, "uesc redacted marshal")
+    testing.expect(find(red7, "\\u0024ITEM") >= 0, "uesc escape spelling kept: " + red7)
+    testing.expect(find(red7, "$ITEM") < 0, "uesc no plain dollar: " + red7)
+    testing.expect(find(red7, "ITEM: blue") >= 0, "uesc def kept for reopen: " + red7)
+    src7b := "name: N\nurl: https://h/x\nbody:\n  content: '{\"label\":\"\\u007f\"}'\n"
+    [r7b, e7b] = decode_src(src7b)
+    testing.expect(e7b == nil, "del fixture decodes")
+    [red7b, re7b] = marshal_redacted(r7b)
+    testing.expect(re7b == nil, "del redacted marshal")
+    testing.expect(find(red7b, "$") < 0, "del not converted to dollar: " + red7b)
+
+    // R8: scoped_env snapshots session vars — in-place edits to the
+    // live session layer can't rewrite the send-time set.
+    es8 := new(env.EnvSet)
+    l8 := env.EnvLayer{name: "s", source: "session", vars: nil}
+    l8.vars = push(l8.vars, model.KV{name: "QN", value: "token", enabled: true})
+    es8.layers = push(es8.layers, l8)
+    [r8, e8] = decode_src("name: N\nurl: https://h/x?${QN}=sample\nvariable_scope:\n  variables:\n    OTHER: ok\n")
+    testing.expect(e8 == nil, "sess fixture decodes")
+    se8 := scoped_env(r8, es8)
+    es8.layers[0].vars[0].value = "view"
+    last8 := len(se8.layers) - 1
+    testing.expect_streq(se8.layers[last8].vars[0].value, "token", "session edit can't rewrite capture")
 }
