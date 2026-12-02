@@ -1656,3 +1656,75 @@ fn test_marshal_redacted_review_round10() {
     u9b := redact_url_sv_d("http://h/x?token=sekrit-tail", svars9, true, 17)
     testing.expect_streq(u9b, "***", "depth-capped redact emits mask")
 }
+
+fn test_marshal_redacted_review_round11() {
+    // R1: a userinfo delimiter reference that also supplies the
+    // destination host keeps its template text — the stored URL still
+    // names the destination while the literal userinfo drops and the
+    // reference's definition roots out through the cred walk.
+    src1 := "name: N\nurl: https://user:example${DEST}/x\nvariable_scope:\n  variables:\n    DEST: '@api.test'\n    OTHER: ok\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "host-tpl fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "host-tpl redacted marshal")
+    testing.expect(find(red1, "user:example") < 0, "host-tpl userinfo dropped: " + red1)
+    testing.expect(find(red1, "https://${DEST}/x") >= 0, "host-supplying ref kept: " + red1)
+    testing.expect(find(red1, "@api.test") < 0, "host-tpl ref def rooted: " + red1)
+    testing.expect(find(red1, "OTHER: ok") >= 0, "unrelated var kept: " + red1)
+    // a delimiter-only reference keeps the old behavior — the literal
+    // host after it stands alone.
+    src1b := "name: N\nurl: https://user:${AT}api.test/x\nvariable_scope:\n  variables:\n    AT: '@'\n"
+    [r1b, e1b] = decode_src(src1b)
+    testing.expect(e1b == nil, "at-only fixture decodes")
+    [red1b, re1b] = marshal_redacted(r1b)
+    testing.expect(re1b == nil, "at-only redacted marshal")
+    testing.expect(find(red1b, "https://api.test/x") >= 0, "delimiter-only ref drops: " + red1b)
+    testing.expect(find(red1b, "${AT}") < 0, "delimiter-only ref text gone: " + red1b)
+
+    // R2: a self-referential scope value can't amplify a redaction
+    // pass into megabytes — subst_iter returns its last bounded form.
+    vars2 := mkslice(model.KV, 0)
+    vars2 = push(vars2, model.KV{name: "X", value: "$X$X", enabled: true})
+    bounded := subst_iter("$X", vars2)
+    testing.expect(len(bounded) <= 262144, "self-ref expansion bounded")
+
+    // R3: the dep walk opens pair text at the same point the mask side
+    // does — a template-supplied '?' opener ('${Q}' → '?token=')
+    // classifies the following literal ref as the pair's value, so K's
+    // definition drops instead of surviving as a flag-named variable.
+    src3 := "name: N\nurl: https://h/x\nheaders:\n  - name: X-Note\n    value: see ${Q}$K\nvariable_scope:\n  variables:\n    Q: '?token='\n    K: dep-secret\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "qopen fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "qopen redacted marshal")
+    testing.expect(find(red3, "dep-secret") < 0, "qopen ref dep-rooted: " + red3)
+    testing.expect(find(red3, "${Q}$K") >= 0, "qopen refs kept: " + red3)
+
+    // R4: substitute_body_variables off — '${...}' is literal text, so
+    // structural bytes inside it still delimit pairs; a literal
+    // 'token=' inside the braces masks like any literal secret pair.
+    src4 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"callback\": \"https://api.test/x?q=${label&token=sample-value}\"}'\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "suboff-delim fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "suboff-delim redacted marshal")
+    testing.expect(find(red4, "sample-value") < 0, "suboff literal inner pair masked: " + red4)
+    testing.expect(find(red4, "token=***") >= 0, "suboff inner pair shape: " + red4)
+
+    // R5: retained form/multipart values follow the same substitution
+    // mode — with it off a literal '$'-value masks rather than keeping
+    // a template; with it on the same value stays a live reference.
+    src5 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  form_data:\n    - name: callback\n      value: https://api.test/x?token=$DEMO\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "suboff-form fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "suboff-form redacted marshal")
+    testing.expect(find(red5, "$DEMO") < 0, "suboff form literal masked: " + red5)
+    testing.expect(find(red5, "token=***") >= 0, "suboff form pair masked: " + red5)
+    src5b := "name: N\nurl: https://h/x\nbody:\n  form_data:\n    - name: callback\n      value: https://api.test/x?token=$DEMO\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n"
+    [r5b, e5b] = decode_src(src5b)
+    testing.expect(e5b == nil, "subon-form fixture decodes")
+    [red5b, re5b] = marshal_redacted(r5b)
+    testing.expect(re5b == nil, "subon-form redacted marshal")
+    testing.expect(find(red5b, "token=$DEMO") >= 0, "subon form ref kept: " + red5b)
+}

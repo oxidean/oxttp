@@ -1394,8 +1394,11 @@ fn cred_header(n: str) -> bool {
 // start for scheme-less drafts — the span ends at the first
 // path/query/fragment delimiter); ustart/uend bound the userinfo
 // (everything through the last @ or %40), utok is that delimiter's
-// byte length, -1 uend when the authority carries none.
-struct UrlSpan { astart: int, aend: int, ustart: int, uend: int, utok: int }
+// byte length, -1 uend when the authority carries none. uts is the
+// start of a delimiter-supplying reference whose resolved text also
+// carries host bytes ('${DEST}' → '@h') — -1 when the delimiter is
+// literal or the reference contributes only the '@'.
+struct UrlSpan { astart: int, aend: int, ustart: int, uend: int, utok: int, uts: int }
 
 // scheme_marker returns the index just past "://" when it introduces a
 // real scheme — an alpha lead followed by scheme chars only — else -1.
@@ -1467,8 +1470,40 @@ fn tpl_userinfo_at(tv: str) -> bool {
     return true
 }
 
-fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
-    sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1, utok: 1}
+// tpl_userinfo_host reports whether a resolved template value carries
+// destination-host bytes after its last userinfo delimiter —
+// '${DEST}' → '@h' keeps the destination inside the reference, so
+// stripping must keep the reference text or the stored URL loses the
+// host. Consulted only when tpl_userinfo_at already holds.
+fn tpl_userinfo_host(tv: str) -> bool {
+    at := -1
+    tok := 0
+    i := 0
+    for i < len(tv) {
+        c := byteat(tv, i)
+        if c == 64 {
+            at = i
+            tok = 1
+        } else if c == 37 && i + 2 < len(tv) && byteat(tv, i + 1) == 52 && byteat(tv, i + 2) == 48 {
+            at = i
+            tok = 3
+            i = i + 2
+        }
+        i = i + 1
+    }
+    if at < 0 {
+        return false
+    }
+    j := at + tok
+    if j >= len(tv) {
+        return false
+    }
+    c2 := byteat(tv, j)
+    return c2 != 47 && c2 != 63 && c2 != 35
+}
+
+fn url_spans(u: str, svars: []model.KV, sub: bool) -> UrlSpan {
+    sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1, utok: 1, uts: -1}
     sm := scheme_marker(u)
     if sm >= 0 {
         sp.astart = sm
@@ -1477,7 +1512,7 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
     }
     end := sp.astart
     for end < len(u) {
-        ni := tpl_skip(u, end)
+        ni := tpl_skip(u, end, sub)
         if ni != end {
             end = ni
             continue
@@ -1491,19 +1526,26 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
     sp.aend = end
     last_at := -1
     last_tok := 1
+    last_ts := -1
     i := sp.astart
     for i < sp.aend {
-        ni := tpl_skip(u, i)
+        ni := tpl_skip(u, i, sub)
         if ni != i {
             // a ${...} reference can itself supply the userinfo
             // delimiter ('${AT}' → '@' or '%40') — the span end
             // stands in for the in-template boundary so the refs
-            // inside still root as credential material.
+            // inside still root as credential material. When the
+            // expansion also carries host bytes ('${DEST}' → '@h')
+            // the reference start is kept so stripping can retain it.
             tsrc := substr(u, i, ni)
             tv := subst_iter(tsrc, svars)
             if tv != tsrc && tpl_userinfo_at(tv) {
                 last_at = ni
                 last_tok = 0
+                last_ts = -1
+                if tpl_userinfo_host(tv) {
+                    last_ts = i
+                }
             }
             i = ni
             continue
@@ -1520,6 +1562,10 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
             if tv != tsrc && tpl_userinfo_at(tv) {
                 last_at = j
                 last_tok = 0
+                last_ts = -1
+                if tpl_userinfo_host(tv) {
+                    last_ts = i
+                }
             }
             i = j
             continue
@@ -1527,11 +1573,13 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
         if c == 64 {
             last_at = i
             last_tok = 1
+            last_ts = -1
         } else if c == 37 && i + 2 < sp.aend && byteat(u, i + 1) == 52 && byteat(u, i + 2) == 48 {
             // %40 — a percent-encoded '@'; servers that decode the
             // authority treat it as the userinfo delimiter.
             last_at = i
             last_tok = 3
+            last_ts = -1
         }
         i = i + 1
     }
@@ -1539,6 +1587,7 @@ fn url_spans(u: str, svars: []model.KV) -> UrlSpan {
         sp.ustart = sp.astart
         sp.uend = last_at
         sp.utok = last_tok
+        sp.uts = last_ts
     }
     return sp
 }
@@ -1555,7 +1604,7 @@ fn ui_pure(ui: str) -> bool {
         // a ':' inside ${...} belongs to the reference name — only a
         // bare colon splits segments.
         if k < len(ui) && byteat(ui, k) == 36 {
-            nk := tpl_skip(ui, k)
+            nk := tpl_skip(ui, k, true)
             if nk != k {
                 part = part + substr(ui, k, nk)
                 k = nk
@@ -1581,7 +1630,7 @@ fn ui_pure(ui: str) -> bool {
 // reopen-as-draft still resolves; URLs without userinfo pass through
 // unchanged.
 fn strip_url_userinfo(u: str, svars: []model.KV, sub: bool) -> str {
-    sp := url_spans(u, svars)
+    sp := url_spans(u, svars, sub)
     if sp.uend < 0 {
         return u
     }
@@ -1590,6 +1639,12 @@ fn strip_url_userinfo(u: str, svars: []model.KV, sub: bool) -> str {
     // with substitution off '$'-text is literal credential material.
     if sub && ui_pure(ui) {
         return u
+    }
+    if sp.uts >= 0 {
+        // the delimiter reference also carries the destination host —
+        // keep its template text so the stored URL still names it;
+        // the reference's own definition drops through the cred walk.
+        return substr(u, 0, sp.ustart) + substr(u, sp.uts, len(u))
     }
     return substr(u, 0, sp.ustart) + substr(u, sp.uend + sp.utok, len(u))
 }
@@ -1611,8 +1666,10 @@ struct QRegion { qs: int, qe: int, fs: int, fo: int, ps: int }
 // escape pair) opening at i, or i when none does — '&', '=' and '#'
 // inside reference text are not structural. '$$' collapses to a
 // literal dollar at substitution, so the '{' after it opens nothing.
-fn tpl_skip(u: str, i: int) -> int {
-    if i + 1 >= len(u) {
+// With substitution off (sub false) '$'-text is literal input: the
+// reference span does not exist and every byte stays structural.
+fn tpl_skip(u: str, i: int, sub: bool) -> int {
+    if !sub || i + 1 >= len(u) {
         return i
     }
     c := byteat(u, i)
@@ -1641,14 +1698,14 @@ fn tpl_skip(u: str, i: int) -> int {
 // variable_scope value contains '?' supplies the delimiter itself
 // (h/x${SEP}token=demo with SEP='?') — the region then opens just
 // past the reference; unresolved or env-only templates leave qs < 0.
-fn query_region(u: str, svars: []model.KV) -> QRegion {
+fn query_region(u: str, svars: []model.KV, sub: bool) -> QRegion {
     qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1, ps: -1}
     qi := -1
     pi := -1
     hi := -1
     i := 0
     for i < len(u) {
-        ni := tpl_skip(u, i)
+        ni := tpl_skip(u, i, sub)
         if ni != i {
             // ${...} span ($$ collapses to a literal dollar and can
             // never carry '?'): resolve through variable_scope — a
@@ -1787,11 +1844,11 @@ struct QScan { pend: int, ne: int, vs: int, next: int }
 // or a reference resolving to '='s — splits name from value; '='
 // inside braces belongs to the variable name (?x=${A=B}), not the
 // split, and '$$' collapses to a literal dollar at substitution.
-fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV) -> QScan {
+fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV, sub: bool) -> QScan {
     sc := QScan{pend: end, ne: -1, vs: -1, next: end}
     j := i
     for j < end {
-        ni := tpl_skip(u, j)
+        ni := tpl_skip(u, j, sub)
         if ni != j {
             tsrc := substr(u, j, ni)
             tv := subst_iter(tsrc, svars)
@@ -1938,6 +1995,13 @@ fn subst_iter(s: str, vars: []model.KV) -> str {
         if ne != nil || nxt == out {
             return out
         }
+        if len(nxt) > 262144 {
+            // self-referential scope values multiply their own refs
+            // each pass — a cycle must not amplify one entry into
+            // megabytes of history text; the last bounded form still
+            // resolves for classification.
+            return out
+        }
         out = nxt
         i = i + 1
     }
@@ -2030,7 +2094,10 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         // '?next=' chain hide definitions from the drop set.
         return ns_refs(ns, u, true)
     }
-    sp := url_spans(u, svars)
+    // the dep walk scans template-aware: every walked field either
+    // substitutes unconditionally (URL, headers, params, scope) or is
+    // reached only when substitute_body_variables is on.
+    sp := url_spans(u, svars, true)
     if sp.uend > sp.ustart {
         ns = ns_refs(ns, substr(u, sp.ustart, sp.uend), true)
     }
@@ -2049,7 +2116,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         }
         i = i + 1
     }
-    qr := query_region(u, svars)
+    qr := query_region(u, svars, true)
     if qr.qs < 0 {
         // No query — the fragment still carries credential pair text
         // for implicit-flow callback URLs (#access_token=…); walk it
@@ -2068,7 +2135,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
     pn := ""
     pe := false
     for i < scan_end {
-        sc := query_pair_scan(u, i, scan_end, svars)
+        sc := query_pair_scan(u, i, scan_end, svars, true)
         j := sc.pend
         if len(pn) > 0 {
             // a separator template opened this pair mid-expansion: pe
@@ -2309,11 +2376,11 @@ fn pairtext_ok(s: str) -> bool {
 //       masks. The '?' position comes from query_region so '?'
 //       inside ${...} reference text or '#' fragment text can
 //       never split the value wrongly.
-fn value_url_kind(s: str, svars: []model.KV) -> int {
+fn value_url_kind(s: str, svars: []model.KV, sub: bool) -> int {
     if urlish(s) {
         return 1
     }
-    qr := query_region(s, svars)
+    qr := query_region(s, svars, sub)
     if qr.qs < 0 {
         return 0
     }
@@ -2373,7 +2440,7 @@ fn redact_free_prefix_d(p: str, svars: []model.KV, sub: bool, d: int) -> str {
         }
         return out
     }
-    sp := url_spans(p, svars)
+    sp := url_spans(p, svars, sub)
     if sp.uend >= 0 {
         ui := substr(p, sp.ustart, sp.uend)
         // colon marks password shape; the strip then wants the same
@@ -2420,11 +2487,11 @@ fn redact_value_sv_d(s: str, svars: []model.KV, sub: bool, d: int) -> str {
         // name or template resolves through variable_scope.
         svars = mkslice(model.KV, 0)
     }
-    kind := value_url_kind(s, svars)
+    kind := value_url_kind(s, svars, sub)
     if kind == 1 {
         return redact_url_sv_d(s, svars, sub, d + 1)
     }
-    qr := query_region(s, svars)
+    qr := query_region(s, svars, sub)
     if kind == 2 {
         tail := redact_url_sv_d("?" + substr(s, qr.ps, qr.qe), svars, sub, d + 1)
         suffix := substr(s, qr.qe, len(s))
@@ -2485,7 +2552,7 @@ fn free_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets
         k = k + 1
     }
     if clean {
-        sp := url_spans(s, svars)
+        sp := url_spans(s, svars, true)
         if sp.uend > sp.ustart {
             ns = ns_refs(ns, substr(s, sp.ustart, sp.uend), true)
         }
@@ -2522,14 +2589,23 @@ fn row_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets 
     if len(s) == 0 {
         return ns
     }
-    kind := value_url_kind(s, svars)
+    kind := value_url_kind(s, svars, true)
     if kind == 1 {
         return url_cred_refs_d(ns, s, svars, d + 1)
     }
-    qr := query_region(s, svars)
+    qr := query_region(s, svars, true)
     if kind == 2 {
-        ns = free_cred_refs_d(ns, substr(s, 0, qr.qs), svars, d + 1)
-        ns = url_cred_refs_d(ns, "?"+substr(s, qr.qs + 1, qr.qe), svars, d + 1)
+        // pair text starts at qr.ps — for a template-supplied opener
+        // the reference itself belongs to the first pair's name text
+        // ('${Q}' → '?token=' classifies the following literal like a
+        // literal delimiter), so the walk must start where the redact
+        // side starts or refs after it misclassify as flags.
+        ds := qr.qs
+        if qr.ps < ds {
+            ds = qr.ps
+        }
+        ns = free_cred_refs_d(ns, substr(s, 0, ds), svars, d + 1)
+        ns = url_cred_refs_d(ns, "?"+substr(s, qr.ps, qr.qe), svars, d + 1)
         // pair-shaped fragment text past the query end is credential
         // material too — the redact side masks it the same way.
         return frag_cred_refs_d(ns, s, svars, qr, d)
@@ -2745,7 +2821,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         svars = mkslice(model.KV, 0)
     }
     u = strip_url_userinfo(u, svars, sub)
-    qr := query_region(u, svars)
+    qr := query_region(u, svars, sub)
     if qr.qs < 0 {
         // No query — the fragment still carries credential pair text
         // for implicit-flow callback URLs (#access_token=…). fs is the
@@ -2775,7 +2851,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
     pn := ""
     pe := false
     for i < scan_end {
-        sc := query_pair_scan(u, i, scan_end, svars)
+        sc := query_pair_scan(u, i, scan_end, svars, sub)
         j := sc.pend
         mask := false
         if len(pn) > 0 && pe {
@@ -3193,7 +3269,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     if secret_var_name(fnm) && !(sub_on && all_var_refs(kv.value)) {
                         continue
                     }
-                    kv.value = redact_value_sv(kv.value, svars)
+                    kv.value = redact_value_sv_sub(kv.value, svars, sub_on)
                     kept = push(kept, kv)
                 }
                 if len(kept) > 0 {
@@ -3213,10 +3289,10 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     if secret_var_name(mp.name) && !(subbody_on(r) && template_or_empty(mp.value) && template_or_empty(mp.file)) {
                         continue
                     }
-                    mp.value = redact_value_sv(mp.value, svars)
-                    mp.file = redact_value_sv(mp.file, svars)
-                    mp.filename = redact_value_sv(mp.filename, svars)
-                    mp.content_type = redact_value_sv(mp.content_type, svars)
+                    mp.value = redact_value_sv_sub(mp.value, svars, subbody_on(r))
+                    mp.file = redact_value_sv_sub(mp.file, svars, subbody_on(r))
+                    mp.filename = redact_value_sv_sub(mp.filename, svars, subbody_on(r))
+                    mp.content_type = redact_value_sv_sub(mp.content_type, svars, subbody_on(r))
                     kept = push(kept, mp)
                 }
                 if len(kept) > 0 {
