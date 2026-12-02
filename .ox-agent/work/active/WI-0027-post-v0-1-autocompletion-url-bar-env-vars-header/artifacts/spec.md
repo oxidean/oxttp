@@ -190,3 +190,8 @@ commits/PRs.
   this WI keeps the pre-existing URL-bar-only env completion surface and
   defers broader value/auth/body completion to a follow-up rather than
   silently claiming full upstream parity.
+- Behavior note vs the pre-refactor env popup: `sug_dispatch` only owns
+  the four grammar keys as plain presses — ctrl/alt chords now fall
+  through to widget/modal bindings while a session is live (ctrl+enter
+  can send without accepting a suggestion). Deliberate improvement, not
+  a byte-identical guarantee for chorded input.

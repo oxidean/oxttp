@@ -14,8 +14,9 @@ package main
 //                  case-insensitive subsequence filter; MaxVisible 8
 //   SugPHeader   — common + in-table header names, Headers KV name
 //                  cell only; prefix match; MaxVisible 8
-//   SugPFilePath — os.ls directory entries (<=512), on proto KV
-//                  cells and the save modals' path fields;
+//   SugPFilePath — os.ls directory entries (<=512), on gRPC
+//                  proto_files/import_paths KV cells only (save
+//                  modals stay unmounted — sug_providers_for);
 //                  MaxVisible 8
 
 import "std/os"
@@ -863,7 +864,10 @@ fn sug_name_safe(n: str) -> bool {
 // entry so per-frame refreshes never re-stat. Names with control bytes
 // are dropped (sug_name_safe). Missing/unreadable dirs yield an empty
 // slice (rt_lsdir has no error channel — verified spike: empty on
-// error, same as an empty dir).
+// error, same as an empty dir). Listing runs synchronously on the UI
+// thread: a slow mount stalls the TUI on the keystroke that first
+// opens a directory — accepted tradeoff; per-dir results cache on
+// the session so only the first open pays it.
 fn sug_ls(dir: str) -> []SugLsEnt {
     names := sug_cap_entries(os.ls(dir))
     out := mkslice(SugLsEnt, 0)
@@ -896,6 +900,10 @@ fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
     if f.ok && f.field == SugFKv && (f.aux == 4 || f.aux == 5) && len(dir) > 0 && byteat(dir, 0) != 47 && len(a.coll_dir) > 0 {
         list_dir = a.coll_dir + "/" + dir
     }
+    // '\' anchors are a Windows affordance — normalize the filesystem
+    // path so POSIX lists the same tree ('sub\foo' reads 'sub/'). The
+    // typed separator stays verbatim; only the read side translates.
+    list_dir = str_replace(list_dir, "\\", "/")
     ents := a.sug.lst_ents
     if a.sug.lst_dir != list_dir {
         ents = sug_ls(list_dir)

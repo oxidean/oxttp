@@ -748,3 +748,24 @@ fn test_sug_empty_segments_and_env_ownership() {
     sug_consider(a, true)
     testing.expect(!a.sug.on, "dollar token blocks url completion even without env candidates")
 }
+
+fn test_sug_filepath_backslash_lists_posix() {
+    // '\' anchors list the same directory on POSIX — the filesystem
+    // path normalizes while the field text keeps the typed separator.
+    os.remove_all(SUG_DIR)
+    sug_mkdir()
+    a := new_app()
+    a.coll_dir = SUG_DIR
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    text := "sub\\c"
+    a.proto_files.edit = new_line_edit(text)
+    an := sug_anchor_filepath(a, text, len(text))
+    testing.expect(an.ok, "backslash anchor opens")
+    cs := sug_cands_filepath(a, an, text)
+    testing.expect_eq(len(cs), 1, "subdir lists through normalized path")
+    testing.expect_streq(cs[0].label, "c.txt", "backslash listing entry")
+}
