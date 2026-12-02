@@ -2048,9 +2048,10 @@ fn test_marshal_redacted_review_round16() {
     testing.expect(e4 == nil, "sanpair fixture decodes")
     [red4, re4] = marshal_redacted(r4)
     testing.expect(re4 == nil, "sanpair redacted marshal")
-    testing.expect(find(red4, "token=***") >= 0, "sanpair sanitized emit: " + red4)
+    testing.expect(find(red4, "url: https://h/x?=token=***") >= 0, "sanpair sanitized emit: " + red4)
     testing.expect(find(red4, "${E}") < 0, "sanpair ref gone: " + red4)
-    testing.expect(find(red4, "${K}") < 0, "sanpair tail ref gone: " + red4)
+    testing.expect(find(red4, "K: leaktail") < 0, "sanpair tail def gone: " + red4)
+    testing.expect(find(red4, "leaktail") < 0, "sanpair tail value gone: " + red4)
     // a delimiter-only reference stays when its expansion is ordinary.
     src4b := "name: N\nurl: https://h/x?${E}$K\nvariable_scope:\n  variables:\n    E: '='\n    K: x\n"
     [r4b, e4b] = decode_src(src4b)
@@ -2078,4 +2079,85 @@ fn test_marshal_redacted_review_round16() {
     testing.expect(re5b == nil, "joinkeep redacted marshal")
     testing.expect(find(red5b, "next=tok${S}1") >= 0, "joinkeep ref survives: " + red5b)
     testing.expect(find(red5b, "fix&ok=") >= 0, "joinkeep def survives: " + red5b)
+}
+
+fn test_marshal_redacted_review_round17() {
+    // A pending pair's wire value joins the dropped expansion's own
+    // bytes with the literal continuation before classification —
+    // 'tok' + 'en=sample' is 'token=sample', credential even though
+    // the pending name 'next' is ordinary.
+    src := "name: N\nurl: https://h/x?token=first${S}en=sample\nvariable_scope:\n  variables:\n    S: 'prefix&next=tok'\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "pendjoin fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "pendjoin redacted marshal")
+    testing.expect(find(red, "token=***&next=***") >= 0, "pendjoin masked pair: " + red)
+    testing.expect(find(red, "sample") < 0, "pendjoin credential gone: " + red)
+    testing.expect(find(red, "prefix") < 0, "pendjoin pre bytes gone: " + red)
+    testing.expect(find(red, "${S}") < 0, "pendjoin ref gone: " + red)
+
+    // Resolved separator text emitting into the saved URL escapes
+    // literal '$' — 'v=$ITEM' writes '$$ITEM' back so a resend of the
+    // reopened draft never substitutes an unbacked token.
+    src2 := "name: N\nurl: https://h/x?token=1${S}x\nvariable_scope:\n  variables:\n    S: 'fix&v=$ITEM'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "escdol fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "escdol redacted marshal")
+    testing.expect(find(red2, "&v=$$ITEM") >= 0, "escdol literal dollar escaped: " + red2)
+    testing.expect(find(red2, "${S}") < 0, "escdol ref gone: " + red2)
+
+    // The dependency walk roots every reference whose substituted
+    // bytes contribute to a joined credential position — 'tok${A}'
+    // drops A when 'en=sample' completes 'token=sample' on the wire.
+    src3 := "name: N\nurl: https://h/x?next=tok${A}\nvariable_scope:\n  variables:\n    A: 'en=sample'\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "contribref fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "contribref redacted marshal")
+    testing.expect(find(red3, "next=token=***") >= 0, "contribref joined redact: " + red3)
+    testing.expect(find(red3, "en=sample") < 0, "contribref def dropped: " + red3)
+    testing.expect(find(red3, "${A}") < 0, "contribref ref gone: " + red3)
+
+    // A flag pair completed by pre-'&' expansion bytes carrying '='
+    // is still a credential pair — 'to' + 'ken=sample' is
+    // 'token=sample' on the wire.
+    src4 := "name: N\nurl: https://h/x?to${S}1\nvariable_scope:\n  variables:\n    S: 'ken=sample&ok='\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "flagjoin fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "flagjoin redacted marshal")
+    testing.expect(find(red4, "token=***&ok=1") >= 0, "flagjoin masked emit: " + red4)
+    testing.expect(find(red4, "sample") < 0, "flagjoin credential gone: " + red4)
+    testing.expect(find(red4, "${S}") < 0, "flagjoin ref gone: " + red4)
+
+    // Ordinary pre-'&' bytes survive a dropped separator — they joined
+    // an ordinary value, so only the pair material masks.
+    src5 := "name: N\nurl: https://h/x?view=full${S}tail=2\nvariable_scope:\n  variables:\n    S: '-text&token=sek'\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "prekeep fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "prekeep redacted marshal")
+    testing.expect(find(red5, "view=full-text&token=***") >= 0, "prekeep pre bytes kept: " + red5)
+    testing.expect(find(red5, "sek") < 0, "prekeep credential gone: " + red5)
+    testing.expect(find(red5, "${S}") < 0, "prekeep ref gone: " + red5)
+
+    // A trailing dropped separator emits its sanitized tail instead
+    // of copying the raw reference — '&token=sample' ends the query
+    // as '&token=***'.
+    src6 := "name: N\nurl: https://h/x?a=x${S}\nvariable_scope:\n  variables:\n    S: '&token=sample'\n"
+    [r6, e6] = decode_src(src6)
+    testing.expect(e6 == nil, "trailsep fixture decodes")
+    [red6, re6] = marshal_redacted(r6)
+    testing.expect(re6 == nil, "trailsep redacted marshal")
+    testing.expect(find(red6, "a=x&token=***") >= 0, "trailsep masked tail: " + red6)
+    testing.expect(find(red6, "sample") < 0, "trailsep credential gone: " + red6)
+    testing.expect(find(red6, "${S}") < 0, "trailsep ref gone: " + red6)
+    // an ordinary trailing separator's definition survives.
+    src6b := "name: N\nurl: https://h/x?a=x${S}\nvariable_scope:\n  variables:\n    S: '&ok='\n"
+    [r6b, e6b] = decode_src(src6b)
+    testing.expect(e6b == nil, "trailkeep fixture decodes")
+    [red6b, re6b] = marshal_redacted(r6b)
+    testing.expect(re6b == nil, "trailkeep redacted marshal")
+    testing.expect(find(red6b, "a=x${S}") >= 0, "trailkeep ref survives: " + red6b)
 }
