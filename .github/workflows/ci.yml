@@ -34,8 +34,8 @@ jobs:
 
 
       # The TUI compile peaks far above the hosted runner's memory
-      # ceiling (oxidean/oxl#232) — ~38GiB for the package+closure alone
-      # as of WI-0021. Give the build leg the same transient swap
+      # ceiling (oxidean/oxl#232) — ~44.5GiB for the package+closure alone
+      # as of WI-0026. Give the build leg the same transient swap
       # headroom as the test matrix; keep the path distinct from the
       # hosted image's active /swapfile.
       - name: add swap for oxl build memory peak
@@ -80,8 +80,9 @@ jobs:
   # while the compiler only carries the target package's test variants.
   # The tui closure outgrew the ~40GiB runner commit ceiling (WI-0021
   # added grpc+websocket+stream to it) — `oxl build` alone peaks at
-  # ~38GiB, so a test-file split can't help; the swap steps below
-  # reclaim unused runner images/SDKs and size swap for ~64GiB commit.
+  # ~44.5GiB as of WI-0026, so a test-file split can't help; the swap
+  # steps below reclaim unused runner images/SDKs and size swap for
+  # ~64GiB commit where the runner disk affords it.
   test:
     name: oxl-test-$suite
     if: github.event.action != 'edited'

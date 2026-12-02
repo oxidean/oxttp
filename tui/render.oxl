@@ -114,6 +114,69 @@ fn put_str(scr: mut term.AnsiScreen, x: int, y: int, s: str, fg: int, attr: int)
     put_str_max(scr, x, y, s, scr.cols - x, fg, attr)
 }
 
+// lineedit_sanitized escapes control bytes for display and translates
+// the byte cursor into the escaped string's coordinates. Editing state
+// stays raw; this is render-only so terminal-control bytes in loaded
+// values can't inject escapes or break a row.
+fn lineedit_sanitized(text: str, cur: int) -> LineEdit {
+    if cur < 0 {
+        cur = 0
+    }
+    if cur > len(text) {
+        cur = len(text)
+    }
+    prefix := tree_san(substr(text, 0, cur))
+    e := new_line_edit(tree_san(text))
+    e.cur = len(prefix)
+    return e
+}
+
+// line_hwin mirrors the URL bar's horizontal window: [byte-offset,
+// display-columns-from-offset-to-cursor]. The cursor always keeps its
+// own cell (avail-1), and the offset stays on a glyph boundary.
+fn line_hwin(text: str, cur: int, avail: int) -> []int {
+    if cur < 0 {
+        cur = 0
+    }
+    if cur > len(text) {
+        cur = len(text)
+    }
+    off := 0
+    vis := 0
+    j := cur
+    for j > 0 {
+        g0 := glyph_start(text, j - 1)
+        w2 := str_cols(substr(text, g0, j))
+        if vis + w2 > avail - 1 {
+            break
+        }
+        vis = vis + w2
+        off = g0
+        j = g0
+    }
+    out := mkslice(int, 0)
+    out = push(out, off)
+    out = push(out, vis)
+    return out
+}
+
+// put_hscroll_field renders one single-line edit value, sanitized and
+// horizontally scrolled to keep cur visible. When focused it owns the
+// terminal cursor inside the value area.
+fn put_hscroll_field(scr: mut term.AnsiScreen, x: int, y: int, w: int, text: str, cur: int, fg: int, attr: int, focused: bool) {
+    if w <= 0 {
+        return
+    }
+    e := lineedit_sanitized(text, cur)
+    win := line_hwin(e.text, e.cur, w)
+    off := win[0]
+    vis := win[1]
+    put_str_max(scr, x, y, substr(e.text, off, len(e.text)), w, fg, attr)
+    if focused {
+        scr.cursor(x + vis, y, true)
+    }
+}
+
 fn fill_row(scr: mut term.AnsiScreen, x: int, y: int, w: int, ch: str, fg: int, attr: int) {
     i := 0
     for i < w {
@@ -297,11 +360,11 @@ fn render_kv(scr: mut term.AnsiScreen, t: KVTable, x: int, y: int, w: int, h: in
         if r.enabled {
             mark = "[x]"
         }
-        line := " " + mark + " " + r.name
+        line := " " + mark + " " + tree_san(r.name)
         for len(line) < 20 {
             line = line + " "
         }
-        line = line + r.value
+        line = line + tree_san(r.value)
         a := 0
         if focused && i == t.cur {
             a = term.AttrReverse
@@ -413,7 +476,12 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
     names := req_tabs(a.kind)
     cur := names[a.req_tab]
     cts := ""
-    if cur == "Body" && a.kind == KHttp {
+    // the body_ct selector only describes the raw content textarea —
+    // WI-0026 kinds (form_data/multipart/file) don't use it.
+    show_ct := cur == "Body" && a.kind == KHttp &&
+        (a.preq == nil || a.preq.body == nil || a.preq.body.has_content ||
+         (!a.preq.body.has_form_data && !a.preq.body.has_multipart && !a.preq.body.has_file))
+    if show_ct {
         cts = " [" + ct_names()[a.body_ct] + "]"
     }
     draw_pane(scr, x, y, w, h, title + " · " + cur + cts, focused, a.theme.primary)
@@ -446,7 +514,17 @@ fn render_req_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int,
     } else if cur == "Path" {
         render_kv(scr, a.path_kv, x, cy, w, ch, a.focus == FReqPane)
     } else if cur == "Body" {
-        render_body(a, scr, x, cy, w, ch)
+        // WI-0026: the body pane shows exactly one view per loaded
+        // kind — no tabs/switcher (spec §1/§5).
+        if a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_form_data {
+            render_kv(scr, a.form_kv, x, cy, w, ch, a.focus == FReqPane)
+        } else if a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_multipart {
+            render_parts(a, scr, x, cy, w, ch)
+        } else if a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_file {
+            render_file_body(a, scr, x, cy, w, ch)
+        } else {
+            render_body(a, scr, x, cy, w, ch)
+        }
     } else if cur == "Auth" {
         render_kv(scr, a.oauth_kv, x, cy, w, ch - 3, a.focus == FReqPane)
         atype := lower_ascii(oauth_table_value(a.oauth_kv.rows, "type"))
@@ -618,6 +696,91 @@ fn render_gql_query(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
     }
 }
 
+// render_parts — the WI-0026 multipart parts table (spec §2.2 row
+// projection): enabled marker, name, Text|File, value-or-path, and
+// the filename override when set. Selection/scroll chrome matches
+// the KV tables; disabled parts stay listed (marked, not sent).
+fn render_parts(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    put_str_max(scr, x + 1, y, " [x] name           type   value / path", w - 2, 7, term.AttrBold + term.AttrUnderline)
+    visible := h - 2
+    if visible < 1 {
+        visible = 1
+    }
+    top := a.body_parts_top
+    if a.body_parts_sel >= top + visible {
+        top = a.body_parts_sel - visible + 1
+    }
+    if top > a.body_parts_sel {
+        top = a.body_parts_sel
+    }
+    if top < 0 {
+        top = 0
+    }
+    a.body_parts_top = top
+    i := top
+    for i < len(a.body_parts) && i < top + visible {
+        p := a.body_parts[i]
+        mark := "[ ]"
+        if p.enabled {
+            mark = "[x]"
+        }
+        typ := "Text"
+        val := tree_san(p.value)
+        if p.is_file {
+            typ = "File"
+            val = tree_san(p.file)
+        }
+        extra := ""
+        if len(p.filename) > 0 {
+            extra = "  (" + tree_san(p.filename) + ")"
+        }
+        line := " " + mark + " " + tree_san(p.name)
+        for len(line) < 20 {
+            line = line + " "
+        }
+        line = line + typ + "  " + val + extra
+        at := 0
+        if a.focus == FReqPane && i == a.body_parts_sel {
+            at = term.AttrReverse
+        }
+        put_str_max(scr, x + 1, y + 1 + (i - top), line, w - 2, 7, at)
+        i = i + 1
+    }
+    if len(a.body_parts) == 0 {
+        put_str_max(scr, x + 1, y + 1, "(no parts — insert or + adds one)", w - 2, 7, term.AttrDim)
+    }
+    put_str_max(scr, x + 1, y + h - 1, "enter inspect · ctrl+r enable · ctrl+x delete · alt+up/down move", w - 2, 7, term.AttrDim)
+}
+
+// render_file_body — the WI-0026 `file` body kind (spec §2.4):
+// single-line path editor + f5 stat hint. content_type stays
+// read-only (carried from the loaded block).
+fn render_file_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    foc := a.focus == FReqPane
+    lbl := "path: "
+    at := 0
+    if foc {
+        at = term.AttrReverse
+    }
+    put_str_max(scr, x + 1, y, lbl, len(lbl), 7, at)
+    put_hscroll_field(scr, x + 1 + len(lbl), y, w - 2 - len(lbl), a.body_file.text, a.body_file.cur, 7, at, foc)
+    ry := y + 1
+    if len(a.file_stat) > 0 {
+        put_str_max(scr, x + 1, ry, a.file_stat, w - 2, 7, term.AttrDim)
+        ry = ry + 1
+    }
+    ct := ""
+    if a.preq != nil && a.preq.body != nil {
+        ct = a.preq.body.content_type
+    }
+    if len(ct) > 0 {
+        put_str_max(scr, x + 1, ry, "content_type: " + tree_san(ct), w - 2, 7, term.AttrDim)
+    }
+    if h > 3 {
+        put_str_max(scr, x + 1, y + h - 1, "f5 re-stats the path — missing files still send (error at transport)", w - 2, 7, term.AttrDim)
+    }
+}
+
 fn render_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
     a.body.vis_h = h
     i := 0
@@ -703,6 +866,30 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
         }
         return
     }
+    if a.resp_tree {
+        // WI-0024: JSON tree body view — lazily rebuild when the draft
+        // restore dropped the JVal (ADR-0072).
+        tree_ensure(a)
+        if a.tree != nil {
+            render_tree_body(a, scr, x, y, w, h, focused)
+            return
+        }
+        a.resp_tree = false
+    }
+    if a.resp_image {
+        // WI-0025: image preview or degrade notice (ADR-0073/0074).
+        // Lazily re-decode when a draft restore dropped the raster.
+        img_ensure(a)
+        if a.img != nil {
+            render_img_body(a, scr, x, y, w, h)
+            return
+        }
+        if len(a.img_notice) > 0 {
+            render_img_notice(a, scr, x, y, w, h)
+            return
+        }
+        a.resp_image = false
+    }
     i := 0
     for i < h - 3 && a.resp_view.top + i < len(a.resp_view.lines) {
         ln := a.resp_view.lines[a.resp_view.top + i]
@@ -715,6 +902,118 @@ fn render_resp_pane(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int
     }
     if len(a.resp_view.lines) == 0 {
         put_str_max(scr, x + 2, y + 3, "(no response yet)", w - 4, 7, term.AttrDim)
+    }
+}
+
+// render_tree_body paints the flattened JTree window for the Body tab
+// (WI-0024). Selection mirrors the text view's reverse-video cursor;
+// render_img_body paints the decoded raster as half-block cells
+// (ADR-0074): each cell is the upper half-block with fg = top pixel, bg = bottom
+// pixel, both quantized to the xterm-256 cube. The grid is cached per
+// (cols, rows) — a resize rebuilds it once.
+fn render_img_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    cols := w - 2
+    rows := h - 3
+    if cols < 1 || rows < 1 {
+        return
+    }
+    lb := 0
+    if a.theme.is_light {
+        lb = 1
+    }
+    if len(a.img_cells) == 0 || a.img_cw != cols || a.img_ch != rows || a.img_cb != lb {
+        br := 0
+        bg := 0
+        bb := 0
+        if lb == 1 {
+            br = 255
+            bg = 255
+            bb = 255
+        }
+        a.img_cells = img_grid(a.img, cols, rows, br, bg, bb)
+        a.img_cw = cols
+        a.img_ch = rows
+        a.img_cb = lb
+    }
+    cy := 0
+    for cy < rows {
+        cx := 0
+        for cx < cols {
+            c := a.img_cells[cy * cols + cx]
+            scr.set_cell(x + 1 + cx, y + 2 + cy, "▀", 256 + c.fg, 256 + c.bg, 0)
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+}
+
+// render_img_notice paints the degrade pane: the sniffed format name
+// plus the honest "preview unsupported" text, scrollable with the
+// body nav keys (img_top clamps in img_scroll).
+fn render_img_notice(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int) {
+    vh := h - 4
+    if vh < 0 {
+        vh = 0
+    }
+    a.img_vis = vh
+    n := img_note_count(a.img_notice)
+    max := n - vh
+    if max < 0 {
+        max = 0
+    }
+    if a.img_top > max {
+        a.img_top = max
+    }
+    if a.img_top < 0 {
+        a.img_top = 0
+    }
+    fmt := img_fmt_name(a.img_fmt)
+    if len(fmt) > 0 {
+        put_str_max(scr, x + 1, y + 2, "image · " + fmt, w - 2, a.theme.accent, term.AttrBold)
+    }
+    i := 0
+    for i < vh && a.img_top + i < n {
+        put_str_max(scr, x + 1, y + 3 + i, img_note_line(a.img_notice, a.img_top + i), w - 2, 7, 0)
+        i = i + 1
+    }
+}
+
+// filter hits render bold on top of the default face.
+fn render_tree_body(a: mut App, scr: mut term.AnsiScreen, x: int, y: int, w: int, h: int, focused: bool) {
+    t := a.tree
+    t.vis_h = h - 3
+    if t.vis_h < 0 {
+        t.vis_h = 0
+    }
+    if t.vis_h > 0 && t.sel >= t.top + t.vis_h {
+        t.top = t.sel - t.vis_h + 1
+    }
+    if t.top > t.sel {
+        t.top = t.sel
+    }
+    if t.top < 0 {
+        t.top = 0
+    }
+    if len(t.rows) == 0 {
+        put_str_max(scr, x + 2, y + 3, "(empty)", w - 4, 7, term.AttrDim)
+        return
+    }
+    last := t.top + t.vis_h
+    if last > len(t.rows) {
+        last = len(t.rows)
+    }
+    i := t.top
+    for i < last {
+        nd := t.rows[i]
+        a2 := 0
+        if nd.hit {
+            a2 = a2 | term.AttrBold
+        }
+        if focused && i == t.sel {
+            a2 = a2 | term.AttrReverse
+        }
+        put_str_max(scr, x + 1, y + 2 + i - t.top, tree_row_text(nd), w - 2, 7, a2)
+        i = i + 1
     }
 }
 
@@ -896,6 +1195,10 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         }
         return
     }
+    if m == MPartInsp {
+        render_part_insp(a, scr, cols, rows)
+        return
+    }
     if m == MBodyCT {
         r := draw_modal(scr, cols, rows, 24, 8, "content type")
         i := 0
@@ -1066,6 +1369,132 @@ fn render_modal(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
         }
         return
     }
+}
+
+// pi_field_line returns the scratch LineEdit behind an inspector text
+// field (1 name, 2 value|path, 3 filename, 4 content type).
+fn pi_field_line(a: ref App, f: int) -> LineEdit {
+    if f == 1 {
+        return a.pi_name
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return a.pi_path
+        }
+        return a.pi_value
+    }
+    if f == 3 {
+        return a.pi_filename
+    }
+    if f == 4 {
+        return a.pi_ctype
+    }
+    return new_line_edit("")
+}
+
+// render_part_insp — the WI-0026 multipart part inspector (spec
+// §2.3): corpus field order type → name → value|path → filename →
+// content type → enabled. ADR-0077 pins the 50-column threshold:
+// below it the inspector is a full-width overlay; at/above it a
+// centered modal. The active field renders reversed; text fields
+// get a real cursor.
+fn render_part_insp(a: mut App, scr: mut term.AnsiScreen, cols: int, rows: int) {
+    narrow := a.r_req_w > 0 && a.r_req_w < 50
+    mw := 52
+    mh := 12
+    if narrow {
+        // full-width overlay covering the body pane area
+        mw = cols - 4
+        mh = rows - 4
+    }
+    ttl := "part inspector"
+    if a.pi_part >= 0 && a.pi_part < len(a.body_parts) {
+        ttl = "part " + itoa(a.pi_part + 1) + " inspector"
+    }
+    r := draw_modal(scr, cols, rows, mw, mh, ttl)
+    inner := r[2] - 4
+    if inner < 8 {
+        inner = 8
+    }
+    // field rows: label padded to 9 cols + value; active field
+    // reversed. Text values render through the same sanitized h-scroll
+    // window as the file-body path so long values keep their cursor
+    // visible and control bytes can't escape into the terminal.
+    typev := "Text"
+    if a.pi_tab_file {
+        typev = "File"
+    }
+    lblv := "value"
+    if a.pi_tab_file {
+        lblv = "path"
+    }
+    en := "off"
+    if a.pi_enabled {
+        en = "on"
+    }
+    labels := mkslice(str, 6)
+    labels[0] = "type     "
+    labels[1] = "name     "
+    pre2 := lblv + "  "
+    for len(pre2) < 9 {
+        pre2 = pre2 + " "
+    }
+    labels[2] = pre2
+    labels[3] = "filename "
+    labels[4] = "ctype    "
+    labels[5] = "enabled  "
+    // Short terminals clamp draw_modal's height; scroll the six-row
+    // field window just enough that pi_field is always visible.
+    cap := r[3] - 4
+    if cap < 1 {
+        cap = 1
+    }
+    start := 0
+    if a.pi_field >= cap {
+        start = a.pi_field - cap + 1
+    }
+    row := 0
+    for row < cap {
+        i := start + row
+        if i >= 6 {
+            break
+        }
+        y := r[1] + 2 + row
+        if y >= r[1] + r[3] - 2 {
+            break
+        }
+        at := 0
+        if i == a.pi_field {
+            at = term.AttrReverse
+        }
+        x0 := r[0] + 2
+        put_str_max(scr, x0, y, labels[i], 9, 7, at)
+        if i >= 1 && i <= 4 {
+            le := pi_field_line(a, i)
+            cur := 0
+            if i == a.pi_field {
+                cur = le.cur
+            }
+            put_hscroll_field(scr, x0 + 9, y, inner - 9, le.text, cur, 7, at, i == a.pi_field)
+        } else {
+            v := typev
+            if i == 5 {
+                v = en
+            }
+            put_str_max(scr, x0 + 9, y, v, inner - 9, 7, at)
+        }
+        row = row + 1
+    }
+    // status line: f5 stat hint + key hints
+    sy := r[1] + r[3] - 2
+    st := a.pi_stat
+    if len(st) == 0 && a.pi_tab_file {
+        st = "f5 stats the file path"
+    }
+    if len(st) == 0 {
+        st = "tab fields · f5 stat · esc/enter save+close"
+    }
+    put_str_max(scr, r[0] + 2, sy, st, inner, 7, term.AttrDim)
 }
 
 fn btoa(b: bool) -> str {

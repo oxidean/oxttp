@@ -44,6 +44,9 @@ fn new_app() -> own App {
     a.oauth_h_client_auth = "Body"
     a.query_kv = new_kv()
     a.path_kv = new_kv()
+    a.form_kv = new_kv()
+    a.body_parts = nil
+    a.body_file = new_line_edit("")
     a.body = new_text_view("")
     a.body_edit = false
     a.gql_query = new_text_view("")
@@ -142,6 +145,14 @@ fn new_draft() -> RDraft {
         oauth_h_token_url: "", oauth_h_client_id: "", oauth_h_client_secret: "",
         oauth_h_scope: "", oauth_h_redirect: "http://127.0.0.1:8765/oauth/callback", oauth_h_client_auth: "Body",
         query_kv: new_kv(), path_kv: new_kv(),
+        form_kv: new_kv(), body_parts: nil, body_parts_sel: 0,
+        body_parts_top: 0, body_file: new_line_edit(""), file_stat: "",
+        body_seed: 0,
+        pi_part: 0, pi_field: 0, pi_tab_file: false,
+        pi_name: new_line_edit(""), pi_value: new_line_edit(""),
+        pi_path: new_line_edit(""), pi_filename: new_line_edit(""),
+        pi_ctype: new_line_edit(""), pi_enabled: true, pi_stat: "",
+        pi_open: false,
         body: new_text_view(""),
         gql_query: new_text_view(""), gql_vars: new_text_view(""),
         gql_op: new_line_edit(""), gql_op_on: false,
@@ -152,6 +163,8 @@ fn new_draft() -> RDraft {
         grpc_method: new_line_edit(""), grpc_authority: new_line_edit(""),
         proto_files: new_kv(), proto_paths: new_kv(), ws_binary: false,
         stream: nil, stream_kind: 0,
+        resp_tree: false, tree: nil,
+        resp_image: false, img: nil, img_fmt: IFmtNone, img_notice: "",
         resp_body: "",
         resp_hdr_rows: nil, resp_ck_rows: nil, resp_tr_rows: nil,
         resp_title: "response", resp_class: -1,
@@ -205,6 +218,18 @@ fn copy_kv(t: KVTable) -> KVTable {
     return c
 }
 
+// copy_parts deep-copies the multipart editor's part list — Part is a
+// value struct so a mkslice+copy loop suffices (no own fields).
+fn copy_parts(ps: []model.Part) -> []model.Part {
+    out := mkslice(model.Part, len(ps))
+    i := 0
+    for i < len(ps) {
+        out[i] = ps[i]
+        i = i + 1
+    }
+    return out
+}
+
 fn copy_tv(v: TextView) -> TextView {
     c := v
     c.lines = copy_strs(v.lines)
@@ -226,6 +251,14 @@ fn draft_capture(a: ref App) -> RDraft {
         oauth_h_client_auth: a.oauth_h_client_auth,
         query_kv: copy_kv(a.query_kv),
         path_kv: copy_kv(a.path_kv), body: copy_tv(a.body),
+        form_kv: copy_kv(a.form_kv), body_parts: copy_parts(a.body_parts),
+        body_parts_sel: a.body_parts_sel, body_parts_top: a.body_parts_top,
+        body_file: a.body_file, file_stat: a.file_stat, body_seed: a.body_seed,
+        pi_part: a.pi_part, pi_field: a.pi_field, pi_tab_file: a.pi_tab_file,
+        pi_name: a.pi_name, pi_value: a.pi_value, pi_path: a.pi_path,
+        pi_filename: a.pi_filename, pi_ctype: a.pi_ctype,
+        pi_enabled: a.pi_enabled, pi_stat: a.pi_stat,
+        pi_open: top_modal(a) == MPartInsp,
         gql_query: copy_tv(a.gql_query), gql_vars: copy_tv(a.gql_vars),
         gql_op: a.gql_op, gql_op_on: a.gql_op_on,
         resp_view: copy_tv(a.resp_view), resp_rows: a.resp_rows,
@@ -241,6 +274,11 @@ fn draft_capture(a: ref App) -> RDraft {
         resp_ck_rows: copy_strs(a.resp_ck_rows),
         resp_tr_rows: copy_strs(a.resp_tr_rows),
         resp_title: a.resp_title, resp_class: a.resp_class,
+        resp_tree: a.resp_tree,
+        tree: nil, // JVal isn't draft-serializable — rebuilt lazily (ADR-0072)
+        resp_image: a.resp_image,
+        img: nil, // ImgPix isn't draft-serializable — rebuilt lazily
+        img_fmt: a.img_fmt, img_notice: a.img_notice,
         path: a.path, auth_text: a.auth_text, oauth_status: a.oauth_status, opts_text: a.opts_text,
         info_text: a.info_text, preq: a.preq,
         resp_size: a.resp_size, elapsed_ms: a.elapsed_ms}
@@ -268,6 +306,31 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.oauth_h_client_auth = d.oauth_h_client_auth
     a.query_kv = copy_kv(d.query_kv)
     a.path_kv = copy_kv(d.path_kv)
+    a.form_kv = copy_kv(d.form_kv)
+    a.body_parts = copy_parts(d.body_parts)
+    a.body_parts_sel = d.body_parts_sel
+    a.body_parts_top = d.body_parts_top
+    a.body_file = d.body_file
+    a.file_stat = d.file_stat
+    a.body_seed = d.body_seed
+    a.pi_part = d.pi_part
+    a.pi_field = d.pi_field
+    a.pi_tab_file = d.pi_tab_file
+    a.pi_name = d.pi_name
+    a.pi_value = d.pi_value
+    a.pi_path = d.pi_path
+    a.pi_filename = d.pi_filename
+    a.pi_ctype = d.pi_ctype
+    a.pi_enabled = d.pi_enabled
+    a.pi_stat = d.pi_stat
+    // spec §4: inspector open state round-trips — the scratch fields
+    // above already carry its cursor/values. Restore is deterministic:
+    // the modal stack derives only from the incoming draft, never from
+    // whichever modal was live in the outgoing editor.
+    a.modals = mkslice(int, 0)
+    if d.pi_open && d.pi_part >= 0 && d.pi_part < len(a.body_parts) {
+        a.modals = push(a.modals, MPartInsp)
+    }
     a.body = copy_tv(d.body)
     a.gql_query = copy_tv(d.gql_query)
     a.gql_vars = copy_tv(d.gql_vars)
@@ -275,6 +338,16 @@ fn draft_restore(a: mut App, d: RDraft) {
     a.gql_op_on = d.gql_op_on
     a.resp_view = copy_tv(d.resp_view)
     a.resp_rows = d.resp_rows
+    a.resp_tree = d.resp_tree
+    a.tree = nil // JVal isn't draft-serializable — rebuilt lazily (ADR-0072)
+    a.resp_image = d.resp_image
+    a.img = nil // rebuilt lazily by img_ensure from resp_body
+    a.img_fmt = d.img_fmt
+    a.img_notice = d.img_notice
+    a.img_cells = mkslice(ImgCell, 0)
+    a.img_cw = 0
+    a.img_ch = 0
+    a.img_top = 0
     a.resp_events = copy_evs(d.resp_events)
     a.resp_is_sse = d.resp_is_sse
     a.resp_is_grpc = d.resp_is_grpc
@@ -380,7 +453,11 @@ fn push_modal(a: mut App, m: int) {
         a.curl_in = new_line_edit("")
     }
     if m == MSearch {
-        a.resp_search = new_line_edit(a.resp_view.search)
+        if a.resp_tree && a.tree != nil {
+            a.resp_search = new_line_edit(a.tree.filter)
+        } else {
+            a.resp_search = new_line_edit(a.resp_view.search)
+        }
     }
     if m == MBodyCT {
         a.ct_sel = a.body_ct
@@ -581,9 +658,11 @@ fn req_pane_bindings(a: ref App) -> []Binding {
     if a.kind == KHttp || a.kind == KGraphql {
         // KV tabs per kind: http Query=URL params; graphql Params=
         // URL params while Query/Variables are the document editors.
+        form_kv_tab := name == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_form_data
         kv_tab := name == "Headers" || name == "Path" || name == "Auth" ||
             (name == "Query" && a.kind == KHttp) ||
-            (name == "Params" && a.kind == KGraphql)
+            (name == "Params" && a.kind == KGraphql) ||
+            form_kv_tab
         if kv_tab {
             // KV table bindings (§4.6). While a cell edit is live the
             // letters are TEXT — hjkl must type into the cell, not
@@ -596,6 +675,13 @@ fn req_pane_bindings(a: ref App) -> []Binding {
             }
             bs = push(bs, bind("ctrl+r", "kv-toggle"))
             bs = push(bs, bind("ctrl+x", "kv-delete"))
+            // WI-0026 spec §2.1 row reorder — form_data only; other KV
+            // tabs keep alt+down → search-tabs (corpus §4.6 pins no
+            // reorder there).
+            if form_kv_tab {
+                bs = push(bs, bind("alt+up", "kv-move-up"))
+                bs = push(bs, bind("alt+down", "kv-move-down"))
+            }
             bs = push(bs, bind("left", "kv-left"))
             bs = push(bs, bind("right", "kv-right"))
             if !kv_editing(a) {
@@ -620,6 +706,46 @@ fn req_pane_bindings(a: ref App) -> []Binding {
                 bs = push(bs, bind("ctrl+z", "edit-undo"))
                 bs = push(bs, bind("ctrl+shift+z", "edit-redo"))
             }
+        } else if name == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_multipart {
+            // WI-0026 multipart parts table — corpus §4.7 verbatim:
+            // insert/+ Add part, ctrl+r toggle, ctrl+x delete (no
+            // confirm, ADR-0077), alt+up/down reorder, enter inspector.
+            bs = push(bs, bind("up", "part-up"))
+            bs = push(bs, bind("down", "part-down"))
+            bs = push(bs, bind("k", "part-up"))
+            bs = push(bs, bind("j", "part-down"))
+            bs = push(bs, bind("home", "part-home"))
+            bs = push(bs, bind("end", "part-end"))
+            bs = push(bs, bind("g", "part-home"))
+            bs = push(bs, bind("G", "part-end"))
+            bs = push(bs, bind("insert", "part-add"))
+            bs = push(bs, bind("+", "part-add"))
+            bs = push(bs, bind("ctrl+r", "part-toggle"))
+            bs = push(bs, bind("ctrl+x", "part-del"))
+            bs = push(bs, bind("alt+up", "part-move-up"))
+            bs = push(bs, bind("alt+down", "part-move-down"))
+            bs = push(bs, bind("enter", "part-open"))
+        } else if name == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_file {
+            // WI-0026 file body — single-line path editor + f5 stat
+            // hint only (ADR-0075/0077; no richer affordance).
+            bs = push(bs, bind("f5", "file-stat"))
+            bs = push(bs, bind("left", "file-path-left"))
+            bs = push(bs, bind("right", "file-path-right"))
+            bs = push(bs, bind("ctrl+left", "file-path-word-back"))
+            bs = push(bs, bind("alt+b", "file-path-word-back"))
+            bs = push(bs, bind("ctrl+right", "file-path-word-fwd"))
+            bs = push(bs, bind("alt+f", "file-path-word-fwd"))
+            bs = push(bs, bind("home", "file-path-home"))
+            bs = push(bs, bind("end", "file-path-end"))
+            bs = push(bs, bind("ctrl+a", "file-path-home"))
+            bs = push(bs, bind("backspace", "file-path-backspace"))
+            bs = push(bs, bind("delete", "file-path-del"))
+            bs = push(bs, bind("ctrl+w", "file-path-del-word"))
+            bs = push(bs, bind("alt+backspace", "file-path-del-word"))
+            bs = push(bs, bind("ctrl+u", "file-path-del-start"))
+            bs = push(bs, bind("ctrl+k", "file-path-del-end"))
+            bs = push(bs, bind("ctrl+z", "file-path-undo"))
+            bs = push(bs, bind("ctrl+shift+z", "file-path-redo"))
         } else if name == "Body" || (a.kind == KGraphql && (name == "Query" || name == "Variables")) {
             bs = push(bs, bind("f3", "body-pager"))
             bs = push(bs, bind("f4", "body-editor"))
@@ -750,6 +876,63 @@ fn resp_pane_bindings(a: ref App) -> []Binding {
         bs = push(bs, bind("escape", "msg-back"))
     }
     if name == "Body" {
+        if a.resp_image {
+            // WI-0025 image mode — f2 cycles back, s saves original
+            // bytes, nav keys scroll the degrade notice pane (inert on
+            // the fitted image). Pushed first so they shadow text keys.
+            bs = push(bs, bind("up", "img-up"))
+            bs = push(bs, bind("k", "img-up"))
+            bs = push(bs, bind("down", "img-down"))
+            bs = push(bs, bind("j", "img-down"))
+            bs = push(bs, bind("pgup", "img-pgup"))
+            bs = push(bs, bind("ctrl+b", "img-pgup"))
+            bs = push(bs, bind("pgdown", "img-pgdn"))
+            bs = push(bs, bind("ctrl+d", "img-half-down"))
+            bs = push(bs, bind("ctrl+u", "img-half-up"))
+            bs = push(bs, bind("home", "img-home"))
+            bs = push(bs, bind("g", "img-home"))
+            bs = push(bs, bind("end", "img-end"))
+            bs = push(bs, bind("G", "img-end"))
+            bs = push(bs, bind("f2", "image-toggle"))
+            bs = push(bs, bind("s", "save-response"))
+            bs = push(bs, bind("escape", "escape"))
+            return bs
+        }
+        if a.resp_tree && a.tree != nil {
+            // WI-0024 tree mode (spec §keys) — pushed first so
+            // find_binding's first-match shadows the text-view binds.
+            bs = push(bs, bind("up", "jtree-up"))
+            bs = push(bs, bind("k", "jtree-up"))
+            bs = push(bs, bind("down", "jtree-down"))
+            bs = push(bs, bind("j", "jtree-down"))
+            bs = push(bs, bind("left", "jtree-left"))
+            bs = push(bs, bind("h", "jtree-left"))
+            bs = push(bs, bind("right", "jtree-right"))
+            bs = push(bs, bind("l", "jtree-right"))
+            bs = push(bs, bind("enter", "jtree-right"))
+            bs = push(bs, bind("e", "jtree-expand-all"))
+            bs = push(bs, bind("E", "jtree-collapse-all"))
+            bs = push(bs, bind("y", "jtree-copy-val"))
+            bs = push(bs, bind("c", "jtree-copy-val"))
+            bs = push(bs, bind("Y", "jtree-copy-path"))
+            bs = push(bs, bind("home", "jtree-home"))
+            bs = push(bs, bind("g", "jtree-home"))
+            bs = push(bs, bind("end", "jtree-end"))
+            bs = push(bs, bind("G", "jtree-end"))
+            bs = push(bs, bind("pgup", "jtree-pgup"))
+            bs = push(bs, bind("pgdown", "jtree-pgdn"))
+            bs = push(bs, bind("ctrl+b", "jtree-pgup"))
+            bs = push(bs, bind("ctrl+u", "jtree-half-up"))
+            bs = push(bs, bind("ctrl+d", "jtree-half-down"))
+            bs = push(bs, bind("ctrl+f", "tv-search"))
+            bs = push(bs, bind("/", "tv-search"))
+            bs = push(bs, bind("f2", "image-toggle"))
+            bs = push(bs, bind("s", "save-response"))
+            bs = push(bs, bind("f3", "body-pager"))
+            bs = push(bs, bind("f4", "body-editor"))
+            bs = push(bs, bind("escape", "jtree-escape"))
+            return bs
+        }
         // §4.14 text view keys
         bs = push(bs, bind("k", "tv-up"))
         bs = push(bs, bind("j", "tv-down"))
@@ -1051,6 +1234,41 @@ fn modal_bindings(a: ref App, m: int) -> []Binding {
         bs = push(bs, bind("k", "ct-up"))
         bs = push(bs, bind("j", "ct-down"))
         bs = push(bs, bind("enter", "ct-pick"))
+        return bs
+    }
+    if m == MPartInsp {
+        // WI-0026 part inspector (corpus §4.7 + ADR-0077): tab/
+        // shift+tab cycle the six fields; up/down mirror that inside
+        // the modal; letters stay text for the active LineEdit.
+        bs = push(bs, bind("escape", "pi-close"))
+        bs = push(bs, bind("enter", "pi-close"))
+        bs = push(bs, bind("ctrl+x", "pi-close"))
+        bs = push(bs, bind("tab", "pi-next"))
+        bs = push(bs, bind("shift+tab", "pi-prev"))
+        bs = push(bs, bind("up", "pi-prev"))
+        bs = push(bs, bind("down", "pi-next"))
+        bs = push(bs, bind("left", "pi-left"))
+        bs = push(bs, bind("right", "pi-right"))
+        bs = push(bs, bind("shift+left", "pi-sel-left"))
+        bs = push(bs, bind("shift+right", "pi-sel-right"))
+        bs = push(bs, bind("home", "pi-home"))
+        bs = push(bs, bind("end", "pi-end"))
+        bs = push(bs, bind("shift+home", "pi-sel-home"))
+        bs = push(bs, bind("shift+end", "pi-sel-end"))
+        bs = push(bs, bind("ctrl+left", "pi-word-back"))
+        bs = push(bs, bind("alt+b", "pi-word-back"))
+        bs = push(bs, bind("ctrl+right", "pi-word-fwd"))
+        bs = push(bs, bind("alt+f", "pi-word-fwd"))
+        bs = push(bs, bind("ctrl+a", "pi-home"))
+        bs = push(bs, bind("backspace", "pi-backspace"))
+        bs = push(bs, bind("delete", "pi-del"))
+        bs = push(bs, bind("ctrl+w", "pi-del-word"))
+        bs = push(bs, bind("alt+backspace", "pi-del-word"))
+        bs = push(bs, bind("ctrl+u", "pi-del-start"))
+        bs = push(bs, bind("ctrl+k", "pi-del-end"))
+        bs = push(bs, bind("ctrl+z", "pi-undo"))
+        bs = push(bs, bind("ctrl+shift+z", "pi-redo"))
+        bs = push(bs, bind("f5", "pi-stat"))
         return bs
     }
     if m == MCurlX {
@@ -1462,6 +1680,100 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             kv_begin_edit(a)
         }
+    } else if act == "kv-move-up" {
+        kv_reorder(a, -1)
+    } else if act == "kv-move-down" {
+        kv_reorder(a, 1)
+    } else if act == "part-up" {
+        part_sel_move(a, -1)
+    } else if act == "part-down" {
+        part_sel_move(a, 1)
+    } else if act == "part-home" {
+        a.body_parts_sel = 0
+        a.body_parts_top = 0
+    } else if act == "part-end" {
+        if len(a.body_parts) > 0 {
+            a.body_parts_sel = len(a.body_parts) - 1
+        }
+    } else if act == "part-add" {
+        part_add(a)
+    } else if act == "part-toggle" {
+        part_toggle(a)
+    } else if act == "part-del" {
+        part_del(a)
+    } else if act == "part-move-up" {
+        part_move(a, -1)
+    } else if act == "part-move-down" {
+        part_move(a, 1)
+    } else if act == "part-open" {
+        part_inspect_open(a)
+    } else if act == "file-stat" {
+        // f5 re-stat (spec §2.4): empty path is a no-op; the hint is
+        // display-only and never mutates the body.
+        if len(a.body_file.text) > 0 {
+            a.file_stat = file_stat_hint(a.coll_dir, a.body_file.text, a.env, sub_body_vars(a), true)
+        }
+    } else if act == "file-path-left" {
+        a.body_file.move(a.body_file.cur - 1, false)
+    } else if act == "file-path-right" {
+        a.body_file.move(a.body_file.cur + 1, false)
+    } else if act == "file-path-word-back" {
+        a.body_file.word_back()
+    } else if act == "file-path-word-fwd" {
+        a.body_file.word_fwd()
+    } else if act == "file-path-home" {
+        a.body_file.move(0, false)
+    } else if act == "file-path-end" {
+        a.body_file.move(len(a.body_file.text), false)
+    } else if act == "file-path-backspace" {
+        before := a.body_file.text
+        a.body_file.backspace()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-del" {
+        before := a.body_file.text
+        a.body_file.del_right()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-del-word" {
+        before := a.body_file.text
+        a.body_file.del_word_back()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-del-start" {
+        before := a.body_file.text
+        a.body_file.del_to_start()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-del-end" {
+        before := a.body_file.text
+        a.body_file.del_to_end()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-undo" {
+        before := a.body_file.text
+        a.body_file.undo()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
+    } else if act == "file-path-redo" {
+        before := a.body_file.text
+        a.body_file.redo()
+        if a.body_file.text != before {
+            a.file_stat = ""
+            pin_tab(a)
+        }
     } else if act == "body-pager" {
         // f3 pager — resp body uses pager_json when the body is JSON.
         cmd := a.pager
@@ -1582,7 +1894,13 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
     } else if act == "export-curl" {
         curl_export(a)
     } else if act == "body-ct" {
-        push_modal(a, MBodyCT)
+        if a.kind == KHttp && !body_nontext(a) {
+            push_modal(a, MBodyCT)
+        } else if a.kind == KHttp {
+            a.toast(0, "Body content type does not apply to this body kind")
+        } else {
+            a.toast(0, "Body content type applies to HTTP requests")
+        }
     } else if act == "body-newline" {
         req_text_insert(a, "\n")
     } else if act == "body-backspace" {
@@ -1668,12 +1986,119 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         a.resp_view.word_back(true)
     } else if act == "copy-body" || act == "copy-val" || act == "copy-name" || act == "copy-both" {
         a.degrade("clipboard copy — no clipboard API in std")
-    } else if act == "json-expand" || act == "json-collapse" || act == "json-copy-path" {
-        a.degrade("JSON tree lands S10 with responses")
+    } else if act == "json-expand" {
+        if tree_ensure(a) == TE_READY {
+            tree_expand_all(a.tree)
+        } else {
+            a.degrade("no JSON tree to expand")
+        }
+    } else if act == "json-collapse" {
+        if tree_ensure(a) == TE_READY {
+            tree_collapse_all(a.tree)
+        } else {
+            a.degrade("no JSON tree to collapse")
+        }
+    } else if act == "json-copy-path" {
+        a.degrade("clipboard copy — no clipboard API in std")
     } else if act == "save-response" {
         push_modal(a, MSaveResp)
     } else if act == "image-toggle" {
-        a.degrade("image preview unsupported")
+        // WI-0025: f2 cycles text → tree → image → text, skipping the
+        // modes the body doesn't support (ADR-0072/0073). Tree→image
+        // and image→tree can't fire — no body is both JSON and image.
+        if a.resp_image {
+            a.resp_image = false
+        } else if a.resp_tree {
+            a.resp_tree = false
+            if a.img_fmt != IFmtNone {
+                a.resp_image = true
+                img_ensure(a)
+            }
+        } else {
+            st := tree_ensure(a)
+            if st == TE_READY {
+                a.resp_tree = true
+                a.tree.sel = 0
+                a.tree.top = 0
+            } else if st == TE_NONE {
+                if a.img_fmt != IFmtNone {
+                    a.resp_image = true
+                    img_ensure(a)
+                } else {
+                    a.degrade("no alternate body view")
+                }
+            }
+        }
+    } else if act == "jtree-escape" {
+        if a.tree != nil && len(a.tree.filter) > 0 {
+            tree_apply_filter(a.tree, "")
+        }
+    } else if act == "img-up" {
+        img_scroll(a, -1)
+    } else if act == "img-down" {
+        img_scroll(a, 1)
+    } else if act == "img-pgup" {
+        img_scroll(a, -10)
+    } else if act == "img-pgdn" {
+        img_scroll(a, 10)
+    } else if act == "img-half-up" {
+        img_scroll(a, -5)
+    } else if act == "img-half-down" {
+        img_scroll(a, 5)
+    } else if act == "img-home" {
+        a.img_top = 0
+    } else if act == "img-end" {
+        img_scroll(a, 1000000)
+    } else if act == "jtree-up" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, -1)
+        }
+    } else if act == "jtree-down" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, 1)
+        }
+    } else if act == "jtree-left" {
+        if a.tree != nil {
+            tree_collapse_sel(a.tree)
+        }
+    } else if act == "jtree-right" {
+        if a.tree != nil {
+            tree_expand_sel(a.tree)
+        }
+    } else if act == "jtree-expand-all" {
+        if a.tree != nil {
+            tree_expand_all(a.tree)
+        }
+    } else if act == "jtree-collapse-all" {
+        if a.tree != nil {
+            tree_collapse_all(a.tree)
+        }
+    } else if act == "jtree-copy-val" || act == "jtree-copy-path" {
+        a.degrade("clipboard copy — no clipboard API in std")
+    } else if act == "jtree-home" {
+        if a.tree != nil {
+            tree_sel_home(a.tree)
+        }
+    } else if act == "jtree-end" {
+        if a.tree != nil {
+            tree_sel_end(a.tree)
+        }
+    } else if act == "jtree-pgup" {
+        if a.tree != nil {
+            tree_page(a.tree, -1)
+        }
+    } else if act == "jtree-pgdn" {
+        if a.tree != nil {
+            tree_page(a.tree, 1)
+        }
+    } else if act == "jtree-half-up" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, -5)
+        }
+    } else if act == "jtree-half-down" {
+        if a.tree != nil {
+            tree_sel_move(a.tree, 5)
+        }
     } else if act == "rows-up" {
         rows_move(a, -1, false)
     } else if act == "rows-down" {
@@ -1769,6 +2194,12 @@ fn active_kv(a: ref App) -> int {
             return 5
         }
     }
+    // WI-0026: the HTTP Body tab hosts the form_data KV table when
+    // that body kind is loaded (spec §2.1 — same machinery as the
+    // other KV tabs).
+    if n == "Body" && a.kind == KHttp && a.preq != nil && a.preq.body != nil && a.preq.body.has_form_data {
+        return 6
+    }
     return -1
 }
 
@@ -1792,6 +2223,28 @@ fn kv_move(a: mut App, d: int) {
         a.proto_files.move(d)
     } else if w == 5 {
         a.proto_paths.move(d)
+    } else if w == 6 {
+        a.form_kv.move(d)
+    }
+}
+
+// kv_reorder swaps the current row with its neighbor — alt+up/down
+// (WI-0026 spec §2.1). Bound only on the form_data Body tab, so other
+// KV surfaces keep alt+down → search-tabs. Commits any live cell edit
+// first, same as kv_move.
+fn kv_reorder(a: mut App, d: int) {
+    kv_commit(a)
+    w := active_kv(a)
+    if w == 0 {
+        a.headers.move_row(d)
+    } else if w == 1 {
+        a.query_kv.move_row(d)
+    } else if w == 3 {
+        a.oauth_kv.move_row(d)
+    } else if w == 6 {
+        if a.form_kv.move_row(d) {
+            pin_tab(a)
+        }
     }
 }
 
@@ -1804,6 +2257,8 @@ fn kv_col(a: mut App, c: int) {
         a.query_kv.col = c
     } else if w == 3 {
         a.oauth_kv.col = 1
+    } else if w == 6 {
+        a.form_kv.col = c
     }
     // proto lists are single-column — col stays 0
 }
@@ -1815,6 +2270,11 @@ fn kv_toggle(a: mut App) {
         a.headers.toggle()
     } else if w == 1 {
         a.query_kv.toggle()
+    } else if w == 6 {
+        if !a.form_kv.is_sentinel() {
+            a.form_kv.toggle()
+            pin_tab(a)
+        }
     }
 }
 
@@ -1829,6 +2289,11 @@ fn kv_del(a: mut App) {
         a.proto_files.del_row()
     } else if w == 5 {
         a.proto_paths.del_row()
+    } else if w == 6 {
+        if !a.form_kv.is_sentinel() {
+            a.form_kv.del_row()
+            pin_tab(a)
+        }
     }
 }
 
@@ -1858,6 +2323,8 @@ fn kv_begin_edit(a: mut App) {
         } else {
             a.proto_paths.begin_edit()
         }
+    } else if w == 6 {
+        a.form_kv.begin_edit()
     }
 }
 
@@ -1878,6 +2345,8 @@ fn kv_commit(a: mut App) {
         a.proto_files.commit_edit()
     } else if w == 5 {
         a.proto_paths.commit_edit()
+    } else if w == 6 {
+        a.form_kv.commit_edit()
     }
 }
 
@@ -1900,6 +2369,9 @@ fn kv_editing(a: ref App) -> bool {
     }
     if w == 5 {
         return a.proto_paths.editing
+    }
+    if w == 6 {
+        return a.form_kv.editing
     }
     return false
 }
@@ -1929,6 +2401,10 @@ fn kv_cell_bs(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.backspace()
         a.oauth_kv.apply_edit()
+    } else if w == 6 {
+        a.form_kv.ensure_edit()
+        a.form_kv.edit.backspace()
+        a.form_kv.apply_edit()
     }
 }
 
@@ -1954,6 +2430,10 @@ fn kv_cell_del(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.del_right()
         a.oauth_kv.apply_edit()
+    } else if w == 6 {
+        a.form_kv.ensure_edit()
+        a.form_kv.edit.del_right()
+        a.form_kv.apply_edit()
     }
 }
 
@@ -1974,6 +2454,9 @@ fn kv_cell_undo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.undo()
         a.oauth_kv.apply_edit()
+    } else if w == 6 {
+        a.form_kv.edit.undo()
+        a.form_kv.apply_edit()
     }
 }
 
@@ -1991,6 +2474,9 @@ fn kv_cell_redo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.redo()
         a.oauth_kv.apply_edit()
+    } else if w == 6 {
+        a.form_kv.edit.redo()
+        a.form_kv.apply_edit()
     }
 }
 
@@ -2101,6 +2587,12 @@ fn widget_wants_text(a: ref App) -> bool {
         }
         n := active_kv_name(a)
         if n == "Body" || n == "Message" {
+            // WI-0026: multipart parts are table rows (no inline
+            // text); file bodies take runes into body_file; form_data
+            // is already claimed by active_kv (w==6) above.
+            if n == "Body" && a.preq != nil && a.preq.body != nil && a.preq.body.has_multipart {
+                return false
+            }
             return true
         }
         if a.kind == KGraphql && (n == "Query" || n == "Variables") {
@@ -2135,6 +2627,12 @@ fn widget_text_char(a: mut App, ch: str) -> int {
         }
         n := active_kv_name(a)
         if n == "Body" || n == "Message" {
+            if n == "Body" && a.preq != nil && a.preq.body != nil && a.preq.body.has_file {
+                a.body_file.insert(ch)
+                a.file_stat = ""
+                pin_tab(a)
+                return ENone
+            }
             body_insert(a, ch)
             return ENone
         }
@@ -2184,6 +2682,8 @@ fn kv_type_char(a: mut App, ch: str) {
     } else if w == 5 {
         a.proto_paths.col = 0
         a.proto_paths.type_char(ch)
+    } else if w == 6 {
+        a.form_kv.type_char(ch)
     }
 }
 
@@ -2242,11 +2742,556 @@ fn sync_path_kv(a: mut App) {
     }
 }
 
-// body_locked — the buffer holds a non-editable placeholder (loaded
-// form_data/multipart/file body): keystrokes must not pretend to
-// edit what draft_to_request discards anyway.
+// ---------- WI-0026 multipart parts table + inspector ----------
+
+// part_sel_move clamps the parts-table cursor (boundary = no-op,
+// matching rows_move/KVTable.move conventions).
+fn part_sel_move(a: mut App, d: int) {
+    a.body_parts_sel = a.body_parts_sel + d
+    if a.body_parts_sel < 0 {
+        a.body_parts_sel = 0
+    }
+    if a.body_parts_sel >= len(a.body_parts) {
+        a.body_parts_sel = len(a.body_parts) - 1
+    }
+    if a.body_parts_sel < 0 {
+        a.body_parts_sel = 0
+    }
+}
+
+// part_add appends a valid Text part — is_file=false, enabled=true,
+// empty name/value (spec §2.3/ADR-0077 defaults).
+fn part_add(a: mut App) {
+    a.body_parts = push(a.body_parts, model.Part{name: "", value: "", file: "",
+        filename: "", content_type: "", enabled: true, is_file: false})
+    a.body_parts_sel = len(a.body_parts) - 1
+    pin_tab(a)
+}
+
+// part_toggle flips enabled on the selected part — disabled parts
+// persist in the list but are not sent (corpus §4.6/§5.2).
+fn part_toggle(a: mut App) {
+    i := a.body_parts_sel
+    if i < 0 || i >= len(a.body_parts) {
+        return
+    }
+    a.body_parts[i].enabled = !a.body_parts[i].enabled
+    pin_tab(a)
+}
+
+// part_del removes the selected part — no confirm, matching the KV
+// table's ctrl+x behavior (ADR-0077).
+fn part_del(a: mut App) {
+    i := a.body_parts_sel
+    if i < 0 || i >= len(a.body_parts) {
+        return
+    }
+    out := mkslice(model.Part, 0)
+    j := 0
+    for j < len(a.body_parts) {
+        if j != i {
+            out = push(out, a.body_parts[j])
+        }
+        j = j + 1
+    }
+    a.body_parts = out
+    if a.body_parts_sel >= len(a.body_parts) {
+        a.body_parts_sel = len(a.body_parts) - 1
+    }
+    if a.body_parts_sel < 0 {
+        a.body_parts_sel = 0
+    }
+    pin_tab(a)
+}
+
+// part_move swaps the selected part with its neighbor — alt+up/down
+// reorder; boundaries are no-ops and the cursor follows the part.
+fn part_move(a: mut App, d: int) {
+    i := a.body_parts_sel + d
+    if i < 0 || i >= len(a.body_parts) {
+        return
+    }
+    t := a.body_parts[a.body_parts_sel]
+    a.body_parts[a.body_parts_sel] = a.body_parts[i]
+    a.body_parts[i] = t
+    a.body_parts_sel = i
+    pin_tab(a)
+}
+
+// part_inspect_open seeds the inspector's scratch fields from the
+// selected part and pushes MPartInsp. The modal edits a COPY —
+// pi_commit writes back on close so escape semantics stay clean
+// (spec §2.3).
+fn part_inspect_open(a: mut App) {
+    i := a.body_parts_sel
+    if i < 0 || i >= len(a.body_parts) {
+        return
+    }
+    p := a.body_parts[i]
+    a.pi_part = i
+    a.pi_tab_file = p.is_file
+    a.pi_name = new_line_edit(p.name)
+    a.pi_value = new_line_edit(p.value)
+    a.pi_path = new_line_edit(p.file)
+    a.pi_filename = new_line_edit(p.filename)
+    a.pi_ctype = new_line_edit(p.content_type)
+    a.pi_enabled = p.enabled
+    a.pi_field = 0
+    a.pi_stat = ""
+    if a.pi_tab_file && len(a.pi_path.text) > 0 {
+        // initial stat (spec §2.3): missing shows as a hint only.
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a), false)
+    }
+    push_modal(a, MPartInsp)
+}
+
+// pi_set_file switches the type tab — clears the other field so the
+// exactly-one-of value|file invariant always holds (spec §2.3 pin):
+// Text tab → file "", File tab → value "". name/filename/content_
+// type/enabled survive the switch.
+fn pi_set_file(a: mut App, on: bool) {
+    if on == a.pi_tab_file {
+        return
+    }
+    a.pi_tab_file = on
+    // Scratch fields keep their text across type flips — commit
+    // still enforces the serialized value|file exclusivity, so a
+    // Text→File→Text round-trip loses nothing. The stat hint
+    // refreshes for the path that survives into the File tab; no
+    // pin here — pi_commit's field diff owns preview dirtiness.
+    if on && len(a.pi_path.text) > 0 {
+        a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a), false)
+    } else {
+        a.pi_stat = ""
+    }
+}
+
+// hdr_safe strips only characters that cannot occur in a wire header
+// line. Quotes and backslashes survive verbatim here — render_multipart
+// quoted-string-escapes them at the wire layer — so editing a part no
+// longer silently rewrites real filenames or names.
+fn hdr_safe(s: str) -> str {
+    out := "" as []byte
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 13 || c == 10 {
+            i = i + 1
+            continue
+        }
+        out = push(out, c)
+        i = i + 1
+    }
+    return out as str
+}
+
+// pi_commit writes the scratch fields back into the part — the
+// value|file invariant is enforced again here defensively: the
+// inactive field is always written "".
+fn pi_commit(a: mut App) {
+    i := a.pi_part
+    if i < 0 || i >= len(a.body_parts) {
+        return
+    }
+    orig := a.body_parts[i]
+    p := orig
+    // sanitize only edited fields — the part still holds the loaded
+    // values, so an unchanged scratch writes back verbatim and an
+    // open+close is a no-op.
+    if a.pi_name.text != p.name {
+        p.name = hdr_safe(a.pi_name.text)
+    }
+    if a.pi_filename.text != p.filename {
+        p.filename = hdr_safe(a.pi_filename.text)
+    }
+    if a.pi_ctype.text != p.content_type {
+        p.content_type = hdr_safe(a.pi_ctype.text)
+    }
+    p.enabled = a.pi_enabled
+    p.is_file = a.pi_tab_file
+    if a.pi_tab_file {
+        if a.pi_path.text != p.file {
+            p.file = hdr_safe(a.pi_path.text)
+        }
+        p.value = ""
+    } else {
+        p.value = a.pi_value.text
+        p.file = ""
+    }
+    a.body_parts[i] = p
+    if p.name != orig.name || p.filename != orig.filename || p.content_type != orig.content_type ||
+        p.enabled != orig.enabled || p.is_file != orig.is_file || p.file != orig.file || p.value != orig.value {
+        pin_tab(a)
+    }
+}
+
+// pi_le_text reads the active text field — used to distinguish real
+// mutations from no-op destructive edits for preview pinning.
+fn pi_le_text(a: ref App) -> str {
+    f := a.pi_field
+    if f == 1 {
+        return a.pi_name.text
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return a.pi_path.text
+        }
+        return a.pi_value.text
+    }
+    if f == 3 {
+        return a.pi_filename.text
+    }
+    if f == 4 {
+        return a.pi_ctype.text
+    }
+    return ""
+}
+
+// pi_le_* route text editing to the LineEdit behind the active field
+// (1 name, 2 value|path per tab, 3 filename, 4 content type; fields
+// 0 type and 5 enabled are toggles, not text).
+fn pi_le_insert(a: mut App, ch: str) {
+    before := pi_le_text(a)
+    f := a.pi_field
+    if f == 1 {
+        a.pi_name.insert(ch)
+    } else if f == 2 {
+        if a.pi_tab_file {
+            a.pi_path.insert(ch)
+            a.pi_stat = ""
+        } else {
+            a.pi_value.insert(ch)
+        }
+    } else if f == 3 {
+        a.pi_filename.insert(ch)
+    } else if f == 4 {
+        a.pi_ctype.insert(ch)
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
+}
+
+fn pi_le_bs(a: mut App) {
+    before := pi_le_text(a)
+    f := a.pi_field
+    if f == 1 {
+        a.pi_name.backspace()
+    } else if f == 2 {
+        if a.pi_tab_file {
+            a.pi_path.backspace()
+            a.pi_stat = ""
+        } else {
+            a.pi_value.backspace()
+        }
+    } else if f == 3 {
+        a.pi_filename.backspace()
+    } else if f == 4 {
+        a.pi_ctype.backspace()
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
+}
+
+fn pi_le_del(a: mut App) {
+    before := pi_le_text(a)
+    f := a.pi_field
+    if f == 1 {
+        a.pi_name.del_right()
+    } else if f == 2 {
+        if a.pi_tab_file {
+            a.pi_path.del_right()
+            a.pi_stat = ""
+        } else {
+            a.pi_value.del_right()
+        }
+    } else if f == 3 {
+        a.pi_filename.del_right()
+    } else if f == 4 {
+        a.pi_ctype.del_right()
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
+}
+
+// pi_le_word moves the active field's cursor by a word (fields 0/5
+// are toggles — no-op). Cursor-only: no pin, no stat drop.
+fn pi_le_word(a: mut App, fwd: bool) {
+    f := a.pi_field
+    if f == 1 {
+        if fwd {
+            a.pi_name.word_fwd()
+        } else {
+            a.pi_name.word_back()
+        }
+    } else if f == 2 {
+        if a.pi_tab_file {
+            if fwd {
+                a.pi_path.word_fwd()
+            } else {
+                a.pi_path.word_back()
+            }
+        } else {
+            if fwd {
+                a.pi_value.word_fwd()
+            } else {
+                a.pi_value.word_back()
+            }
+        }
+    } else if f == 3 {
+        if fwd {
+            a.pi_filename.word_fwd()
+        } else {
+            a.pi_filename.word_back()
+        }
+    } else if f == 4 {
+        if fwd {
+            a.pi_ctype.word_fwd()
+        } else {
+            a.pi_ctype.word_back()
+        }
+    }
+}
+
+// pi_le_cut applies a deleting op to the active text field —
+// "word" back-delete, "start"/"end" kill ranges, "undo"/"redo"
+// history steps (fields 0/5 no-op). A real text change pins the
+// preview; file-path edits drop the stat hint.
+fn pi_le_cut(a: mut App, op: str) {
+    before := pi_le_text(a)
+    f := a.pi_field
+    if f == 1 {
+        if op == "word" {
+            a.pi_name.del_word_back()
+        } else if op == "start" {
+            a.pi_name.del_to_start()
+        } else if op == "end" {
+            a.pi_name.del_to_end()
+        } else if op == "undo" {
+            a.pi_name.undo()
+        } else {
+            a.pi_name.redo()
+        }
+    } else if f == 2 {
+        if a.pi_tab_file {
+            if op == "word" {
+                a.pi_path.del_word_back()
+            } else if op == "start" {
+                a.pi_path.del_to_start()
+            } else if op == "end" {
+                a.pi_path.del_to_end()
+            } else if op == "undo" {
+                a.pi_path.undo()
+            } else {
+                a.pi_path.redo()
+            }
+            a.pi_stat = ""
+        } else {
+            if op == "word" {
+                a.pi_value.del_word_back()
+            } else if op == "start" {
+                a.pi_value.del_to_start()
+            } else if op == "end" {
+                a.pi_value.del_to_end()
+            } else if op == "undo" {
+                a.pi_value.undo()
+            } else {
+                a.pi_value.redo()
+            }
+        }
+    } else if f == 3 {
+        if op == "word" {
+            a.pi_filename.del_word_back()
+        } else if op == "start" {
+            a.pi_filename.del_to_start()
+        } else if op == "end" {
+            a.pi_filename.del_to_end()
+        } else if op == "undo" {
+            a.pi_filename.undo()
+        } else {
+            a.pi_filename.redo()
+        }
+    } else if f == 4 {
+        if op == "word" {
+            a.pi_ctype.del_word_back()
+        } else if op == "start" {
+            a.pi_ctype.del_to_start()
+        } else if op == "end" {
+            a.pi_ctype.del_to_end()
+        } else if op == "undo" {
+            a.pi_ctype.undo()
+        } else {
+            a.pi_ctype.redo()
+        }
+    }
+    if pi_le_text(a) != before {
+        pin_tab(a)
+    }
+}
+
+fn pi_le_move(a: mut App, to: int, shift: bool) {
+    f := a.pi_field
+    if f == 1 {
+        a.pi_name.move(to, shift)
+    } else if f == 2 {
+        if a.pi_tab_file {
+            a.pi_path.move(to, shift)
+        } else {
+            a.pi_value.move(to, shift)
+        }
+    } else if f == 3 {
+        a.pi_filename.move(to, shift)
+    } else if f == 4 {
+        a.pi_ctype.move(to, shift)
+    }
+}
+
+fn pi_le_cur(a: ref App) -> int {
+    f := a.pi_field
+    if f == 1 {
+        return a.pi_name.cur
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return a.pi_path.cur
+        }
+        return a.pi_value.cur
+    }
+    if f == 3 {
+        return a.pi_filename.cur
+    }
+    if f == 4 {
+        return a.pi_ctype.cur
+    }
+    return 0
+}
+
+fn pi_le_len(a: ref App) -> int {
+    f := a.pi_field
+    if f == 1 {
+        return len(a.pi_name.text)
+    }
+    if f == 2 {
+        if a.pi_tab_file {
+            return len(a.pi_path.text)
+        }
+        return len(a.pi_value.text)
+    }
+    if f == 3 {
+        return len(a.pi_filename.text)
+    }
+    if f == 4 {
+        return len(a.pi_ctype.text)
+    }
+    return 0
+}
+
+// pi_field_step cycles the inspector field cursor — tab/shift+tab
+// and up/down all land here (ADR-0077: tab cycles the six fields;
+// up/down keep table-row meaning on the parts table itself).
+fn pi_field_step(a: mut App, d: int) {
+    a.pi_field = a.pi_field + d
+    if a.pi_field < 0 {
+        a.pi_field = 5
+    }
+    if a.pi_field > 5 {
+        a.pi_field = 0
+    }
+}
+
+fn pi_action(a: mut App, act: str) -> int {
+    if act == "pi-close" {
+        // escape/enter/ctrl+x all commit + close (spec §2.3).
+        pi_commit(a)
+        pop_modal(a)
+        return ENone
+    }
+    if act == "pi-next" {
+        pi_field_step(a, 1)
+    } else if act == "pi-prev" {
+        pi_field_step(a, -1)
+    } else if act == "pi-left" || act == "pi-right" {
+        if a.pi_field == 0 {
+            // type tabs: right → File, left → Text
+            pi_set_file(a, act == "pi-right")
+        } else if a.pi_field == 5 {
+            a.pi_enabled = !a.pi_enabled
+        } else {
+            d := 1
+            if act == "pi-left" {
+                d = -1
+            }
+            pi_le_move(a, pi_le_cur(a) + d, false)
+        }
+    } else if act == "pi-sel-left" || act == "pi-sel-right" {
+        d := 1
+        if act == "pi-sel-left" {
+            d = -1
+        }
+        pi_le_move(a, pi_le_cur(a) + d, true)
+    } else if act == "pi-home" {
+        pi_le_move(a, 0, false)
+    } else if act == "pi-end" {
+        pi_le_move(a, pi_le_len(a), false)
+    } else if act == "pi-backspace" {
+        pi_le_bs(a)
+    } else if act == "pi-del" {
+        pi_le_del(a)
+    } else if act == "pi-word-back" {
+        pi_le_word(a, false)
+    } else if act == "pi-word-fwd" {
+        pi_le_word(a, true)
+    } else if act == "pi-del-word" {
+        pi_le_cut(a, "word")
+    } else if act == "pi-del-start" {
+        pi_le_cut(a, "start")
+    } else if act == "pi-del-end" {
+        pi_le_cut(a, "end")
+    } else if act == "pi-undo" {
+        pi_le_cut(a, "undo")
+    } else if act == "pi-redo" {
+        pi_le_cut(a, "redo")
+    } else if act == "pi-sel-home" {
+        pi_le_move(a, 0, true)
+    } else if act == "pi-sel-end" {
+        pi_le_move(a, pi_le_len(a), true)
+    } else if act == "pi-stat" {
+        // f5: File tab + non-empty path only — Text tab/empty is a
+        // no-op; missing files show "missing" without disabling.
+        if a.pi_tab_file && len(a.pi_path.text) > 0 {
+            a.pi_stat = file_stat_hint(a.coll_dir, a.pi_path.text, a.env, sub_body_vars(a), true)
+        } else {
+            a.pi_stat = ""
+        }
+    }
+    return ENone
+}
+
+// body_locked — per-kind (WI-0026/spec §4): the raw `content`
+// textarea path is unchanged; form_data/multipart/file bodies are
+// editable through their own widgets so keystrokes must not pretend
+// to edit the (empty) placeholder buffer. Only a body block with NO
+// recognized kind stays locked.
 fn body_locked(a: ref App) -> bool {
-    return a.preq != nil && a.preq.body != nil && !a.preq.body.has_content
+    if a.preq == nil || a.preq.body == nil || a.preq.body.has_content {
+        return false
+    }
+    return !a.preq.body.has_form_data && !a.preq.body.has_multipart && !a.preq.body.has_file
+}
+
+// sub_body_vars mirrors collection.subbody_on for the stat hint —
+// substitute_body_variables off means send sees the literal $-text.
+fn sub_body_vars(a: ref App) -> bool {
+    return a.preq == nil || a.preq.options == nil || a.preq.options.substitute_body_variables
+}
+
+// body_nontext — the loaded body kind owns a dedicated editor (KV
+// table / parts table+inspector / path field), never the line buffer.
+fn body_nontext(a: ref App) -> bool {
+    return a.preq != nil && a.preq.body != nil &&
+        (a.preq.body.has_form_data || a.preq.body.has_multipart || a.preq.body.has_file)
 }
 
 // body editor: the S9 body area is a TextView buffer the focused
@@ -2254,7 +3299,7 @@ fn body_locked(a: ref App) -> bool {
 // pairing handled at line level. GraphQL Query/Variables reuse the
 // same line-level editor against their own TextViews.
 fn body_insert(a: mut App, ch: str) {
-    if body_locked(a) {
+    if body_locked(a) || body_nontext(a) {
         return
     }
     pin_tab(a)
@@ -2344,7 +3389,7 @@ fn auto_indent(after: str, ln: str) -> str {
 }
 
 fn body_backspace(a: mut App) {
-    if body_locked(a) {
+    if body_locked(a) || body_nontext(a) {
         return
     }
     pin_tab(a)
@@ -2454,6 +3499,9 @@ fn modal_wants_text(a: ref App, m: int) -> bool {
     if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         return true
     }
+    if m == MPartInsp {
+        return true
+    }
     if m == MPalette || m == MSaveReq {
         return true
     }
@@ -2467,6 +3515,10 @@ fn modal_wants_text(a: ref App, m: int) -> bool {
 }
 
 fn modal_text_char(a: mut App, m: int, ch: str) {
+    if m == MPartInsp {
+        pi_le_insert(a, ch)
+        return
+    }
     if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         mline_char(a, m, ch)
         return
@@ -2545,6 +3597,11 @@ fn save_field_len(a: ref App) -> int {
 
 fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     if act == "modal-close" {
+        if m == MSearch && a.resp_tree && a.tree != nil && len(a.tree.filter) > 0 {
+            tree_apply_filter(a.tree, "")
+            pop_modal(a)
+            return ENone
+        }
         if m == MVariables && a.vars_filtering {
             a.vars_filtering = false
             a.vars_filter = new_line_edit("")
@@ -2577,6 +3634,9 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
             confirm_yes(a)
         }
         return ENone
+    }
+    if m == MPartInsp {
+        return pi_action(a, act)
     }
     if m == MSaveReq {
         return save_action(a, act)
@@ -2636,6 +3696,16 @@ fn modal_action(a: mut App, m: int, act: str, ev: term.KeyEvent) -> int {
     }
     if m == MSearch {
         if act == "tvsearch-commit" {
+            if a.resp_tree && a.tree != nil {
+                // WI-0024: same modal doubles as the JSONPath filter —
+                // empty query clears, parse errors toast and keep text.
+                tree_apply_filter(a.tree, a.resp_search.text)
+                if a.tree.filter_bad {
+                    a.toast(2, "invalid JSONPath")
+                }
+                pop_modal(a)
+                return ENone
+            }
             a.resp_view.do_search(a.resp_search.text)
             // land on the first hit at/after the cursor (vim semantics),
             // not blindly on hits[0]; wrap when none follows.
@@ -3038,8 +4108,10 @@ fn run_named_action(a: mut App, act: str) -> int {
         return ENone
     }
     if act == "body-ct" {
-        if a.kind == KHttp {
+        if a.kind == KHttp && !body_nontext(a) {
             push_modal(a, MBodyCT)
+        } else if a.kind == KHttp {
+            a.toast(0, "Body content type does not apply to this body kind")
         } else {
             a.toast(0, "Body content type applies to HTTP requests")
         }

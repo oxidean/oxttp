@@ -1,0 +1,425 @@
+package main
+
+// WI-0025 — corpus §4.14 response_image.go support: format sniff,
+// decode gate (ADR-0073), and the pixel→xterm-256 half-block cell
+// mapping (ADR-0074). Decode coverage is whatever std/image ships
+// (PNG + BMP); JPEG/GIF/WebP degrade to the honest notice pane.
+
+import "std/image"
+
+import "std/image/color"
+
+// Format tags — decode-supported AND degrade-known formats share the
+// enum so the notice pane can name the format (ADR-0073). Int consts
+// match the repo's kind-tag idiom (JNode.kind, TE_*).
+let IFmtNone = 0
+let IFmtPng = 1
+let IFmtBmp = 2
+let IFmtJpeg = 3
+let IFmtGif = 4
+let IFmtWebp = 5
+
+// Corpus caps, enforced oxttp-side: std/image's own encoded limit is
+// ~72 MiB — looser than the pinned 32 MiB, so the check runs BEFORE
+// decodebytes. image_max_pixels already equals the 16 MP corpus cap.
+let IMG_MAX_ENCODED = 33554432
+let IMG_MAX_SIDE = 16384
+let IMG_MAX_PIXELS = 16777216
+
+// ImgPix is the decoded raster kept for rendering: non-premultiplied
+// RGBA, 4 bytes per pixel row-major. Rasterized once at install so the
+// per-frame render never touches the image.Image interface — and so
+// draft restore can drop it (pixels aren't draft-serializable, same
+// contract as the JSON tree's JVal, ADR-0072).
+struct ImgPix { w: int, h: int, pix: []byte }
+
+// ImgCell is one terminal cell of the half-block preview: the top
+// pixel quantized into fg, the bottom into bg — both xterm-256
+// indices 0..255 (render adds the 256 bias for term's SGR encoding).
+struct ImgCell { fg: int, bg: int }
+
+// ImgDec is img_decode's result — oxl multi-return is [v,err] only.
+struct ImgDec { img: own ImgPix, fmt: int, notice: str }
+
+// img_fmt_name — display name for the notice pane and save extension.
+fn img_fmt_name(fmt: int) -> str {
+    if fmt == IFmtPng {
+        return "PNG"
+    }
+    if fmt == IFmtBmp {
+        return "BMP"
+    }
+    if fmt == IFmtJpeg {
+        return "JPEG"
+    }
+    if fmt == IFmtGif {
+        return "GIF"
+    }
+    if fmt == IFmtWebp {
+        return "WebP"
+    }
+    return ""
+}
+
+// img_ext — save-path extension for the sniffed format (corpus
+// response_save.go appends the common image extensions).
+fn img_ext(fmt: int) -> str {
+    if fmt == IFmtPng {
+        return ".png"
+    }
+    if fmt == IFmtBmp {
+        return ".bmp"
+    }
+    if fmt == IFmtJpeg {
+        return ".jpg"
+    }
+    if fmt == IFmtGif {
+        return ".gif"
+    }
+    if fmt == IFmtWebp {
+        return ".webp"
+    }
+    return ""
+}
+
+// img_ct_fmt classifies a Content-Type header value: "image/<sub>"
+// (parameters stripped) maps to the known formats; anything else —
+// including unknown image/* subtypes — is IFmtNone.
+fn img_ct_fmt(ct: str) -> int {
+    l := lower_ascii(ct)
+    i := 0
+    for i < len(l) && byteat(l, i) != 59 && byteat(l, i) != 32 && byteat(l, i) != 9 {
+        i = i + 1
+    }
+    mt := l
+    if i < len(l) {
+        mt = substr(l, 0, i)
+    }
+    if substr(mt, 0, 6) != "image/" {
+        return IFmtNone
+    }
+    sub := substr(mt, 6, len(mt))
+    if sub == "png" {
+        return IFmtPng
+    }
+    if sub == "bmp" || sub == "x-ms-bmp" {
+        return IFmtBmp
+    }
+    if sub == "jpeg" || sub == "jpg" || sub == "pjpeg" {
+        return IFmtJpeg
+    }
+    if sub == "gif" {
+        return IFmtGif
+    }
+    if sub == "webp" {
+        return IFmtWebp
+    }
+    return IFmtNone
+}
+
+// img_sniff — magic-byte table first, content-type `image/*` as the
+// fallback classifier when magic is absent. Magic bytes win over a
+// lying content-type (spec §Format model).
+fn img_sniff(body: []byte, content_type: str) -> int {
+    n := len(body)
+    if n >= 4 && body[0] == 137 && body[1] == 80 && body[2] == 78 && body[3] == 71 {
+        return IFmtPng
+    }
+    if n >= 2 && body[0] == 66 && body[1] == 77 {
+        return IFmtBmp
+    }
+    if n >= 3 && body[0] == 255 && body[1] == 216 && body[2] == 255 {
+        return IFmtJpeg
+    }
+    // byte compares throughout — `[]byte as str` is not NUL-safe, and
+    // RIFF/WebP headers are full of NUL bytes.
+    if n >= 6 && body[0] == 71 && body[1] == 73 && body[2] == 70 && body[3] == 56 &&
+        (body[4] == 55 || body[4] == 57) && body[5] == 97 {
+        return IFmtGif
+    }
+    if n >= 12 && body[0] == 82 && body[1] == 73 && body[2] == 70 && body[3] == 70 &&
+        body[8] == 87 && body[9] == 69 && body[10] == 66 && body[11] == 80 {
+        return IFmtWebp
+    }
+    return img_ct_fmt(content_type)
+}
+
+// img_decode runs the decode gate in order (spec §Format model):
+// encoded-size cap BEFORE decodebytes, then decode, then the
+// post-decode 16384 px-side / 16 MP check. Every failure lands on
+// the degrade path — a notice string, never a crash.
+fn img_decode(body: []byte, content_type: str) -> ImgDec {
+    d := ImgDec{img: nil, fmt: IFmtNone, notice: ""}
+    fmt := img_sniff(body, content_type)
+    if fmt == IFmtNone {
+        return d
+    }
+    d.fmt = fmt
+    nm := img_fmt_name(fmt)
+    if len(body) > IMG_MAX_ENCODED {
+        d.notice = nm + " body exceeds the 32 MiB preview limit — `s` saves the original bytes"
+        return d
+    }
+    if fmt == IFmtJpeg || fmt == IFmtGif || fmt == IFmtWebp {
+        d.notice = "preview unsupported for " + nm + " — `s` saves the original bytes"
+        return d
+    }
+    [im, e] = image.decodebytes(body)
+    if e != nil {
+        d.notice = nm + " decode failed — `s` saves the original bytes"
+        return d
+    }
+    r := im.bounds()
+    w := r.dx()
+    h := r.dy()
+    if w > IMG_MAX_SIDE || h > IMG_MAX_SIDE || w * h > IMG_MAX_PIXELS {
+        d.notice = nm + " exceeds preview dimension limits — `s` saves the original bytes"
+        return d
+    }
+    p := new(ImgPix)
+    p.w = w
+    p.h = h
+    p.pix = mkslice(byte, w * h * 4)
+    y := 0
+    for y < h {
+        x := 0
+        for x < w {
+            c := im.at(x, y)
+            n := color.unpremul16(c.rgba())
+            j := (y * w + x) * 4
+            p.pix[j] = n.r as byte
+            p.pix[j + 1] = n.g as byte
+            p.pix[j + 2] = n.b as byte
+            p.pix[j + 3] = n.a as byte
+            x = x + 1
+        }
+        y = y + 1
+    }
+    d.img = p
+    return d
+}
+
+// img_ensure lazily re-decodes the raster after a draft restore
+// dropped it (same contract as tree_ensure, ADR-0072). Only the
+// decode-supported formats re-enter here — degrade formats carry
+// their notice in img_notice and have no pixels to rebuild. The
+// resp_body str holds the raw wire bytes; `as []byte` round-trips.
+fn img_ensure(a: mut App) {
+    if a.img != nil || !a.resp_image {
+        return
+    }
+    // A non-empty notice means decode already ran and failed/gated —
+    // without this latch a hostile or oversized image re-decodes on
+    // every rendered frame.
+    if len(a.img_notice) > 0 {
+        return
+    }
+    if a.img_fmt != IFmtPng && a.img_fmt != IFmtBmp {
+        return
+    }
+    dec := img_decode(a.resp_body as []byte, "")
+    if dec.img != nil {
+        a.img = dec.img
+    }
+    if len(dec.notice) > 0 {
+        a.img_notice = dec.notice
+    }
+}
+
+// ---------- pixel → xterm-256 cell mapping (ADR-0074) ----------
+
+// img_q6 maps an 8-bit channel to the 0..5 cube index — the standard
+// xterm-256 thresholds (48/115 breakpoints, 40-wide steps above).
+fn img_q6(v: int) -> int {
+    if v < 48 {
+        return 0
+    }
+    if v < 115 {
+        return 1
+    }
+    q := (v - 35) / 40
+    if q > 5 {
+        q = 5
+    }
+    return q
+}
+
+// img_cube decodes a 0..5 cube index back to its 8-bit level.
+fn img_cube(q: int) -> int {
+    if q == 0 {
+        return 0
+    }
+    return 55 + 40 * q
+}
+
+// img_quantize picks the nearer of the 6×6×6 colour cube and the
+// 24-step grayscale ramp (232..255) by squared RGB distance — the
+// usual xterm-256 approximation.
+fn img_quantize(r: int, g: int, b: int) -> int {
+    qr := img_q6(r)
+    qg := img_q6(g)
+    qb := img_q6(b)
+    cr := img_cube(qr)
+    cg := img_cube(qg)
+    cb := img_cube(qb)
+    cube := 16 + 36 * qr + 6 * qg + qb
+    dcb := (r - cr) * (r - cr) + (g - cg) * (g - cg) + (b - cb) * (b - cb)
+    avg := (r + g + b) / 3
+    // gray ramp: index i → level 8 + 10*i, i in 0..23
+    gi := (avg - 8 + 5) / 10
+    if gi < 0 {
+        gi = 0
+    }
+    if gi > 23 {
+        gi = 23
+    }
+    gv := 8 + 10 * gi
+    gray := 232 + gi
+    dgy := (r - gv) * (r - gv) + (g - gv) * (g - gv) + (b - gv) * (b - gv)
+    if dgy < dcb {
+        return gray
+    }
+    return cube
+}
+
+// img_sample box-averages the source rect feeding sample (sx, sy) of
+// an outW×outH grid and returns packed RGB (r*65536+g*256+b) with
+// alpha composited over (br,bg,bb). Every source pixel lands in
+// exactly one sample, so a full grid build costs O(src px) once —
+// the caller caches the result per (cols, rows).
+fn img_sample(p: ref ImgPix, outW: int, outH: int, sx: int, sy: int, br: int, bg: int, bb: int) -> int {
+    x0 := sx * p.w / outW
+    x1 := (sx + 1) * p.w / outW
+    if x1 <= x0 {
+        x1 = x0 + 1
+    }
+    y0 := sy * p.h / outH
+    y1 := (sy + 1) * p.h / outH
+    if y1 <= y0 {
+        y1 = y0 + 1
+    }
+    if x1 > p.w {
+        x1 = p.w
+    }
+    if y1 > p.h {
+        y1 = p.h
+    }
+    sr := 0
+    sg := 0
+    sb := 0
+    n := 0
+    yy := y0
+    for yy < y1 {
+        xx := x0
+        for xx < x1 {
+            i := (yy * p.w + xx) * 4
+            a := p.pix[i + 3] as int
+            r := p.pix[i] as int
+            g := p.pix[i + 1] as int
+            b := p.pix[i + 2] as int
+            if a < 255 {
+                // composite onto the theme stand-in bg (light theme →
+                // white, dark → black; the terminal default is the
+                // real backdrop either way)
+                r = (r * a + br * (255 - a)) / 255
+                g = (g * a + bg * (255 - a)) / 255
+                b = (b * a + bb * (255 - a)) / 255
+            }
+            sr = sr + r
+            sg = sg + g
+            sb = sb + b
+            n = n + 1
+            xx = xx + 1
+        }
+        yy = yy + 1
+    }
+    if n == 0 {
+        return 0
+    }
+    return (sr / n) * 65536 + (sg / n) * 256 + (sb / n)
+}
+
+// img_grid renders the raster to a cols×rows grid of half-block
+// cells: each cell covers two sample rows (▀ = top fg / bottom bg),
+// box-averaged down to at most cols × 2*rows samples (ADR-0074).
+fn img_grid(p: ref ImgPix, cols: int, rows: int, br: int, bg: int, bb: int) -> []ImgCell {
+    out := mkslice(ImgCell, 0)
+    if cols <= 0 || rows <= 0 || p.w <= 0 || p.h <= 0 {
+        return out
+    }
+    out = mkslice(ImgCell, cols * rows)
+    sh := rows * 2
+    cy := 0
+    for cy < rows {
+        cx := 0
+        for cx < cols {
+            t := img_sample(p, cols, sh, cx, cy * 2, br, bg, bb)
+            bo := img_sample(p, cols, sh, cx, cy * 2 + 1, br, bg, bb)
+            tr := t / 65536
+            tg := (t / 256) % 256
+            tb := t % 256
+            br2 := bo / 65536
+            bg2 := (bo / 256) % 256
+            bb2 := bo % 256
+            out[cy * cols + cx] = ImgCell{fg: img_quantize(tr, tg, tb), bg: img_quantize(br2, bg2, bb2)}
+            cx = cx + 1
+        }
+        cy = cy + 1
+    }
+    return out
+}
+
+// img_note_count / img_note_line — the degrade notice is \n-separated
+// text; the notice pane scrolls it with the body nav keys.
+fn img_note_count(s: str) -> int {
+    if len(s) == 0 {
+        return 0
+    }
+    n := 1
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == 10 {
+            n = n + 1
+        }
+        i = i + 1
+    }
+    return n
+}
+
+fn img_note_line(s: str, idx: int) -> str {
+    cur := 0
+    start := 0
+    i := 0
+    for i <= len(s) {
+        if i == len(s) || byteat(s, i) == 10 {
+            if cur == idx {
+                return substr(s, start, i)
+            }
+            cur = cur + 1
+            start = i + 1
+        }
+        i = i + 1
+    }
+    return ""
+}
+
+// img_scroll moves the notice-pane window by d lines, clamped to the
+// notice length and the last-rendered visible height.
+fn img_scroll(a: mut App, d: int) {
+    n := img_note_count(a.img_notice)
+    vh := a.img_vis
+    if vh <= 0 {
+        vh = 20
+    }
+    max := n - vh
+    if max < 0 {
+        max = 0
+    }
+    a.img_top = a.img_top + d
+    if a.img_top < 0 {
+        a.img_top = 0
+    }
+    if a.img_top > max {
+        a.img_top = max
+    }
+}

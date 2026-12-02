@@ -5,6 +5,7 @@ package main
 // must be declared before embedders (App embeds every widget type).
 // Order here is the dependency order.
 
+import "github.com/oxidean/oxttp/core/capture"
 import "github.com/oxidean/oxttp/core/collection"
 import "github.com/oxidean/oxttp/core/config"
 import "github.com/oxidean/oxttp/core/env"
@@ -119,6 +120,12 @@ struct RDraft {
     resp_view: TextView,
     resp_rows: ListCur,
     resp_events: []model.StreamEvent, // SSE/stream log; nil for unary
+    resp_tree: bool,      // body view mode: JSON tree instead of text (WI-0024)
+    tree: own JTree,      // JSON tree state; nil until built/rebuilt
+    resp_image: bool,     // body view mode: image preview/notice (WI-0025)
+    img: own ImgPix,      // decoded raster; nil = degrade or not yet rebuilt
+    img_fmt: int,         // sniffed format (IFmt*); IFmtNone = not an image
+    img_notice: str,      // degrade-pane text; "" = decoded preview
     resp_is_sse: bool,   // response CT was text/event-stream → "Events" label
     resp_is_grpc: bool,  // gRPC response → "Trailers" label on the cookie slot
     msg_detail: int,     // >=0 = inspecting that event's body
@@ -129,6 +136,7 @@ struct RDraft {
     resp_ck_rows: []str,
     resp_tlr_rows: []str, // gRPC trailers (grpc-status/grpc-message first)
     resp_tr_rows: []str,
+    pi_open: bool,   // MPartInsp was open at capture — restore re-opens it
     // stream-kind editors (gRPC Proto tab / WS draft, corpus §4.1/T1)
     grpc_method: LineEdit,
     grpc_authority: LineEdit,
@@ -144,9 +152,68 @@ struct RDraft {
     oauth_status: str, // safe session authorization status/notes
     opts_text: str,  // read-only Options pane render
     info_text: str,  // Info pane render (description et al.)
+    // WI-0026 body editors — per-kind widget state seeded by
+    // draft_from_request; body_seed bits (1 form_data, 2 multipart,
+    // 4 file) mark which loaded kind the widgets own so
+    // draft_to_request never writes an unseeded table over the file.
+    form_kv: KVTable,
+    body_parts: []model.Part,
+    body_parts_sel: int,
+    body_parts_top: int,
+    body_file: LineEdit,
+    file_stat: str,
+    body_seed: int,
+    // MPartInsp inspector scratch state — edits a copy of the part,
+    // commits back on close (spec §2.3/ADR-0075).
+    pi_part: int,
+    pi_field: int,    // 0 type, 1 name, 2 value|path, 3 filename, 4 ctype, 5 enabled
+    pi_tab_file: bool,
+    pi_name: LineEdit,
+    pi_value: LineEdit,
+    pi_path: LineEdit,
+    pi_filename: LineEdit,
+    pi_ctype: LineEdit,
+    pi_enabled: bool,
+    pi_stat: str,
     preq: own collection.PRequest,
     resp_size: int,
     elapsed_ms: float,
+}
+
+// JNode is one visible row of the JSON tree body view (WI-0024,
+// corpus §4.14 response_json.go). path identifies the node for
+// expand/filter state; kind mirrors capture.JVal kinds
+// (0 null 1 bool 2 num 3 str 4 obj 5 arr).
+struct JNode {
+    path: capture.JPath,
+    depth: int,
+    key: str,         // member key, or "[i]" for array elements
+    kind: int,
+    preview: str,     // scalar literal or "{n}"/"[n]" summary
+    has_kids: bool,
+    expanded: bool,
+    hit: bool,        // exact JSONPath filter match
+}
+
+// JTree is the JSON-tree body view state (ADR-0071/0072). root owns the
+// parsed document; rows is the flattened visible window content;
+// expanded holds JPaths of open containers; hits/filter_bad carry the
+// last applied JSONPath filter.
+struct JTree {
+    root: own capture.JVal,
+    rows: []JNode,
+    sel: int,
+    top: int,
+    expanded: []capture.JPath,
+    filter: str,
+    hits: []capture.JPath,
+    filter_bad: bool,
+    node_count: int,
+    capped: bool,
+    vis_h: int,        // visible rows window — set by render each frame
+    exp_keys: []str,   // flatten index: jpath_str of expanded containers
+    hit_exact: []str,  // flatten index: jpath_str of filter matches
+    hit_anc: []str,    // flatten index: jpath_str of match ancestors
 }
 
 // HistEnt is one in-memory history record (corpus §5.3 — S10 keeps
@@ -316,6 +383,18 @@ struct App {
     body_ct: int,        // 0 json 1 text 2 xml 3 html
     resp_view: TextView,
     resp_rows: ListCur,
+    resp_tree: bool,     // body view mode: JSON tree instead of text
+    tree: own JTree,     // JSON tree state; nil until built/rebuilt
+    resp_image: bool,    // body view mode: image preview/notice (WI-0025)
+    img: own ImgPix,     // decoded raster; nil = degrade or not yet rebuilt
+    img_fmt: int,        // sniffed format (IFmt*); IFmtNone = not an image
+    img_notice: str,     // degrade-pane text; "" = decoded preview
+    img_cells: []ImgCell, // quantized half-block grid; rebuilt per size
+    img_cw: int,         // grid width the cache was built for
+    img_ch: int,         // grid height the cache was built for
+    img_cb: int,         // compositing background the grid was built under (0 dark, 1 light)
+    img_top: int,        // notice-pane scroll offset
+    img_vis: int,        // last-rendered notice rows — clamps img_top
     resp_body: str,      // received body text — save-response writes this
     resp_hdr_rows: []str,
     resp_ck_rows: []str,
@@ -346,6 +425,24 @@ struct App {
     oauth_status: str,
     opts_text: str,
     info_text: str,
+    // WI-0026 body editors — mirrors RDraft (see there for semantics).
+    form_kv: KVTable,
+    body_parts: []model.Part,
+    body_parts_sel: int,
+    body_parts_top: int,
+    body_file: LineEdit,
+    file_stat: str,
+    body_seed: int,
+    pi_part: int,
+    pi_field: int,
+    pi_tab_file: bool,
+    pi_name: LineEdit,
+    pi_value: LineEdit,
+    pi_path: LineEdit,
+    pi_filename: LineEdit,
+    pi_ctype: LineEdit,
+    pi_enabled: bool,
+    pi_stat: str,
     preq: own collection.PRequest,
     resp_size: int,
     elapsed_ms: float,
@@ -473,6 +570,7 @@ let MGrpcurl = 16
 let MSearch = 17
 let MCurlX = 18
 let MBodyCT = 19
+let MPartInsp = 20
 
 // dispatch effects returned to the loop.
 let ENone = 0

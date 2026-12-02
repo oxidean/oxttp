@@ -365,7 +365,7 @@ fn test_graphql_draft_load_and_snapshot() {
     g.variables = "{\"id\": \"7\"}"
     g.operation_name = "Q"
     r.graphql = g
-    d := draft_from_request(r, "")
+    d := draft_from_request(r, "", "", nil)
     a := new_app()
     draft_restore(a, d)
     testing.expect_eq(a.kind, KGraphql, "kind restored")
@@ -795,23 +795,6 @@ fn (f FakeOAuthTransport) send(req: ref model.Req) -> [model.Resp, err] {
     }
     testing.expect_eq(auths, 1, "exactly one authorization header")
     return fake_resp(200, "text/plain", "ok", nil), nil
-}
-
-fn oauth_preq() -> own collection.PRequest {
-    pr := new(collection.PRequest)
-    pr.method = "GET"
-    pr.url = "https://api.example.test/data"
-    pr.headers = push(pr.headers, model.KV{name: "Authorization", value: "Bearer stale", enabled: true})
-    pr.headers = push(pr.headers, model.KV{name: "Authorization", value: "Bearer disabled", enabled: false})
-    pr.auth = new(collection.PAuth)
-    pr.auth.type = "oauth2"
-    pr.auth.oauth2 = new(collection.POAuth2)
-    pr.auth.oauth2.grant_type = "client_credentials"
-    pr.auth.oauth2.token_url = "https://issuer.example.test/token"
-    pr.auth.oauth2.client_id = "cid"
-    pr.auth.oauth2.client_secret = "sec"
-    pr.auth.oauth2.scope = "read"
-    return pr
 }
 
 fn test_oauth_send_success_injects_one_bearer() {

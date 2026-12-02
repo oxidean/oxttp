@@ -188,6 +188,28 @@ fn render_form(fs: ref []model.KV) -> [RenderedBody, err] {
     return RenderedBody{ctype: "application/x-www-form-urlencoded", data: out as []byte}, nil
 }
 
+// mp_quote emits an RFC 2046 quoted-string: backslash and quote are
+// backslash-escaped so user filenames/names survive verbatim on the
+// wire. Raw CR/LF reject the body — dropping them would silently
+// rename the part or file, while emitting them would inject header
+// framing.
+fn mp_quote(s: str) -> [str, err] {
+    out := "" as []byte
+    i := 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 13 || c == 10 {
+            return "", errors.new("http: multipart parameter contains CR/LF")
+        }
+        if c == 34 || c == 92 {
+            out = push(out, 92)
+        }
+        out = push(out, c)
+        i = i + 1
+    }
+    return out as str, nil
+}
+
 // render_multipart assembles an RFC 2046 multipart/form-data body:
 // each enabled part gets a Content-Disposition line (filename when
 // the part carries one — explicit filename wins over the file
@@ -203,16 +225,29 @@ fn render_multipart(ps: ref []model.Part) -> [RenderedBody, err] {
             continue
         }
         out = push_str(out, "--" + MP_BOUNDARY + "\r\n")
-        disp := "Content-Disposition: form-data; name=\"" + p.name + "\""
+        [qn, qne] = mp_quote(p.name)
+        if qne != nil {
+            return RenderedBody{ctype: "", data: nil}, qne
+        }
+        disp := "Content-Disposition: form-data; name=\"" + qn + "\""
         fnm := p.filename
         if p.is_file && len(fnm) == 0 {
             fnm = basename(p.file)
         }
         if len(fnm) > 0 {
-            disp = disp + "; filename=\"" + fnm + "\""
+            [qf, qfe] = mp_quote(fnm)
+            if qfe != nil {
+                return RenderedBody{ctype: "", data: nil}, qfe
+            }
+            disp = disp + "; filename=\"" + qf + "\""
         }
         out = push_str(out, disp + "\r\n")
         if len(p.content_type) > 0 {
+            // content_type isn't quoted — a CR/LF here splices raw
+            // header framing, so reject like mp_quote's params.
+            if find(p.content_type, "\r") >= 0 || find(p.content_type, "\n") >= 0 {
+                return RenderedBody{ctype: "", data: nil}, errors.new("http: multipart content type contains CR/LF")
+            }
             out = push_str(out, "Content-Type: " + p.content_type + "\r\n")
         }
         out = push_str(out, "\r\n")

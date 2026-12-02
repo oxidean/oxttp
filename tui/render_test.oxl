@@ -361,3 +361,55 @@ fn test_render_nerd_icons() {
     testing.expect_streq(cell_at(scr, 1, 6), utf8.encode(61563), "folder nerd glyph")
     testing.expect_streq(cell_at(scr, 1, 7), utf8.encode(61462), "file nerd glyph")
 }
+
+fn test_render_file_body_hscrolls_and_sanitizes() {
+    // the file path edit keeps its cursor visible in a narrow pane;
+    // control bytes render escaped instead of reaching the terminal.
+    a := new_app()
+    p := "./"
+    i := 0
+    for i < 32 {
+        p = p + "a"
+        i = i + 1
+    }
+    p = p + "\x1b[31mEND"
+    a.body_file = new_line_edit(p)
+    a.focus = FReqPane
+    scr := term.new_ansi(40, 10)
+    render_file_body(a, scr, 0, 0, 30, 5)
+    row := row_str(scr, 0)
+    testing.expect(has_text(scr, 0, "END"), "path tail visible")
+    testing.expect(has_text(scr, 0, "\\u001b"), "escape byte rendered as text")
+    testing.expect(find(row, "\x1b") < 0, "raw escape not written to screen")
+    testing.expect_eq(scr.cx, 28, "cursor at right edge of path field")
+}
+
+fn test_render_part_inspector_hscrolls_and_sanitizes() {
+    a := new_app()
+    a.r_req_w = 80
+    a.pi_part = 0
+    a.pi_field = 1
+    a.pi_name = new_line_edit("abcdefghijklmnopqrstuvwxyz" + "\x1b" + "END")
+    scr := term.new_ansi(80, 24)
+    render_part_insp(a, scr, 80, 24)
+    found_tail := false
+    found_escape := false
+    raw_escape := false
+    y := 0
+    for y < 24 {
+        row := row_str(scr, y)
+        if has_text(scr, y, "END") {
+            found_tail = true
+        }
+        if has_text(scr, y, "\\u001b") {
+            found_escape = true
+        }
+        if find(row, "\x1b") >= 0 {
+            raw_escape = true
+        }
+        y = y + 1
+    }
+    testing.expect(found_tail, "inspector name tail visible")
+    testing.expect(found_escape, "inspector escape byte rendered as text")
+    testing.expect(!raw_escape, "inspector raw escape not written")
+}

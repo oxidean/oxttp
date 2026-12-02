@@ -1,0 +1,624 @@
+package main
+
+// JSON tree body view (WI-0024, corpus §4.14 response_json.go,
+// ADR-0071/0072). JTree wraps a capture.JVal document; rows is the
+// flattened visible window. Expansion state lives in `expanded`
+// ([]capture.JPath of open containers); the JSONPath filter lives in
+// `hits` + force-expanded ancestors computed at flatten time.
+
+import "github.com/oxidean/oxttp/core/capture"
+import "std/sort"
+
+let TREE_NODE_CAP = 100000
+let TREE_FILTER_HIT_CAP = 4096
+
+// tree_ensure status codes.
+let TE_NONE = 0
+let TE_READY = 1
+let TE_CAPPED = 2
+
+// str_in_sorted — binary search over a sorted []str (flatten indexes
+// expanded/hit sets once per rebuild so row checks stay O(log n)
+// instead of O(paths) — spec A4 single-pass bound).
+fn str_in_sorted(xs: []str, s: str) -> bool {
+    lo := 0
+    hi := len(xs)
+    for lo < hi {
+        mid := (lo + hi) / 2
+        if xs[mid] < s {
+            lo = mid + 1
+        } else {
+            hi = mid
+        }
+    }
+    return lo < len(xs) && xs[lo] == s
+}
+
+fn sorted_strs(items: []str) -> []str {
+    out := mkslice(str, 0)
+    i := 0
+    for i < len(items) {
+        out = push(out, items[i])
+        i = i + 1
+    }
+    sort.sort(out)
+    return out
+}
+
+// dedupe_sorted drops adjacent duplicates from a sorted []str.
+fn dedupe_sorted(xs: []str) -> []str {
+    if len(xs) == 0 {
+        return xs
+    }
+    out := mkslice(str, 0)
+    out = push(out, xs[0])
+    i := 1
+    for i < len(xs) {
+        if xs[i] != xs[i - 1] {
+            out = push(out, xs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// tree_san escapes control bytes for single-line row render — decoded
+// JSON strings can carry ESC/newline that would inject terminal
+// escapes or break the row layout.
+fn tree_san(s: str) -> str {
+    needs := false
+    i := 0
+    for i < len(s) && !needs {
+        c := byteat(s, i)
+        if c < 32 || c == 127 {
+            needs = true
+        }
+        i = i + 1
+    }
+    if !needs {
+        return s
+    }
+    hex := "0123456789abcdef"
+    b := mkslice(byte, 0)
+    i = 0
+    for i < len(s) {
+        c := byteat(s, i)
+        if c < 32 || c == 127 {
+            b = push(b, 92)
+            b = push(b, 117)
+            b = push(b, 48)
+            b = push(b, 48)
+            b = push(b, byteat(hex, c / 16))
+            b = push(b, byteat(hex, c - (c / 16) * 16))
+        } else {
+            b = push(b, c)
+        }
+        i = i + 1
+    }
+    return b as str
+}
+
+// tree_index rebuilds the flatten lookup sets: exp_keys (expanded
+// container paths), hit_exact (filter matches), hit_anc (proper
+// ancestors of matches — force-expanded context rows). All keyed by
+// canonical jpath_str so per-row checks are binary searches.
+fn tree_index(t: mut JTree) {
+    ek := mkslice(str, 0)
+    i := 0
+    for i < len(t.expanded) {
+        ek = push(ek, capture.jpath_str(t.expanded[i]))
+        i = i + 1
+    }
+    t.exp_keys = sorted_strs(ek)
+    t.hit_exact = nil
+    t.hit_anc = nil
+    if len(t.hits) > 0 {
+        ex := mkslice(str, 0)
+        an := mkslice(str, 0)
+        i = 0
+        for i < len(t.hits) {
+            h := t.hits[i]
+            ex = push(ex, capture.jpath_str(h))
+            k := 1
+            for k < len(h.steps) {
+                an = push(an, capture.jpath_str(capture.JPath{steps: h.steps[0:k], node: nil}))
+                k = k + 1
+            }
+            i = i + 1
+        }
+        t.hit_exact = dedupe_sorted(sorted_strs(ex))
+        t.hit_anc = dedupe_sorted(sorted_strs(an))
+    }
+}
+
+// jpath_same — step-list equality (JPath.node annotations are
+// eval-local and never authoritative for identity).
+fn jpath_same(a: capture.JPath, b: capture.JPath) -> bool {
+    if len(a.steps) != len(b.steps) {
+        return false
+    }
+    i := 0
+    for i < len(a.steps) {
+        sa := a.steps[i]
+        sb := b.steps[i]
+        if sa.is_idx != sb.is_idx || sa.idx != sb.idx || sa.name != sb.name {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+fn path_listed(paths: []capture.JPath, p: capture.JPath) -> bool {
+    i := 0
+    for i < len(paths) {
+        if jpath_same(paths[i], p) {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn path_push(p: capture.JPath, st: capture.JStep) -> capture.JPath {
+    ns := mkslice(capture.JStep, 0)
+    i := 0
+    for i < len(p.steps) {
+        ns = push(ns, p.steps[i])
+        i = i + 1
+    }
+    ns = push(ns, st)
+    return capture.JPath{steps: ns, node: nil}
+}
+
+// tree_preview renders a node's scalar summary or container count.
+fn tree_preview(j: ref capture.JVal) -> str {
+    if j.kind == 0 {
+        return "null"
+    }
+    if j.kind == 1 {
+        if j.b {
+            return "true"
+        }
+        return "false"
+    }
+    if j.kind == 2 {
+        return j.s
+    }
+    if j.kind == 3 {
+        return "\"" + tree_san(j.s) + "\""
+    }
+    n := 0
+    m := j.child
+    for m != nil {
+        n = n + 1
+        m = m.next
+    }
+    if j.kind == 4 {
+        return "{" + itoa(n) + "}"
+    }
+    return "[" + itoa(n) + "]"
+}
+
+fn jchild_count(j: ref capture.JVal) -> int {
+    n := 0
+    m := j.child
+    for m != nil {
+        n = n + 1
+        m = m.next
+    }
+    return n
+}
+
+// tree_node_count counts JVal nodes for the cap check.
+fn tree_node_count(j: ref capture.JVal) -> int {
+    n := 1
+    m := j.child
+    for m != nil {
+        n = n + tree_node_count(m)
+        m = m.next
+    }
+    return n
+}
+
+// tree_walk flattens visible nodes into t.rows. Filtering hides
+// non-hit branches; expanded containers recurse. under_hit carries
+// "inside a matched subtree" so descendants of a hit render without
+// per-row hit scans (spec A4 single-pass bound). Lookup sets were
+// built once by tree_index — every check is a binary search.
+fn tree_walk(t: mut JTree, j: ref capture.JVal, p: capture.JPath, depth: int, under_hit: bool) {
+    m := j.child
+    idx := 0
+    filtering := len(t.hits) > 0
+    for m != nil {
+        if t.node_count > TREE_NODE_CAP {
+            t.capped = true
+            return
+        }
+        is_arr := j.kind == 5
+        st := capture.JStep{is_idx: false, name: "", idx: 0}
+        key := ""
+        if is_arr {
+            st.is_idx = true
+            st.idx = idx
+            key = "[" + itoa(idx) + "]"
+        } else {
+            st.name = m.key
+            key = tree_san(m.key)
+        }
+        idx = idx + 1
+        cp := path_push(p, st)
+        has_kids := jchild_count(m) > 0 && (m.kind == 4 || m.kind == 5)
+        vis := 2
+        pk := ""
+        is_hit := false
+        if filtering || has_kids {
+            pk = capture.jpath_str(cp)
+        }
+        if filtering {
+            is_hit = under_hit || str_in_sorted(t.hit_exact, pk)
+            if is_hit {
+                vis = 2
+            } else if str_in_sorted(t.hit_anc, pk) {
+                vis = 1
+            } else {
+                vis = 0
+            }
+        }
+        if vis > 0 {
+            exp := false
+            if has_kids {
+                exp = str_in_sorted(t.exp_keys, pk)
+                if !exp && filtering {
+                    // force-open ancestors of hits AND hit containers
+                    // themselves so matched subtrees render (spec:
+                    // match + ancestor + descendant all visible).
+                    exp = str_in_sorted(t.hit_anc, pk) || str_in_sorted(t.hit_exact, pk)
+                }
+            }
+            t.rows = push(t.rows, JNode{path: cp, depth: depth, key: key,
+                kind: m.kind, preview: tree_preview(m), has_kids: has_kids,
+                expanded: exp, hit: filtering && vis > 0})
+            t.node_count = t.node_count + 1
+            if has_kids && exp {
+                tree_walk(t, m, cp, depth + 1, under_hit || is_hit)
+            }
+        }
+        m = m.next
+    }
+}
+
+// tree_flatten rebuilds rows from root + expanded + filter state.
+fn tree_flatten(t: mut JTree) {
+    t.rows = mkslice(JNode, 0)
+    t.node_count = 0
+    t.capped = false
+    if t.root == nil {
+        return
+    }
+    tree_index(t)
+    base := capture.JPath{steps: nil, node: nil}
+    tree_walk(t, t.root, base, 0, false)
+    if t.sel >= len(t.rows) {
+        t.sel = len(t.rows) - 1
+    }
+    if t.sel < 0 {
+        t.sel = 0
+    }
+    if t.top > t.sel {
+        t.top = t.sel
+    }
+}
+
+// tree_build parses nothing — takes an owned JVal root (caller ran
+// capture.parse_json) and produces a ready tree: root + depth-0
+// containers expanded by default.
+fn tree_build(root: own capture.JVal) -> own JTree {
+    t := new(JTree)
+    t.sel = 0
+    t.top = 0
+    t.expanded = mkslice(capture.JPath, 0)
+    // default: expand the root's children containers (two visible
+    // levels) — root itself is implicit, its members sit at depth 0.
+    t.node_count = tree_node_count(root)
+    t.capped = t.node_count > TREE_NODE_CAP
+    t.root = root
+    if !t.capped {
+        // expand depth-0 containers so their children show
+        m := t.root.child
+        i := 0
+        for m != nil {
+            if m.kind == 4 || m.kind == 5 {
+                st := capture.JStep{is_idx: false, name: "", idx: 0}
+                if t.root.kind == 5 {
+                    st.is_idx = true
+                    st.idx = i
+                } else {
+                    st.name = m.key
+                }
+                t.expanded = push(t.expanded, path_push(capture.JPath{steps: nil, node: nil}, st))
+            }
+            i = i + 1
+            m = m.next
+        }
+        tree_flatten(t)
+    }
+    return t
+}
+
+// tree_toggle flips the container under the selection.
+fn tree_toggle(t: mut JTree) {
+    if t.sel < 0 || t.sel >= len(t.rows) {
+        return
+    }
+    nd := t.rows[t.sel]
+    if !nd.has_kids {
+        return
+    }
+    if path_listed(t.expanded, nd.path) {
+        kept := mkslice(capture.JPath, 0)
+        i := 0
+        for i < len(t.expanded) {
+            if !jpath_same(t.expanded[i], nd.path) {
+                kept = push(kept, t.expanded[i])
+            }
+            i = i + 1
+        }
+        t.expanded = kept
+    } else {
+        t.expanded = push(t.expanded, nd.path)
+    }
+    tree_flatten(t)
+    // keep selection on the toggled node: it moved if it was expanded
+    // before collapse — sel index still points at it since rows before
+    // it are unchanged; after expand its children insert below.
+    t.sel = index_of_path(t.rows, nd.path)
+    if t.sel < 0 {
+        t.sel = 0
+    }
+}
+
+fn index_of_path(rows: []JNode, p: capture.JPath) -> int {
+    i := 0
+    for i < len(rows) {
+        if jpath_same(rows[i].path, p) {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+fn tree_expand_all(t: mut JTree) {
+    // collect every container path via a full walk
+    t.expanded = mkslice(capture.JPath, 0)
+    if t.root != nil {
+        tree_collect_containers(t.root, capture.JPath{steps: nil, node: nil}, t)
+    }
+    tree_flatten(t)
+}
+
+fn tree_collect_containers(j: ref capture.JVal, p: capture.JPath, t: mut JTree) {
+    m := j.child
+    idx := 0
+    for m != nil {
+        st := capture.JStep{is_idx: false, name: "", idx: 0}
+        if j.kind == 5 {
+            st.is_idx = true
+            st.idx = idx
+        } else {
+            st.name = m.key
+        }
+        idx = idx + 1
+        cp := path_push(p, st)
+        if m.kind == 4 || m.kind == 5 {
+            t.expanded = push(t.expanded, cp)
+            tree_collect_containers(m, cp, t)
+        }
+        m = m.next
+    }
+}
+
+fn tree_collapse_all(t: mut JTree) {
+    t.expanded = mkslice(capture.JPath, 0)
+    tree_flatten(t)
+}
+
+// tree_parent_path — path of the selected row's parent (for left/h
+// collapse-or-jump).
+fn tree_parent_path(p: capture.JPath) -> capture.JPath {
+    out := capture.JPath{steps: nil, node: nil}
+    i := 0
+    for i < len(p.steps) - 1 {
+        out.steps = push(out.steps, p.steps[i])
+        i = i + 1
+    }
+    return out
+}
+
+// tree_apply_filter evaluates a JSONPath query against the document.
+// Empty query clears the filter; parse errors set filter_bad and keep
+// the previous hit set cleared.
+fn tree_apply_filter(t: mut JTree, query: str) {
+    t.filter = query
+    t.filter_bad = false
+    if t.root == nil {
+        t.hits = mkslice(capture.JPath, 0)
+        tree_flatten(t)
+        return
+    }
+    if len(query) == 0 {
+        t.hits = mkslice(capture.JPath, 0)
+        tree_flatten(t)
+        return
+    }
+    [hits, e] = capture.eval_jsonpath(t.root, query)
+    if e != nil {
+        t.filter_bad = true
+        t.hits = mkslice(capture.JPath, 0)
+        tree_flatten(t)
+        return
+    }
+    // A zero-step hit is the document root itself ($) — it matches
+    // everything, so filtering is a no-op rather than an empty tree.
+    kept := mkslice(capture.JPath, 0)
+    i := 0
+    root_hit := false
+    for i < len(hits) {
+        if len(hits[i].steps) == 0 {
+            root_hit = true
+        } else {
+            kept = push(kept, hits[i])
+        }
+        i = i + 1
+    }
+    if root_hit {
+        kept = mkslice(capture.JPath, 0)
+    }
+    if len(kept) > TREE_FILTER_HIT_CAP {
+        kept = kept[0:TREE_FILTER_HIT_CAP]
+    }
+    t.hits = kept
+    tree_flatten(t)
+}
+
+// tree_ensure rebuilds a.tree from a.resp_body when resp_tree is set
+// but the JVal didn't survive (tab drafts can't serialize JVal —
+// ADR-0072). Called lazily from render and the f2 toggle. Returns
+// 0 = no JSON body, 1 = tree ready, 2 = node cap exceeded (toast
+// emitted here so every entry path reports the fallback once).
+fn tree_ensure(a: mut App) -> int {
+    if a.tree != nil {
+        return TE_READY
+    }
+    if len(a.resp_body) == 0 {
+        return TE_NONE
+    }
+    // stream kinds and event logs stay on the Messages path (spec
+    // scope) — mirrors the install_resp kind gate.
+    if a.kind == KGrpc || a.kind == KWs || len(a.resp_events) > 0 {
+        return TE_NONE
+    }
+    [jv, je] = capture.parse_json(a.resp_body)
+    if je != nil || (jv.kind != 4 && jv.kind != 5) {
+        return TE_NONE
+    }
+    tr := tree_build(jv)
+    if tr.capped {
+        a.toast(0, "JSON body exceeds tree node cap — text view")
+        return TE_CAPPED
+    }
+    a.tree = tr
+    return TE_READY
+}
+
+fn tree_sel_move(t: mut JTree, d: int) {
+    if len(t.rows) == 0 {
+        return
+    }
+    t.sel = t.sel + d
+    if t.sel < 0 {
+        t.sel = 0
+    }
+    if t.sel >= len(t.rows) {
+        t.sel = len(t.rows) - 1
+    }
+    vh := t.vis_h
+    if vh <= 0 {
+        vh = 20
+    }
+    if t.sel < t.top {
+        t.top = t.sel
+    }
+    if t.sel >= t.top + vh {
+        t.top = t.sel - vh + 1
+    }
+}
+
+fn tree_sel_home(t: mut JTree) {
+    t.sel = 0
+    t.top = 0
+}
+
+fn tree_sel_end(t: mut JTree) {
+    if len(t.rows) == 0 {
+        return
+    }
+    t.sel = len(t.rows) - 1
+    vh := t.vis_h
+    if vh <= 0 {
+        vh = 20
+    }
+    if t.sel >= vh {
+        t.top = t.sel - vh + 1
+    } else {
+        t.top = 0
+    }
+}
+
+fn tree_page(t: mut JTree, d: int) {
+    vh := t.vis_h
+    if vh <= 0 {
+        vh = 20
+    }
+    tree_sel_move(t, d * vh)
+}
+
+// tree_expand_sel — enter/right/l: expand a collapsed container; on an
+// already-open container step into its first visible child.
+fn tree_expand_sel(t: mut JTree) {
+    if t.sel < 0 || t.sel >= len(t.rows) {
+        return
+    }
+    nd := t.rows[t.sel]
+    if !nd.has_kids {
+        return
+    }
+    if nd.expanded {
+        if t.sel + 1 < len(t.rows) && t.rows[t.sel + 1].depth > nd.depth {
+            tree_sel_move(t, 1)
+        }
+        return
+    }
+    tree_toggle(t)
+}
+
+// tree_collapse_sel — left/h: collapse an expanded container, else
+// jump the selection to the parent row.
+fn tree_collapse_sel(t: mut JTree) {
+    if t.sel < 0 || t.sel >= len(t.rows) {
+        return
+    }
+    nd := t.rows[t.sel]
+    if nd.has_kids && nd.expanded {
+        tree_toggle(t)
+        return
+    }
+    ni := index_of_path(t.rows, tree_parent_path(nd.path))
+    if ni >= 0 {
+        t.sel = ni
+        if t.sel < t.top {
+            t.top = t.sel
+        }
+    }
+}
+
+// tree_row_text renders one JNode for the Body pane: depth indent,
+// expand marker on containers, key, scalar preview.
+fn tree_row_text(nd: JNode) -> str {
+    p := ""
+    i := 0
+    for i < nd.depth * 2 {
+        p = p + " "
+        i = i + 1
+    }
+    mark := "  "
+    if nd.has_kids {
+        if nd.expanded {
+            mark = "▾ "
+        } else {
+            mark = "▸ "
+        }
+    }
+    return p + mark + nd.key + ": " + nd.preview
+}
