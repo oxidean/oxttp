@@ -2115,6 +2115,35 @@ fn lit_dollar_esc(s: str) -> str {
     return byte_replace(s, "$", "$$")
 }
 
+// brace_join appends already-escaped expansion text, bracing a
+// trailing bare '$NAME' in base when app's first byte would extend
+// its name — '...$A' + 'tail' resends as '...${A}tail' so the
+// reopened draft performs the original lookup. Escaped ('$$'
+// literal) or already-braced tails stay as they are.
+fn brace_join(base: str, app: str) -> str {
+    if len(app) == 0 || !cred_name_char(byteat(app, 0)) {
+        return base + app
+    }
+    e := len(base)
+    s := e
+    for s > 0 && cred_name_char(byteat(base, s - 1)) {
+        s = s - 1
+    }
+    if s == e || s == 0 || byteat(base, s - 1) != 36 {
+        return base + app
+    }
+    // the '$' ahead of the name tail must be a live reference — an
+    // even run of dollars means each was a '$$' escape literal.
+    k := s - 1
+    for k > 0 && byteat(base, k - 1) == 36 {
+        k = k - 1
+    }
+    if (s - k) % 2 == 0 {
+        return base + app
+    }
+    return substr(base, 0, s - 1) + "${" + substr(base, s, e) + "}" + app
+}
+
 // sep_tail_safe returns a separator expansion's emit-safe form: every
 // complete pair redacts like scanned pair text (secret names mask,
 // ordinary values pass through the nested classifier) and the pending
@@ -2307,12 +2336,24 @@ fn pend_name_secret(u: str, i: int, sc: QScan, pn: str, svars: []model.KV) -> bo
     return secret_var_name_dec(pn + subst_once(substr(u, i, sc.ne), svars))
 }
 
-// value_holds_cred reports whether substituted value text tv carries
+// value_holds_cred reports whether resolved value text tv carries
 // credential material the redact side would mask or strip — the same
 // classification, applied where source text hides the structure
-// inside expansions (reference-supplied '=' and pair text).
+// inside expansions (reference-supplied '=' and pair text). tv is
+// already substituted: its '$' bytes are literals a '$$' escape
+// produced (never live references — template mode would re-resolve
+// and keep-rule them) and its '%HH' bytes still decode on the wire,
+// so the check runs the literal decode-aware classifier. Decoded
+// text compares against its decoded baseline so re-encode case
+// noise ('%3d' → '%3D') never reads as a change.
 fn value_holds_cred(tv: str, svars: []model.KV, d: int) -> bool {
-    return redact_value_sv_d(tv, svars, true, d + 1) != tv
+    if find(tv, "%") >= 0 {
+        [dv, de] = dec_keep_dollar(tv)
+        if de == nil && dv != tv {
+            return redact_value_sv_d(dv, mkslice(model.KV, 0), false, d + 1) != dv
+        }
+    }
+    return redact_value_sv_d(tv, mkslice(model.KV, 0), false, d + 1) != tv
 }
 
 // ns_name_refs roots the name-slice refs whose expansions carry more
@@ -2466,10 +2507,12 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         // pre-'&' bytes drops: those bytes joined this value, so the
         // variable's saved definition would retain part of it.
         psec := false
-        if len(pn) > 0 {
+        if len(pn) > 0 || pe {
             // a separator template opened this pair mid-expansion: pe
-            // means it supplied 'name=' so the literal text is all
-            // value; otherwise the literal head extends its name.
+            // means it supplied '=' so the literal text is all value
+            // continuation — even an empty name ('&=tok' leaves '=tok'
+            // pending, and 'en=sample' joins to 'token=sample');
+            // otherwise the literal head extends its name.
             vs := -1
             nsec := false
             if pe {
@@ -3604,9 +3647,11 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         nsec := false
         pend_cred := false
         vstart := j
-        if len(pn) > 0 && pe {
+        if pe {
             // the pair's name and '=' live inside the separator —
-            // the literal text is all value continuation. pn is
+            // the literal text is all value continuation, even when
+            // the pending name is empty ('&=tok' + 'en=sample' joins
+            // to '=token=sample', its value pair-shaped). pn is
             // already resolved text: '$$'-collapsed '$' bytes inside
             // it are literals, never re-substituted. The wire value
             // also begins with the separator expansion's own pending
@@ -3639,18 +3684,21 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // or a template resolving to '&'s, preserved verbatim;
             // when its variable dropped, the resolved tail it
             // supplied emits in its place.
-            if (psec && len(ppre) > 0) || ptcred {
+            if (psec && len(ppre) > 0) || ptcred || pend_cred {
                 // pre-'&' bytes that joined an ordinary value emit
                 // verbatim (escaped — they are resolved text); only a
-                // credential join drops them.
+                // credential join drops them. pend_cred means the
+                // pending join is credential too — the separator's
+                // pending bytes are part of it, so the reference is
+                // replaced by its sanitized tail rather than copied.
                 if !psec {
-                    out = out + lit_dollar_esc(ppre)
+                    out = brace_join(out, lit_dollar_esc(ppre))
                 }
                 // the pending pair's joined value decides whether its
                 // expansion bytes emit: 'tok' + 'en=sample' drops so
                 // the literal masks alone.
                 dpv := 0
-                if len(pn) > 0 && pe && !secret_var_name_dec(pn) && value_holds_cred(ppv + subst_once(substr(u, i, j), svars) + pd.pre, svars, d) {
+                if pe && pend_cred {
                     dpv = 1
                 }
                 out = out + sep_tail_safe(ppd, svars, d, dpv)
@@ -3660,7 +3708,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
                 // — its definition drops, so emit the resolved pair
                 // structure or reopening keeps a dangling reference.
                 if !psec {
-                    out = out + lit_dollar_esc(ppre)
+                    out = brace_join(out, lit_dollar_esc(ppre))
                 }
                 out = out + "&" + lit_dollar_esc(pn)
                 if pe {
@@ -3672,7 +3720,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         }
         first = false
         prev_pend = j
-        if len(pn) > 0 && pe {
+        if pe {
             if mask {
                 out = out + "***"
             } else {
@@ -3755,7 +3803,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         // wire value — a pending pair's value opens with the dropped
         // expansion's own pending bytes (ppv) before the literal.
         jv := subst_once(substr(u, vstart, j), svars)
-        if len(pn) > 0 && pe {
+        if pe {
             jv = ppv + jv
         }
         psec = nsec || value_holds_cred(jv + pd.pre, svars, d)
@@ -3803,9 +3851,9 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         // first content byte is separator plus opener text — literal
         // '#' or the reference resolving to it, preserved verbatim;
         // fragment pair text redacts like query text.
-        return out + tail_txt + frag_value_redact_d(u, qr, svars, sub, d + 1)
+        return brace_join(out, tail_txt) + frag_value_redact_d(u, qr, svars, sub, d + 1)
     }
-    return out + tail_txt
+    return brace_join(out, tail_txt)
 }
 
 // redact_nested_value_sv redacts a query-pair value that may be

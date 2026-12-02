@@ -2161,3 +2161,72 @@ fn test_marshal_redacted_review_round17() {
     testing.expect(re6b == nil, "trailkeep redacted marshal")
     testing.expect(find(red6b, "a=x${S}") >= 0, "trailkeep ref survives: " + red6b)
 }
+
+fn test_marshal_redacted_review_round18() {
+    // An escape-produced literal dollar in the pending join is not a
+    // reference — 'tok' + 'en=$ITEM' is 'token=$ITEM' on the wire, so
+    // the credential value must mask rather than keep-rule '$ITEM'.
+    src := "name: N\nurl: https://h/x?token=first${S}en=$$ITEM\nvariable_scope:\n  variables:\n    S: 'prefix&next=tok'\n"
+    [r, e] = decode_src(src)
+    testing.expect(e == nil, "pendlit fixture decodes")
+    [red, re] = marshal_redacted(r)
+    testing.expect(re == nil, "pendlit redacted marshal")
+    testing.expect(find(red, "token=***&next=***") >= 0, "pendlit masked join: " + red)
+    testing.expect(find(red, "$ITEM") < 0, "pendlit literal dollar gone: " + red)
+    testing.expect(find(red, "${S}") < 0, "pendlit ref gone: " + red)
+
+    // A separator's percent-encoded pre-'&' bytes still decode on the
+    // wire — 'tok' + 'en%3Dsample' is 'token=sample' after decoding,
+    // so the joined value masks the nested credential pair.
+    src2 := "name: N\nurl: https://h/x?next=tok${S}1\nvariable_scope:\n  variables:\n    S: 'en%3Dsample&token=second&ok='\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "joindc fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "joindc redacted marshal")
+    testing.expect(find(red2, "next=token%3D%2A%2A%2A&token=***&ok=1") >= 0, "joindc masked emit: " + red2)
+    testing.expect(find(red2, "sample") < 0, "joindc credential gone: " + red2)
+    testing.expect(find(red2, "${S}") < 0, "joindc ref gone: " + red2)
+
+    // A separator supplying '=' with an empty name still takes the
+    // pending-value path — '&=tok' + 'en=sample' is '=token=sample',
+    // and the joined value classifies as credential pair text.
+    src3 := "name: N\nurl: https://h/x?a=1${S}en=sample\nvariable_scope:\n  variables:\n    S: '&=tok'\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "emptynam fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "emptynam redacted marshal")
+    testing.expect(find(red3, "&=***") >= 0, "emptynam masked emit: " + red3)
+    testing.expect(find(red3, "en=sample") < 0, "emptynam credential gone: " + red3)
+    testing.expect(find(red3, "${S}") < 0, "emptynam ref gone: " + red3)
+
+    // A dropped separator's sanitized tail replaces the reference —
+    // '&next=tok' + 'en=sample' keeps the pair shape as '&next=***'
+    // instead of leaving '${S}***' dangling.
+    src4 := "name: N\nurl: https://h/x?a=1${S}en=sample\nvariable_scope:\n  variables:\n    S: '&next=tok'\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "penddrop fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "penddrop redacted marshal")
+    testing.expect(find(red4, "a=1&next=***") >= 0, "penddrop emit: " + red4)
+    testing.expect(find(red4, "sample") < 0, "penddrop credential gone: " + red4)
+    testing.expect(find(red4, "${S}") < 0, "penddrop ref gone: " + red4)
+    // an ordinary joined value keeps the reference and its definition.
+    src4b := "name: N\nurl: https://h/x?a=1${S}2\nvariable_scope:\n  variables:\n    S: '&next=ok'\n"
+    [r4b, e4b] = decode_src(src4b)
+    testing.expect(e4b == nil, "pendkeep fixture decodes")
+    [red4b, re4b] = marshal_redacted(r4b)
+    testing.expect(re4b == nil, "pendkeep redacted marshal")
+    testing.expect(find(red4b, "a=1${S}2") >= 0, "pendkeep ref survives: " + red4b)
+
+    // Expansion text appended after a kept bare reference braces it —
+    // 'view=$A' + 'tail' writes '${A}tail' so resend looks up A, not
+    // a nonexistent 'Atail'.
+    src5 := "name: N\nurl: https://h/x?view=$A${S}1\nvariable_scope:\n  variables:\n    A: 'blue'\n    S: 'tail&token=sample&ok='\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "baretail fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "baretail redacted marshal")
+    testing.expect(find(red5, "view=${A}tail&token=***&ok=1") >= 0, "baretail braced emit: " + red5)
+    testing.expect(find(red5, "$Atail") < 0, "baretail no extended name: " + red5)
+    testing.expect(find(red5, "${S}") < 0, "baretail ref gone: " + red5)
+}
