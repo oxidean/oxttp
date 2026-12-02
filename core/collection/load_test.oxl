@@ -1899,3 +1899,18 @@ fn test_marshal_redacted_review_round13() {
     testing.expect(find(red3, "${QN}=***") >= 0, "noscope request yaml masked: " + red3)
     testing.expect(find(red3, "sample") < 0, "noscope value gone: " + red3)
 }
+
+fn test_marshal_redacted_review_round14() {
+    // A masked subtree emits '***' where the source had no string —
+    // emap keeps later tokens aligned to their own spellings so a
+    // draft-authored ref still substitutes on reopen.
+    src1 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"token\":{\"x\":\"y\"},\"label\":\"$ITEM\"}'\nvariable_scope:\n  variables:\n    ITEM: blue\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "align fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "align redacted marshal")
+    testing.expect(find(red1, "***") >= 0, "align token object masked: " + red1)
+    testing.expect(find(red1, "\\\"x\\\"") < 0, "align subtree gone: " + red1)
+    testing.expect(find(red1, "$ITEM") >= 0, "align ref kept substitutable: " + red1)
+    testing.expect(find(red1, "u0024ITEM") < 0, "align ref not literalized: " + red1)
+}

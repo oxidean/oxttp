@@ -2494,7 +2494,10 @@ fn dollar_out(s: str) -> str {
 // TokCur walks a payload's string tokens in source order so each
 // decoded string can be checked against its own source spelling — a
 // '\u0024' in one string must not clear a '$' authored in another.
-struct TokCur { toks: []str, i: int }
+// emap records, in emitted-string order, which source token produced
+// each one — a masked subtree emits '***' where the source had no
+// string, so positional pairing alone would drift.
+struct TokCur { toks: []str, i: int, emap: []int }
 
 // next_tok returns the next source spelling, or "" once exhausted.
 fn next_tok(c: ref TokCur) -> str {
@@ -2648,8 +2651,11 @@ fn fix_tok(etok: str, sdec: str, stok: str) -> str {
 // document: an unchanged string keeps its exact authored form
 // ('\u0024', '\u007f', every escape verbatim), while a masked string
 // takes fix_tok so planted markers and escaped dollars stay literal.
-// Emitted strings beyond the source count pass through untouched.
-fn spell_fix(emitted: str, stoks: []str) -> str {
+// emap pairs each emitted token with its source token index (-1 when
+// a mask inserted a string where the source had none), so a replaced
+// subtree can't drift the pairing. Emitted strings beyond the map
+// pass through untouched.
+fn spell_fix(emitted: str, stoks: []str, emap: []int) -> str {
     out := ""
     i := 0
     ti := 0
@@ -2672,13 +2678,19 @@ fn spell_fix(emitted: str, stoks: []str) -> str {
             j = j + 1
         }
         etok := substr(emitted, i + 1, j)
-        if ti >= len(stoks) {
+        if ti >= len(emap) {
             out = out + substr(emitted, i, j + 1)
             i = j + 1
             continue
         }
-        stok := stoks[ti]
+        si := emap[ti]
         ti = ti + 1
+        if si < 0 || si >= len(stoks) {
+            out = out + substr(emitted, i, j + 1)
+            i = j + 1
+            continue
+        }
+        stok := stoks[si]
         sdec := jstr_dec(stok)
         if sdec == jstr_dec(etok) {
             out = out + "\"" + stok + "\""
@@ -3219,6 +3231,7 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: b
         m := j.child
         for m != nil {
             ktok := next_tok(cur)
+            cur.emap = push(cur.emap, cur.i - 1)
             nm := m.key
             if has_var_ref(nm) && sub && len(svars) > 0 {
                 nm = subst_once(raw_ref_sentinel(nm, ktok), svars)
@@ -3227,12 +3240,14 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: b
             if secret_var_name(nm) {
                 if m.kind == 3 {
                     vtok := next_tok(cur)
+                    cur.emap = push(cur.emap, cur.i - 1)
                     if sub && all_var_refs(m.s) && raw_has_ref_tokens(vtok, m.s) {
                         val = json.jstr(m.s)
                     } else {
                         val = json.jstr("***")
                     }
                 } else {
+                    cur.emap = push(cur.emap, -1)
                     json_skip_toks(cur, m)
                     val = json.jstr("***")
                 }
@@ -3258,7 +3273,9 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: b
         // the document text spells planted markers '\u0024' so a
         // resend of the reopened draft never substitutes an unbacked
         // token.
-        return json.jstr(redact_value_sv_sub(raw_ref_sentinel(j.s, next_tok(cur)), svars, sub))
+        vtok := next_tok(cur)
+        cur.emap = push(cur.emap, cur.i - 1)
+        return json.jstr(redact_value_sv_sub(raw_ref_sentinel(j.s, vtok), svars, sub))
     }
     return json.jclone(j)
 }
@@ -3278,8 +3295,9 @@ fn redact_json_value(s: str, svars: []model.KV, sub: bool) -> str {
     }
     cur := new(TokCur)
     cur.toks = jstr_toks(s)
+    cur.emap = mkslice(int, 0)
     r := redact_json_tree(j, svars, cur, sub)
-    return spell_fix(json.tojson(r), cur.toks)
+    return spell_fix(json.tojson(r), cur.toks, cur.emap)
 }
 
 // redact_url strips userinfo and masks literal values of secret-named
