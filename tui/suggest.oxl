@@ -1,0 +1,1216 @@
+package main
+
+// Suggestion core (ADR-0076/0078, corpus §4.4/§4.6/§4.8): one
+// field-agnostic session record, provider descriptors dispatched by
+// id, and per-field adapters that apply an accepted Suggestion
+// through the field's own commit path. Providers never mutate App
+// directly — they answer anchor_ok(text, cur) and candidates(token).
+//
+// Providers:
+//   SugPEnvVar   — "$NAME" env vars, url bar only (was vsug_*,
+//                  behavior preserved: prefix match, MaxVisible 5)
+//   SugPUrlSeg   — collection-URL path segments, url bar only;
+//                  suppressed in query/fragment and curl commands;
+//                  case-insensitive subsequence filter; MaxVisible 8
+//   SugPHeader   — common + in-table header names, Headers KV name
+//                  cell only; prefix match; MaxVisible 8
+//   SugPFilePath — os.ls directory entries (<=512), on gRPC
+//                  proto_files/import_paths KV cells only (save
+//                  modals stay unmounted — sug_providers_for);
+//                  MaxVisible 8
+
+import "std/os"
+import "std/unicode/utf8"
+import "github.com/oxidean/oxttp/core/term"
+
+// ---------- small helpers ----------
+
+fn sug_none_anchor() -> SugAnchor {
+    return SugAnchor{ok: false, start: -1, token: ""}
+}
+
+// is_name_byte — env-var name charset (alnum + '_').
+fn is_name_byte(c: byte) -> bool {
+    return is_word_byte(c)
+}
+
+// is_header_byte — RFC 9110 token charset for HTTP field names:
+// alnum plus !#$%&'*+-.^_`|~ (is_word_byte already covers alnum + '_').
+fn is_header_byte(c: byte) -> bool {
+    if is_word_byte(c) {
+        return true
+    }
+    return c == 33 || c == 35 || c == 36 || c == 37 || c == 38 || c == 39 || c == 42 || c == 43 || c == 45 || c == 46 || c == 94 || c == 96 || c == 124 || c == 126
+}
+
+// fold_rune — simple lowercase fold for matching: ASCII plus the
+// Latin-1 uppercase block (covers É/é without splitting UTF-8 bytes).
+// Comparison itself is rune-by-rune, so partial UTF-8 sequences can
+// never combine into a false subsequence match.
+fn fold_rune(r: int) -> int {
+    if r >= 65 && r <= 90 {
+        return r + 32
+    }
+    if r >= 192 && r <= 222 && r != 215 {
+        return r + 32
+    }
+    return r
+}
+
+// subseq_match — case-insensitive subsequence filter (spec pin for
+// url-segment; upstream url_completion.go unreachable — ADR-0078).
+fn subseq_match(token: str, cand: str) -> bool {
+    ti := 0
+    ci := 0
+    for ci < len(cand) && ti < len(token) {
+        td := utf8.decode(token, ti)
+        cd := utf8.decode(cand, ci)
+        if td.n == 0 || cd.n == 0 {
+            break
+        }
+        if fold_rune(cd.r) == fold_rune(td.r) {
+            ti = ti + td.n
+        }
+        ci = ci + cd.n
+    }
+    return ti >= len(token)
+}
+
+// prefix_match_ci — case-insensitive prefix (env-var + header-name).
+fn prefix_match_ci(name: str, pre: str) -> bool {
+    if len(pre) == 0 {
+        return true
+    }
+    if len(name) < len(pre) {
+        return false
+    }
+    return substr(lower_ascii(name), 0, len(pre)) == lower_ascii(pre)
+}
+
+// ---------- field accessors (the adapters) ----------
+
+// sug_kv_edit returns the KVTable's live edit buffer for table w —
+// a copy for reads (LineEdit is a value struct).
+fn sug_kv_edit(a: ref App, w: int) -> LineEdit {
+    if w == 0 {
+        return a.headers.edit
+    }
+    if w == 1 {
+        return a.query_kv.edit
+    }
+    if w == 2 {
+        return a.path_kv.edit
+    }
+    if w == 3 {
+        return a.oauth_kv.edit
+    }
+    if w == 4 {
+        return a.proto_files.edit
+    }
+    if w == 5 {
+        return a.proto_paths.edit
+    }
+    return new_line_edit("")
+}
+
+fn sug_kv_col(a: ref App, w: int) -> int {
+    if w == 0 {
+        return a.headers.col
+    }
+    if w == 1 {
+        return a.query_kv.col
+    }
+    if w == 2 {
+        return a.path_kv.col
+    }
+    if w == 3 {
+        return a.oauth_kv.col
+    }
+    if w == 4 {
+        return a.proto_files.col
+    }
+    if w == 5 {
+        return a.proto_paths.col
+    }
+    return 0
+}
+
+// sug_text/sug_cur read the session's bound field.
+fn sug_text(a: ref App, s: SugSession) -> str {
+    if s.field == SugFUrl {
+        return a.url.text
+    }
+    if s.field == SugFKv {
+        return sug_kv_edit(a, s.aux).text
+    }
+    if s.field == SugFSaveResp {
+        return a.sresp_in.text
+    }
+    if s.field == SugFSaveFile {
+        return a.save_file.text
+    }
+    if s.field == SugFSaveFolder {
+        return a.save_folder.text
+    }
+    return ""
+}
+
+fn sug_cur(a: ref App, s: SugSession) -> int {
+    if s.field == SugFUrl {
+        return a.url.cur
+    }
+    if s.field == SugFKv {
+        return sug_kv_edit(a, s.aux).cur
+    }
+    if s.field == SugFSaveResp {
+        return a.sresp_in.cur
+    }
+    if s.field == SugFSaveFile {
+        return a.save_file.cur
+    }
+    if s.field == SugFSaveFolder {
+        return a.save_folder.cur
+    }
+    return 0
+}
+
+// sug_set writes text+cur back through the field's normal edit path —
+// KV cells go through apply_edit so the row tracks keystrokes exactly
+// like type_char does (undo/commit semantics preserved).
+fn sug_kv_set(a: mut App, w: int, text: str, cur: int) {
+    if w == 0 {
+        a.headers.edit.text = text
+        a.headers.edit.cur = cur
+        a.headers.edit.sel_anchor = -1
+        a.headers.apply_edit()
+    } else if w == 1 {
+        a.query_kv.edit.text = text
+        a.query_kv.edit.cur = cur
+        a.query_kv.edit.sel_anchor = -1
+        a.query_kv.apply_edit()
+    } else if w == 2 {
+        a.path_kv.edit.text = text
+        a.path_kv.edit.cur = cur
+        a.path_kv.edit.sel_anchor = -1
+        a.path_kv.apply_edit()
+    } else if w == 3 {
+        a.oauth_kv.edit.text = text
+        a.oauth_kv.edit.cur = cur
+        a.oauth_kv.edit.sel_anchor = -1
+        a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.edit.text = text
+        a.proto_files.edit.cur = cur
+        a.proto_files.edit.sel_anchor = -1
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.edit.text = text
+        a.proto_paths.edit.cur = cur
+        a.proto_paths.edit.sel_anchor = -1
+        a.proto_paths.apply_edit()
+    }
+}
+
+fn sug_set(a: mut App, s: SugSession, text: str, cur: int) {
+    if s.field == SugFUrl {
+        a.url.text = text
+        a.url.cur = cur
+        a.url.sel_anchor = -1
+    } else if s.field == SugFKv {
+        sug_kv_set(a, s.aux, text, cur)
+    } else if s.field == SugFSaveResp {
+        a.sresp_in.text = text
+        a.sresp_in.cur = cur
+        a.sresp_in.sel_anchor = -1
+    } else if s.field == SugFSaveFile {
+        a.save_file.text = text
+        a.save_file.cur = cur
+        a.save_file.sel_anchor = -1
+    } else if s.field == SugFSaveFolder {
+        a.save_folder.text = text
+        a.save_folder.cur = cur
+        a.save_folder.sel_anchor = -1
+    }
+}
+
+// sug_snap marks the bound editor's pre-accept state undoable. Accept
+// rewrites a span atomically, so ctrl+z must restore the whole pre-
+// completion text rather than only the last typed rune.
+fn sug_snap(a: mut App, s: SugSession) {
+    if s.field == SugFUrl {
+        a.url.snap()
+    } else if s.field == SugFSaveResp {
+        a.sresp_in.snap()
+    } else if s.field == SugFSaveFile {
+        a.save_file.snap()
+    } else if s.field == SugFSaveFolder {
+        a.save_folder.snap()
+    } else if s.field == SugFKv {
+        if s.aux == 0 {
+            a.headers.edit.snap()
+        } else if s.aux == 1 {
+            a.query_kv.edit.snap()
+        } else if s.aux == 2 {
+            a.path_kv.edit.snap()
+        } else if s.aux == 3 {
+            a.oauth_kv.edit.snap()
+        } else if s.aux == 4 {
+            a.proto_files.edit.snap()
+        } else if s.aux == 5 {
+            a.proto_paths.edit.snap()
+        }
+    }
+}
+
+// sug_apply replaces field text [anchor, cur) with the selected
+// candidate's insert — the field adapter half of accept(sel).
+fn sug_apply(a: mut App) {
+    s := a.sug
+    if !s.on || s.sel >= len(s.cands) {
+        return
+    }
+    ins := s.cands[s.sel].insert
+    text := sug_text(a, s)
+    cur := sug_cur(a, s)
+    start := s.anchor
+    if start < 0 {
+        start = 0
+    }
+    if start > cur {
+        start = cur
+    }
+    nt := substr(text, 0, start) + ins + substr(text, cur, len(text))
+    if nt != text {
+        // A no-op accept must not overwrite the useful pre-edit undo
+        // snapshot — exact env-var candidates intentionally remain in
+        // the list.
+        sug_snap(a, s)
+        pin_tab(a)
+    }
+    sug_set(a, s, nt, start + len(ins))
+    if s.field == SugFUrl {
+        sync_path_kv(a)
+    }
+}
+
+// ---------- field liveness + provider mounting ----------
+
+// sug_kv_field_live — the session's KV table is still the active,
+// editing one.
+fn sug_kv_field_live(a: ref App, s: SugSession) -> bool {
+    return a.focus == FReqPane && active_kv(a) == s.aux && kv_editing(a)
+}
+
+// sug_field_live — is the session's bound surface still the live
+// editing context? A session whose field went away (tab switch,
+// modal close, cell commit) is dead.
+fn sug_field_live(a: ref App, s: SugSession) -> bool {
+    // Main-pane fields die while any modal is up — otherwise a live
+    // url/KV session would keep eating the modal's up/down/enter/
+    // escape keys (sug_dispatch runs before modal_bindings).
+    if s.field == SugFUrl {
+        return a.focus == FUrl && len(a.modals) == 0
+    }
+    if s.field == SugFKv {
+        return len(a.modals) == 0 && sug_kv_field_live(a, s)
+    }
+    if s.field == SugFSaveResp {
+        return top_modal(a) == MSaveResp
+    }
+    if s.field == SugFSaveFile {
+        return top_modal(a) == MSaveReq && a.save_field == 1
+    }
+    if s.field == SugFSaveFolder {
+        return top_modal(a) == MSaveReq && a.save_field == 2
+    }
+    return false
+}
+
+// SugFieldRef — which surface is being edited right now.
+struct SugFieldRef {
+    ok: bool,
+    field: int,
+    aux: int,
+}
+
+fn sug_field_none() -> SugFieldRef {
+    return SugFieldRef{ok: false, field: SugFNone, aux: 0}
+}
+
+// sug_active_field resolves the editing surface: a live modal's text
+// field wins, then the url bar, then the focused KV cell edit.
+fn sug_active_field(a: ref App) -> SugFieldRef {
+    if len(a.modals) > 0 {
+        m := top_modal(a)
+        if m == MSaveResp {
+            return SugFieldRef{ok: true, field: SugFSaveResp, aux: 0}
+        }
+        if m == MSaveReq {
+            if a.save_field == 1 {
+                return SugFieldRef{ok: true, field: SugFSaveFile, aux: 1}
+            }
+            if a.save_field == 2 {
+                return SugFieldRef{ok: true, field: SugFSaveFolder, aux: 2}
+            }
+        }
+        return sug_field_none()
+    }
+    if a.focus == FUrl {
+        return SugFieldRef{ok: true, field: SugFUrl, aux: 0}
+    }
+    if a.focus == FReqPane {
+        w := active_kv(a)
+        if w >= 0 && kv_editing(a) {
+            return SugFieldRef{ok: true, field: SugFKv, aux: w}
+        }
+    }
+    return sug_field_none()
+}
+
+// sug_providers_for — the provider ids mounted on a field, in anchor
+// precedence order ($-anchor wins within a token — spec pin).
+fn sug_providers_for(a: ref App, f: SugFieldRef) -> []int {
+    out := mkslice(int, 0)
+    if f.field == SugFUrl {
+        out = push(out, SugPEnvVar)
+        out = push(out, SugPUrlSeg)
+        return out
+    }
+    if f.field == SugFKv {
+        if f.aux == 0 && active_kv_name(a) == "Headers" && sug_kv_col(a, f.aux) == 0 {
+            out = push(out, SugPHeader)
+        }
+        if f.aux == 4 || f.aux == 5 {
+            out = push(out, SugPFilePath)
+        }
+        return out
+    }
+    // Save-response/save-request fields are not host filesystem path
+    // fields: the first two validate as plain filenames and folder is
+    // collection-relative. The generic cwd filesystem provider would
+    // complete values those validators reject, so those surfaces stay
+    // unmounted until they get constrained field-specific adapters.
+    return out
+}
+
+fn sug_visible_for(p: int) -> int {
+    if p == SugPEnvVar {
+        return 5 // preserves the pre-refactor vsug render cap
+    }
+    return 8 // corpus MaxVisible pin (url-segment); provider default
+}
+
+// ---------- provider: anchor_ok ----------
+
+// sug_anchor_env — a '$' with only name chars between it and the
+// cursor anchors an env-var token (the generalized vsug_pos rule).
+fn sug_anchor_env(a: ref App, text: str, cur: int) -> SugAnchor {
+    i := cur - 1
+    for i >= 0 && is_name_byte(byteat(text, i)) {
+        i = i - 1
+    }
+    if i >= 0 && byteat(text, i) == 36 {
+        return SugAnchor{ok: true, start: i, token: substr(text, i + 1, cur)}
+    }
+    return sug_none_anchor()
+}
+
+// url_host_path splits a URL into (lowercased authority, path,
+// path_off) — the byte index where the path component starts in the
+// original text. "scheme://authority/path" parses the authority;
+// anything else is treated as a bare path (host "").
+fn url_host_path(u: str) -> UrlParts {
+    p := UrlParts{host: "", path: u, path_off: 0}
+    i := find(u, "://")
+    h0 := 0
+    if i > 0 {
+        // A "://" inside the query/fragment (redirect params often carry
+        // nested URLs) is text, not a scheme marker. Honor the marker only
+        // when no path/query/fragment delimiter precedes it.
+        use_scheme := true
+        k := 0
+        for k < i {
+            c0 := byteat(u, k)
+            if c0 == 47 || c0 == 63 || c0 == 35 {
+                use_scheme = false
+                break
+            }
+            k = k + 1
+        }
+        if use_scheme {
+            h0 = i + 3
+        }
+    }
+    if h0 == 0 && len(u) > 2 && byteat(u, 0) == 47 && byteat(u, 1) == 47 && byteat(u, 2) != 47 {
+        // Network-path references (//host/path) are normalized to
+        // http://host/path by the send path, so completion must read the
+        // same authority instead of treating the text as path-shaped.
+        h0 = 2
+    }
+    if h0 == 0 && (len(u) == 0 || byteat(u, 0) == 47) {
+        // Already path-shaped (/api/...): no authority to match on.
+        return p
+    }
+    h1 := h0
+    for h1 < len(u) {
+        c1 := byteat(u, h1)
+        if c1 == 47 || c1 == 63 || c1 == 35 {
+            break
+        }
+        h1 = h1 + 1
+    }
+    // Send treats schemeless text as http://<authority>/... — completion
+    // parses it the same way. Userinfo is credential material, not the
+    // host key; strip everything through the last '@' in authority.
+    auth := substr(u, h0, h1)
+    at := -1
+    ai := 0
+    for ai < len(auth) {
+        if byteat(auth, ai) == 64 {
+            at = ai
+        }
+        ai = ai + 1
+    }
+    if at >= 0 {
+        auth = substr(auth, at + 1, len(auth))
+    }
+    p.host = lower_ascii(auth)
+    p.path = substr(u, h1, len(u))
+    p.path_off = h1
+    return p
+}
+
+// url_path_end — first '?' or '#' at/after from, else len(text).
+fn url_path_end(text: str, from: int) -> int {
+    i := from
+    for i < len(text) {
+        c := byteat(text, i)
+        if c == 63 || c == 35 {
+            return i
+        }
+        i = i + 1
+    }
+    return len(text)
+}
+
+// sug_anchor_urlseg — cursor at the end of a '/'-delimited path
+// segment inside the URL's path component. Suppressed for curl
+// commands and once the cursor sits in the query/fragment.
+fn sug_anchor_urlseg(a: ref App, text: str, cur: int) -> SugAnchor {
+    if is_curl_text(text) {
+        return sug_none_anchor()
+    }
+    hp := url_host_path(text)
+    pend := url_path_end(text, hp.path_off)
+    if cur > pend || cur < hp.path_off {
+        return sug_none_anchor()
+    }
+    // Inside a path segment there is no completion boundary at the
+    // cursor: accepting would leave the segment tail behind and double
+    // it ("u|ers" + "users" -> "usersers"). A slash boundary or the
+    // query/fragment end remains valid.
+    if cur < pend && byteat(text, cur) != 47 {
+        return sug_none_anchor()
+    }
+    // token = text after the last '/' inside the path region
+    seg_start := cur
+    j := cur - 1
+    for j >= hp.path_off {
+        if byteat(text, j) == 47 {
+            seg_start = j + 1
+            break
+        }
+        j = j - 1
+    }
+    if seg_start == cur && cur == hp.path_off {
+        // cursor at path start with no segment typed yet — no token
+        return sug_none_anchor()
+    }
+    return SugAnchor{ok: true, start: seg_start, token: substr(text, seg_start, cur)}
+}
+
+// sug_anchor_header — the name-char run ending at the cursor inside
+// a Headers name cell.
+fn sug_anchor_header(a: ref App, text: str, cur: int) -> SugAnchor {
+    i := cur - 1
+    for i >= 0 && is_header_byte(byteat(text, i)) {
+        i = i - 1
+    }
+    start := i + 1
+    if start == cur {
+        // Punctuation/whitespace is not a header-name token — opening
+        // the full list there would capture Enter/arrows after invalid
+        // input.
+        return sug_none_anchor()
+    }
+    return SugAnchor{ok: true, start: start, token: substr(text, start, cur)}
+}
+
+// sug_anchor_filepath — token after the last '/' or '\' in the field
+// text; the directory portion (through the separator) is the listing
+// root.
+fn sug_anchor_filepath(a: ref App, text: str, cur: int) -> SugAnchor {
+    i := cur - 1
+    for i >= 0 {
+        c := byteat(text, i)
+        if c == 47 || c == 92 {
+            break
+        }
+        i = i - 1
+    }
+    if i < 0 {
+        return sug_none_anchor()
+    }
+    return SugAnchor{ok: true, start: i + 1, token: substr(text, i + 1, cur)}
+}
+
+fn sug_anchor(a: ref App, p: int, text: str, cur: int) -> SugAnchor {
+    if p == SugPEnvVar {
+        return sug_anchor_env(a, text, cur)
+    }
+    if p == SugPUrlSeg {
+        return sug_anchor_urlseg(a, text, cur)
+    }
+    if p == SugPHeader {
+        return sug_anchor_header(a, text, cur)
+    }
+    if p == SugPFilePath {
+        return sug_anchor_filepath(a, text, cur)
+    }
+    return sug_none_anchor()
+}
+
+// ---------- provider: candidates ----------
+
+// sug_cands_env — env names from every layer + session, deduped,
+// prefix-matched on the token after '$' (was vsug_names).
+fn sug_cands_env(a: ref App, an: SugAnchor) -> []SugCand {
+    out := mkslice(SugCand, 0)
+    if a.env == nil {
+        return out
+    }
+    pre := lower_ascii(an.token)
+    i := 0
+    for i < len(a.env.layers) {
+        ly := a.env.layers[i]
+        j := 0
+        for j < len(ly.vars) {
+            n := ly.vars[j].name
+            if sug_name_safe(n) && prefix_match_ci(n, pre) && !sug_cand_has(out, n) {
+                out = push(out, SugCand{label: n, insert: "$" + n})
+            }
+            j = j + 1
+        }
+        i = i + 1
+    }
+    return out
+}
+
+fn sug_cand_has(cs: []SugCand, label: str) -> bool {
+    i := 0
+    for i < len(cs) {
+        if cs[i].label == label {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+fn sug_cand_has_ci(cs: []SugCand, label: str) -> bool {
+    pre := lower_ascii(label)
+    i := 0
+    for i < len(cs) {
+        if lower_ascii(cs[i].label) == pre {
+            return true
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// ---------- url-segment prefix tree ----------
+
+fn new_url_seg_tree() -> UrlSegTree {
+    return UrlSegTree{hosts: mkslice(str, 0), roots: mkslice(int, 0), nodes: mkslice(UrlSegNode, 0)}
+}
+
+// url_seg_kid — child node index of `parent` whose seg == s, or -1.
+fn (t UrlSegTree) url_seg_kid(parent: int, s: str) -> int {
+    n := t.nodes[parent]
+    i := 0
+    for i < len(n.kids) {
+        k := n.kids[i]
+        if t.nodes[k].seg == s {
+            return k
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// url_seg_host_idx — hosts/roots index for an authority key.
+fn (t UrlSegTree) url_seg_host_idx(host: str) -> int {
+    i := 0
+    for i < len(t.hosts) {
+        if t.hosts[i] == host {
+            return i
+        }
+        i = i + 1
+    }
+    return -1
+}
+
+// add inserts one collection URL's path segments under its
+// (lowercased) authority.
+fn (t mut UrlSegTree) add(url: str) {
+    hp := url_host_path(url)
+    // split path on '/'; query/fragment never mint segments (a
+    // '?x=/a/b' tail would otherwise become suggestable path text).
+    // Paths that trim to ""|"/" carry no segment, and empty interior
+    // segments are significant in RFC 3986 paths this v1 tree has no
+    // representation for — exclude those routes rather than
+    // suggesting them under the wrong parent. Both checks precede
+    // host registration: a rejected route must not leave an empty
+    // root behind.
+    p := substr(hp.path, 0, url_path_end(hp.path, 0))
+    if len(p) <= 1 || find(p, "//") >= 0 {
+        return
+    }
+    hi := t.url_seg_host_idx(hp.host)
+    if hi < 0 {
+        // root node: empty seg, no kids yet
+        t.nodes = push(t.nodes, UrlSegNode{seg: "", kids: mkslice(int, 0)})
+        t.hosts = push(t.hosts, hp.host)
+        t.roots = push(t.roots, len(t.nodes) - 1)
+        hi = len(t.hosts) - 1
+    }
+    cur := t.roots[hi]
+    i := 0
+    for i <= len(p) {
+        j := i
+        for j < len(p) && byteat(p, j) != 47 {
+            j = j + 1
+        }
+        if j > i {
+            seg := substr(p, i, j)
+            k := t.url_seg_kid(cur, seg)
+            if k < 0 {
+                t.nodes = push(t.nodes, UrlSegNode{seg: seg, kids: mkslice(int, 0)})
+                k = len(t.nodes) - 1
+                t.nodes[cur].kids = push(t.nodes[cur].kids, k)
+            }
+            cur = k
+        }
+        i = j + 1
+    }
+}
+
+// walk — node index at the end of prefix segs under host, -1 when the
+// path doesn't exist in the tree.
+fn (t UrlSegTree) walk(host: str, segs: []str) -> int {
+    hi := t.url_seg_host_idx(host)
+    if hi < 0 {
+        return -1
+    }
+    cur := t.roots[hi]
+    j := 0
+    for j < len(segs) {
+        cur = t.url_seg_kid(cur, segs[j])
+        if cur < 0 {
+            return -1
+        }
+        j = j + 1
+    }
+    return cur
+}
+
+// sug_urlseg_prefix_segs — path segments fully before the anchor
+// start (the typed token excluded).
+fn sug_urlseg_prefix_segs(text: str, hp: UrlParts, anchor_start: int) -> []str {
+    out := mkslice(str, 0)
+    // path region starts at hp.path_off; first '/' begins segments
+    i := hp.path_off
+    if i < len(text) && byteat(text, i) == 47 {
+        i = i + 1
+    }
+    seg_start := i
+    j := i
+    for j <= anchor_start && j <= len(text) {
+        if j == anchor_start || j == len(text) || byteat(text, j) == 47 {
+            if j > seg_start {
+                out = push(out, substr(text, seg_start, j))
+            }
+            seg_start = j + 1
+        }
+        j = j + 1
+    }
+    return out
+}
+
+// sug_cands_urlseg — children of the prefix node, subsequence-
+// filtered on the token (case-insensitive), deduped.
+fn sug_cands_urlseg(a: ref App, an: SugAnchor, text: str) -> []SugCand {
+    out := mkslice(SugCand, 0)
+    hp := url_host_path(text)
+    segs := sug_urlseg_prefix_segs(text, hp, an.start)
+    node := a.url_segs.walk(hp.host, segs)
+    if node < 0 {
+        return out
+    }
+    n := a.url_segs.nodes[node]
+    i := 0
+    for i < len(n.kids) {
+        seg := a.url_segs.nodes[n.kids[i]].seg
+        if sug_name_safe(seg) && subseq_match(an.token, seg) && !sug_cand_has(out, seg) {
+            out = push(out, SugCand{label: seg, insert: seg})
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- provider: header-name ----------
+
+// sug_header_static — common header names (spec leaves the list to
+// the implementer; a reasonable common set).
+fn sug_header_static() -> []str {
+    t := mkslice(str, 0)
+    t = push(t, "Accept")
+    t = push(t, "Accept-Encoding")
+    t = push(t, "Accept-Language")
+    t = push(t, "Authorization")
+    t = push(t, "Cache-Control")
+    t = push(t, "Connection")
+    t = push(t, "Content-Length")
+    t = push(t, "Content-Type")
+    t = push(t, "Cookie")
+    t = push(t, "DNT")
+    t = push(t, "ETag")
+    t = push(t, "Host")
+    t = push(t, "If-Modified-Since")
+    t = push(t, "If-None-Match")
+    t = push(t, "Origin")
+    t = push(t, "Referer")
+    t = push(t, "TE")
+    t = push(t, "Trailer")
+    t = push(t, "Upgrade-Insecure-Requests")
+    t = push(t, "User-Agent")
+    t = push(t, "X-API-Key")
+    t = push(t, "X-CSRF-Token")
+    t = push(t, "X-Requested-With")
+    return t
+}
+
+// sug_cands_header — static table + names already in the Headers
+// table, deduped, prefix-matched.
+fn sug_cands_header(a: ref App, an: SugAnchor) -> []SugCand {
+    out := mkslice(SugCand, 0)
+    names := sug_header_static()
+    i := 0
+    for i < len(a.headers.rows) {
+        names = push(names, a.headers.rows[i].name)
+        i = i + 1
+    }
+    i = 0
+    for i < len(names) {
+        n := names[i]
+        if len(n) > 0 && sug_name_safe(n) && prefix_match_ci(n, an.token) && !sug_cand_has_ci(out, n) {
+            out = push(out, SugCand{label: n, insert: n})
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- provider: file-path ----------
+
+// SUG_LS_CAP — corpus pin: directory listings cap at 512 entries.
+let SUG_LS_CAP = 512
+
+// sug_cap_entries truncates a listing to the corpus cap — split from
+// sug_ls so tests can pin the bound without 512 fixture files.
+fn sug_cap_entries(xs: []str) -> []str {
+    out := mkslice(str, 0)
+    i := 0
+    for i < len(xs) && i < SUG_LS_CAP {
+        out = push(out, xs[i])
+        i = i + 1
+    }
+    return out
+}
+
+// sug_name_safe — POSIX filenames may legally carry C0/C1/DEL bytes;
+// rendered raw through sug_paint they would inject escape sequences
+// into the terminal (review MED). Drop such names at listing time.
+fn sug_name_safe(n: str) -> bool {
+    i := 0
+    for i < len(n) {
+        d := utf8.decode(n, i)
+        if d.n == 0 {
+            break
+        }
+        // Reject malformed byte strings too: a raw C1 byte outside a
+        // valid UTF-8 sequence can still reach the terminal as a control.
+        if d.r == 65533 || d.r < 32 || d.r == 127 || (d.r >= 128 && d.r < 160) {
+            return false
+        }
+        i = i + d.n
+    }
+    return true
+}
+
+// sug_ls — os.ls truncated to the corpus cap, isdir resolved once per
+// entry so per-frame refreshes never re-stat. Names with control bytes
+// are dropped (sug_name_safe). Missing/unreadable dirs yield an empty
+// slice (rt_lsdir has no error channel — verified spike: empty on
+// error, same as an empty dir). Listing runs synchronously on the UI
+// thread: a slow mount stalls the TUI on the keystroke that first
+// opens a directory — accepted tradeoff; per-dir results cache on
+// the session so only the first open pays it.
+fn sug_ls(dir: str) -> []SugLsEnt {
+    names := sug_cap_entries(os.ls(dir))
+    out := mkslice(SugLsEnt, 0)
+    i := 0
+    for i < len(names) {
+        n := names[i]
+        if sug_name_safe(n) {
+            out = push(out, SugLsEnt{name: n, dir: os.isdir(dir + n)})
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// sug_cands_filepath — basename prefix matches over the cached
+// listing; directories get a trailing '/' so accept can descend. The
+// listing cache lives on the session (a.sug) — during try_open the
+// session isn't installed yet, so the cache lands on the closed
+// session and the first refresh repopulates it (one extra ls per
+// open, then cached per dir).
+fn sug_cands_filepath(a: mut App, an: SugAnchor, text: str) -> []SugCand {
+    out := mkslice(SugCand, 0)
+    // dir = field text through the separator before the token. gRPC
+    // proto/import paths resolve collection-relative at send time, so
+    // complete relative listings from the collection root rather than
+    // the process cwd.
+    dir := substr(text, 0, an.start)
+    list_dir := dir
+    f := sug_active_field(a)
+    if f.ok && f.field == SugFKv && (f.aux == 4 || f.aux == 5) && len(dir) > 0 && byteat(dir, 0) != 47 && len(a.coll_dir) > 0 {
+        list_dir = a.coll_dir + "/" + dir
+    }
+    // '\' anchors are a Windows affordance — normalize the filesystem
+    // path so POSIX lists the same tree ('sub\foo' reads 'sub/'). The
+    // typed separator stays verbatim; only the read side translates.
+    list_dir = str_replace(list_dir, "\\", "/")
+    ents := a.sug.lst_ents
+    if a.sug.lst_dir != list_dir {
+        ents = sug_ls(list_dir)
+        a.sug.lst_dir = list_dir
+        a.sug.lst_ents = ents
+    }
+    i := 0
+    for i < len(ents) {
+        n := ents[i].name
+        if substr(n, 0, len(an.token)) == an.token {
+            ins := n
+            if ents[i].dir {
+                ins = n + "/"
+            }
+            out = push(out, SugCand{label: n, insert: ins})
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// ---------- session core ----------
+
+fn sug_close(a: mut App) {
+    a.sug = SugSession{on: false, field: SugFNone, aux: 0, provider: SugPNone,
+        anchor: -1, sel: 0, top: 0, visible: 0, cands: nil, lst_dir: "", lst_ents: nil}
+}
+
+// sug_cands dispatches to the owning provider, then drops identity
+// candidates — an insert equal to the replaced span [an.start,cur)
+// would rewrite the text to itself while still eating enter/up/down.
+// This is what keeps a fully-typed name (or the Headers row's own
+// name) from pinning the session open forever.
+fn sug_cands(a: mut App, p: int, an: SugAnchor, text: str, cur: int) -> []SugCand {
+    cs := mkslice(SugCand, 0)
+    if p == SugPEnvVar {
+        cs = sug_cands_env(a, an)
+    } else if p == SugPUrlSeg {
+        cs = sug_cands_urlseg(a, an, text)
+    } else if p == SugPHeader {
+        cs = sug_cands_header(a, an)
+    } else if p == SugPFilePath {
+        cs = sug_cands_filepath(a, an, text)
+    } else {
+        return mkslice(SugCand, 0)
+    }
+    span := substr(text, an.start, cur)
+    out := mkslice(SugCand, 0)
+    i := 0
+    for i < len(cs) {
+        // Identity filtering is a KV/path-provider safeguard against
+        // sessions pinning enter/arrows. The env-var provider keeps the
+        // pre-refactor behavior byte-identical (spec phase-1 pin).
+        if p == SugPEnvVar || cs[i].insert != span {
+            out = push(out, cs[i])
+        }
+        i = i + 1
+    }
+    return out
+}
+
+// sug_refresh recomputes anchor + candidates for the live session;
+// closes the session when the anchor or candidate set is gone.
+fn sug_refresh(a: mut App) -> bool {
+    s := a.sug
+    if !s.on {
+        return false
+    }
+    if !sug_field_live(a, s) {
+        sug_close(a)
+        return false
+    }
+    text := sug_text(a, s)
+    cur := sug_cur(a, s)
+    an := sug_anchor(a, s.provider, text, cur)
+    if !an.ok {
+        sug_close(a)
+        return false
+    }
+    cs := sug_cands(a, s.provider, an, text, cur)
+    if len(cs) == 0 {
+        sug_close(a)
+        return false
+    }
+    sel_ins := ""
+    if a.sug.sel >= 0 && a.sug.sel < len(a.sug.cands) {
+        sel_ins = a.sug.cands[a.sug.sel].insert
+    }
+    a.sug.anchor = an.start
+    a.sug.cands = cs
+    a.sug.sel = 0
+    if len(sel_ins) > 0 {
+        i := 0
+        for i < len(cs) {
+            if cs[i].insert == sel_ins {
+                a.sug.sel = i
+                break
+            }
+            i = i + 1
+        }
+    }
+    sug_clamp_sel(a)
+    return true
+}
+
+// sug_clamp_sel keeps sel inside the candidate list and the scroll
+// window tracking it — sug_paint draws rows [top, top+visible) so a
+// sel past the window scrolls into view instead of applying an
+// unseen candidate on enter.
+fn sug_clamp_sel(a: mut App) {
+    n := len(a.sug.cands)
+    if n == 0 {
+        a.sug.sel = 0
+        a.sug.top = 0
+        return
+    }
+    if a.sug.sel >= n {
+        a.sug.sel = n - 1
+    }
+    if a.sug.sel < 0 {
+        a.sug.sel = 0
+    }
+    vmax := a.sug.visible
+    if vmax > n {
+        vmax = n
+    }
+    if vmax < 1 {
+        vmax = 1
+    }
+    if a.sug.sel < a.sug.top {
+        a.sug.top = a.sug.sel
+    }
+    if a.sug.sel >= a.sug.top + vmax {
+        a.sug.top = a.sug.sel - vmax + 1
+    }
+    max_top := n - vmax
+    if max_top < 0 {
+        max_top = 0
+    }
+    if a.sug.top > max_top {
+        a.sug.top = max_top
+    }
+    if a.sug.top < 0 {
+        a.sug.top = 0
+    }
+}
+
+// sug_try_open — fresh session attempt on the active field,
+// providers in precedence order. allow_env gates the '$' provider to
+// its typed-'$' trigger so pasted/programmatic text can't mint env
+// sessions the old vsug path never showed.
+fn sug_try_open(a: mut App, allow_env: bool) {
+    f := sug_active_field(a)
+    if !f.ok {
+        return
+    }
+    ps := sug_providers_for(a, f)
+    i := 0
+    for i < len(ps) {
+        p := ps[i]
+        if p == SugPEnvVar && !allow_env {
+            i = i + 1
+            continue
+        }
+        // field text/cur for the candidate surface
+        text := ""
+        cur := 0
+        if f.field == SugFUrl {
+            text = a.url.text
+            cur = a.url.cur
+        } else if f.field == SugFKv {
+            text = sug_kv_edit(a, f.aux).text
+            cur = sug_kv_edit(a, f.aux).cur
+        } else if f.field == SugFSaveResp {
+            text = a.sresp_in.text
+            cur = a.sresp_in.cur
+        } else if f.field == SugFSaveFile {
+            text = a.save_file.text
+            cur = a.save_file.cur
+        } else if f.field == SugFSaveFolder {
+            text = a.save_folder.text
+            cur = a.save_folder.cur
+        }
+        if p == SugPUrlSeg && sug_anchor_env(a, text, cur).ok {
+            i = i + 1
+            continue
+        }
+        an := sug_anchor(a, p, text, cur)
+        if an.ok {
+            cs := sug_cands(a, p, an, text, cur)
+            if p == SugPEnvVar && len(cs) == 0 {
+                // A matching '$' anchor owns the token even when no env
+                // candidate survives filtering — falling through to the
+                // segment provider would violate the pinned precedence.
+                return
+            }
+            if len(cs) > 0 {
+                a.sug = SugSession{on: true, field: f.field, aux: f.aux,
+                    provider: p, anchor: an.start, sel: 0, top: 0,
+                    visible: sug_visible_for(p), cands: cs,
+                    lst_dir: a.sug.lst_dir, lst_ents: a.sug.lst_ents}
+                return
+            }
+        }
+        i = i + 1
+    }
+}
+
+// sug_consider — call after a text mutation on a suggestion-capable
+// field. Refreshes a live session (possibly handing off to another
+// provider when the anchor dies) or opens a fresh one.
+fn sug_consider(a: mut App, allow_env: bool) {
+    // A '$' token owns URL text even when it has no env candidates:
+    // retaining/opening path completion across it would treat the
+    // variable marker as segment text. allow_env still gates opening
+    // the env popup itself, so typing after Escape does not reopen it.
+    if a.sug.on && a.sug.provider != SugPEnvVar && a.sug.field == SugFUrl {
+        if sug_anchor_env(a, sug_text(a, a.sug), sug_cur(a, a.sug)).ok {
+            sug_close(a)
+        }
+    }
+    if a.sug.on {
+        sug_refresh(a)
+        if a.sug.on {
+            return
+        }
+    }
+    sug_try_open(a, allow_env)
+}
+
+// sug_dispatch — the shared §4.8 grammar: while a session is live,
+// up/down move sel, enter accepts, escape dismisses; every other key
+// returns false so normal editing proceeds. Returns true when the
+// event was consumed.
+fn sug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
+    if !a.sug.on {
+        return false
+    }
+    if !sug_field_live(a, a.sug) {
+        sug_close(a)
+        return false
+    }
+    if ev.key.kind() != 1 {
+        return false
+    }
+    // keep anchor + candidates honest against edits that bypassed
+    // sug_consider (backspace/delete paths).
+    sug_refresh(a)
+    if !a.sug.on {
+        return false
+    }
+    nc := ev.key as term.Key.Named
+    // grammar keys are plain presses only — ctrl/alt chords (e.g.
+    // ctrl+enter) fall through to the widget/modal bindings.
+    if ev.ctrl || ev.alt || ev.shift {
+        return false
+    }
+    if nc.code == term.KeyUp || nc.code == term.KeyDown {
+        // While a session is live the popup owns up/down for candidate
+        // selection — including on MSaveReq fields, whose modal binds
+        // up/down to save-field nav. Tab (not a grammar key) still
+        // cycles fields and kills the session via sug_field_live.
+        cs := a.sug.cands
+        if len(cs) == 0 {
+            sug_close(a)
+            return true
+        }
+        if nc.code == term.KeyUp {
+            a.sug.sel = a.sug.sel - 1
+        } else {
+            a.sug.sel = a.sug.sel + 1
+        }
+        sug_clamp_sel(a)
+        return true
+    }
+    if nc.code == term.KeyEnter {
+        // File-path directories insert with a trailing separator; keep
+        // browsing by reopening the provider against the descended path
+        // instead of forcing the user to type another character.
+        descend := a.sug.provider == SugPFilePath && a.sug.sel < len(a.sug.cands) && len(a.sug.cands[a.sug.sel].insert) > 0 && byteat(a.sug.cands[a.sug.sel].insert, len(a.sug.cands[a.sug.sel].insert) - 1) == 47
+        sug_apply(a)
+        sug_close(a)
+        if descend {
+            sug_try_open(a, false)
+        }
+        return true
+    }
+    if nc.code == term.KeyEscape {
+        sug_close(a)
+        return true
+    }
+    return false
+}
+
+// ---------- vsug_* compatibility wrappers ----------
+// The pre-refactor url-bar API, kept so existing call sites/tests
+// read the same. vsug_start fires on a typed '$'; vsug_maybe_open
+// refreshes after other url-bar edits; vsug_dispatch is sug_dispatch.
+
+fn vsug_start(a: mut App) {
+    sug_consider(a, true)
+}
+
+fn vsug_maybe_open(a: mut App) {
+    sug_consider(a, false)
+}
+
+fn vsug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
+    return sug_dispatch(a, ev)
+}

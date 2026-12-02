@@ -256,6 +256,18 @@ fn load_collection(a: mut App) {
     a.coll.nodes = nodes
     a.coll.cur = 0
     a.coll.anchor = -1
+    // url-segment provider: rebuild the path-segment prefix tree from
+    // every parsed request URL on each load/refresh (corpus §4.4 —
+    // collections are small; build once per scan).
+    a.url_segs = new_url_seg_tree()
+    i = 0
+    for i < len(sc.nodes) {
+        cn := sc.nodes[i]
+        if !cn.is_dir && len(cn.err) == 0 && cn.req != nil && len(cn.req.url) > 0 {
+            a.url_segs.add(cn.req.url)
+        }
+        i = i + 1
+    }
     // env: discover names over [cwd, coll, cfg] (first-dir-wins) and
     // build the resolved set (active + session)
     ds := env_dirs(a)

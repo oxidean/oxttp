@@ -1763,39 +1763,10 @@ fn vars_commit(a: mut App) -> bool {
     return true
 }
 
-// ---------- $-suggestions (url bar) ----------
-
-// vsug_anchor_ok — the '$' that opened the list must still sit at
-// vsug_pos; edits that removed it (ctrl+u, undo, tab switch) leave a
-// stale anchor that must not filter or replace text.
-fn vsug_anchor_ok(a: ref App) -> bool {
-    return a.vsug_pos >= 0 && a.vsug_pos < len(a.url.text) && byteat(a.url.text, a.vsug_pos) == 36
-}
-
-// vsug_names — env var names from every layer + session, deduped,
-// matching the prefix typed after the activating '$'.
-fn vsug_names(a: ref App) -> []str {
-    let out: []str = nil
-    // prefix = url text between '$' and the cursor.
-    if !vsug_anchor_ok(a) || a.url.cur <= a.vsug_pos {
-        return out
-    }
-    pre := lower_ascii(substr(a.url.text, a.vsug_pos + 1, a.url.cur))
-    i := 0
-    for i < len(a.env.layers) {
-        ly := a.env.layers[i]
-        j := 0
-        for j < len(ly.vars) {
-            n := ly.vars[j].name
-            if (len(pre) == 0 || substr(lower_ascii(n), 0, len(pre)) == pre) && !str_in(out, n) {
-                out = push(out, n)
-            }
-            j = j + 1
-        }
-        i = i + 1
-    }
-    return out
-}
+// ---------- $-suggestions ----------
+// The vsug_* family moved to tui/suggest.oxl as provider #1
+// (SugPEnvVar) under the field-agnostic session record (ADR-0076/78);
+// vsug_start/vsug_maybe_open/vsug_dispatch remain as wrappers there.
 
 fn str_in(xs: []str, v: str) -> bool {
     i := 0
@@ -1807,97 +1778,6 @@ fn str_in(xs: []str, v: str) -> bool {
     }
     return false
 }
-
-// vsug_maybe_open — after a text mutation in the url bar, decide
-// whether the suggestion list is live (cursor sits after a '$' whose
-// text is still a var-name prefix).
-fn vsug_maybe_open(a: mut App) {
-    if a.focus != FUrl {
-        a.vsug_on = false
-        return
-    }
-    if a.vsug_on && (a.url.cur <= a.vsug_pos || !vsug_anchor_ok(a)) {
-        a.vsug_on = false
-    }
-    if !a.vsug_on {
-        return
-    }
-    ns := vsug_names(a)
-    if len(ns) == 0 {
-        a.vsug_on = false
-        return
-    }
-    if a.vsug_sel >= len(ns) {
-        a.vsug_sel = len(ns) - 1
-    }
-}
-
-// vsug_start — a '$' just typed at the cursor opens the list.
-fn vsug_start(a: mut App) {
-    if a.env == nil {
-        return
-    }
-    a.vsug_pos = a.url.cur - 1
-    a.vsug_sel = 0
-    // open even when the unfiltered list would be empty-of-prefix —
-    // vsug_names with empty prefix lists everything.
-    a.vsug_on = len(vsug_names(a)) > 0
-}
-
-// vsug_dispatch — while the list is live, up/down/enter/escape are
-// consumed here; any other key returns false so normal url editing
-// proceeds (and re-filters).
-fn vsug_dispatch(a: mut App, ev: term.KeyEvent) -> bool {
-    if a.vsug_on && !vsug_anchor_ok(a) {
-        a.vsug_on = false
-    }
-    if !a.vsug_on {
-        return false
-    }
-    if ev.key.kind() != 1 {
-        return false
-    }
-    nc := ev.key as term.Key.Named
-    if nc.code == term.KeyUp || nc.code == term.KeyDown {
-        ns := vsug_names(a)
-        if len(ns) == 0 {
-            a.vsug_on = false
-            return true
-        }
-        if nc.code == term.KeyUp {
-            a.vsug_sel = a.vsug_sel - 1
-        } else {
-            a.vsug_sel = a.vsug_sel + 1
-        }
-        if a.vsug_sel < 0 {
-            a.vsug_sel = 0
-        }
-        if a.vsug_sel >= len(ns) {
-            a.vsug_sel = len(ns) - 1
-        }
-        return true
-    }
-    if nc.code == term.KeyEnter {
-        ns := vsug_names(a)
-        if a.vsug_sel < len(ns) {
-            name := ns[a.vsug_sel]
-            // replace the '$'-to-cursor text with $NAME.
-            pre := substr(a.url.text, 0, a.vsug_pos)
-            post := substr(a.url.text, a.url.cur, len(a.url.text))
-            a.url.text = pre + "$" + name + post
-            a.url.cur = a.vsug_pos + 1 + len(name)
-        }
-        a.vsug_on = false
-        sync_path_kv(a)
-        return true
-    }
-    if nc.code == term.KeyEscape {
-        a.vsug_on = false
-        return true
-    }
-    return false
-}
-
 
 // ---------- single-line modal input (MCurl/MSaveResp/MVarEdit) ----------
 

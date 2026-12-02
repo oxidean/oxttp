@@ -310,6 +310,90 @@ struct UserTheme {
     foreground: str,
 }
 
+// ---------- suggestion session (tui/suggest.oxl — ADR-0076/0078) ----------
+// One field-agnostic session record serves every completion surface;
+// providers are pure descriptors dispatched by id (anchor_ok +
+// candidates), field adapters apply the accepted Suggestion through
+// the field's own commit path.
+
+// suggestion field kinds — the surface a session is bound to.
+let SugFNone = 0
+let SugFUrl = 1    // url bar LineEdit
+let SugFKv = 2     // KVTable cell edit (aux = active_kv index)
+let SugFSaveResp = 3   // MSaveResp sresp_in
+let SugFSaveFile = 4   // MSaveReq save_file (save_field == 1)
+let SugFSaveFolder = 5 // MSaveReq save_folder (save_field == 2)
+
+// suggestion provider ids.
+let SugPNone = 0
+let SugPEnvVar = 1
+let SugPUrlSeg = 2
+let SugPHeader = 3
+let SugPFilePath = 4
+
+// SugCand is one Suggestion row: label renders, insert replaces the
+// anchor span on accept.
+struct SugCand {
+    label: str,
+    insert: str,
+}
+
+// SugLsEnt is one cached directory-listing row: the bare name plus
+// the isdir flag resolved once at listing time (per-frame refreshes
+// must not re-stat — review MED).
+struct SugLsEnt {
+    name: str,
+    dir: bool,
+}
+
+// SugSession is the live suggestion state on App — replaces the
+// url-bar-specific vsug_* triple (ADR-0078).
+struct SugSession {
+    on: bool,
+    field: int,      // SugF* the session edits
+    aux: int,        // active_kv index for SugFKv
+    provider: int,   // SugP* owning the session
+    anchor: int,     // byte index in field text where the replace span starts
+    sel: int,
+    top: int,        // scroll offset — first painted candidate row
+    visible: int,    // MaxVisible cap for this provider
+    cands: []SugCand,
+    lst_dir: str,    // file-path provider: dir the cached listing came from
+    lst_ents: []SugLsEnt, // file-path provider: cached os.ls output (<=512)
+}
+
+// SugAnchor is a provider's anchor_ok result: the replace-span start
+// and the token text the provider filters candidates on. ok=false
+// means no anchor at the cursor.
+struct SugAnchor {
+    ok: bool,
+    start: int,
+    token: str,
+}
+
+// UrlSegNode/UrlSegTree — the collection-URL path-segment prefix tree
+// (corpus §4.4): per-authority (lowercased) root, kids indexed into
+// the flat nodes arena.
+struct UrlSegNode {
+    seg: str,
+    kids: []int,
+}
+
+// UrlParts — url_host_path's split: lowercased authority ("" for
+// scheme-less text), the path component, and its byte offset in the
+// original string.
+struct UrlParts {
+    host: str,
+    path: str,
+    path_off: int,
+}
+
+struct UrlSegTree {
+    hosts: []str,    // lowercased authority keys, parallel to roots
+    roots: []int,    // node index of each host's root
+    nodes: []UrlSegNode,
+}
+
 struct App {
     focus: int,
     modals: []int,
@@ -512,9 +596,8 @@ struct App {
     curlx_off: int,       // horizontal scroll offset (long flag lines)
     curlx_vis: int,       // last-rendered visible rows — clamps top
     ct_sel: int,          // body content-type menu cursor (MBodyCT)
-    vsug_on: bool,        // $-suggestion list live under the url bar
-    vsug_sel: int,
-    vsug_pos: int,        // url byte index of the activating '$'
+    sug: SugSession,      // live suggestion session (tui/suggest.oxl)
+    url_segs: UrlSegTree, // collection-URL segment tree (url-segment provider)
     ext_cmd: str,         // pending external command (EExt effect)
     ext_file: str,        // staged per-op temp file; removed after the run
     ext_edit: bool,       // editor op — file loads back into ext_tab's body

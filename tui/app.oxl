@@ -286,8 +286,8 @@ fn draft_capture(a: ref App) -> RDraft {
 
 fn draft_restore(a: mut App, d: RDraft) {
     a.url = d.url
-    // a restored url invalidates any live $-suggestion anchor.
-    a.vsug_on = false
+    // a restored url/draft invalidates any live suggestion session.
+    sug_close(a)
     a.method = d.method
     a.kind = d.kind
     a.req_tab = d.req_tab
@@ -509,6 +509,8 @@ fn pop_modal(a: mut App) {
     if len(a.modals) > 0 {
         a.modals = a.modals[:len(a.modals) - 1]
     }
+    // a modal-bound suggestion session dies with its field.
+    sug_close(a)
 }
 
 // --- request tab sets per kind (§4.1) ---
@@ -838,6 +840,10 @@ fn req_pane_bindings(a: ref App) -> []Binding {
                 bs = push(bs, bind("enter", "kv-edit"))
                 bs = push(bs, bind("backspace", "edit-backspace"))
                 bs = push(bs, bind("delete", "edit-del-right"))
+                if kv_editing(a) {
+                    bs = push(bs, bind("ctrl+z", "edit-undo"))
+                    bs = push(bs, bind("ctrl+shift+z", "edit-redo"))
+                }
             }
             bs = push(bs, bind("ctrl+down", "proto-next"))
             bs = push(bs, bind("ctrl+up", "proto-prev"))
@@ -1299,6 +1305,11 @@ fn dispatch(a: mut App, ev: term.KeyEvent) -> int {
     }
     if len(a.modals) > 0 {
         m := top_modal(a)
+        // a live suggestion session owns up/down/enter/escape before
+        // the modal's own bindings see them (corpus §4.8 grammar).
+        if sug_dispatch(a, ev) {
+            return ENone
+        }
         bs := modal_bindings(a, m)
         bi := find_binding(bs, ev)
         if bi >= 0 {
@@ -1385,8 +1396,9 @@ fn dispatch(a: mut App, ev: term.KeyEvent) -> int {
             }
         }
     }
-    // $-suggestion list owns up/down/enter/escape while live
-    if a.vsug_on && a.focus == FUrl && vsug_dispatch(a, ev) {
+    // suggestion session owns up/down/enter/escape while live — the
+    // gate validates the bound field itself (url bar / KV cell).
+    if sug_dispatch(a, ev) {
         return ENone
     }
     // widget layer
@@ -1594,6 +1606,7 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.undo()
             sync_path_kv(a)
+            sug_consider(a, false)
         }
     } else if act == "edit-redo" {
         if kv_editing(a) {
@@ -1601,16 +1614,20 @@ fn widget_action(a: mut App, act: str, ev: term.KeyEvent) -> int {
         } else {
             a.url.redo()
             sync_path_kv(a)
+            sug_consider(a, false)
         }
     } else if act == "edit-del-word" {
         a.url.del_word_back()
         sync_path_kv(a)
+        sug_consider(a, false)
     } else if act == "edit-del-start" {
         a.url.del_to_start()
         sync_path_kv(a)
+        sug_consider(a, false)
     } else if act == "edit-del-end" {
         a.url.del_to_end()
         sync_path_kv(a)
+        sug_consider(a, false)
     } else if act == "url-enter" {
         if is_curl_text(a.url.text) {
             apply_curl(a, a.url.text)
@@ -2401,6 +2418,14 @@ fn kv_cell_bs(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.backspace()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.ensure_edit()
+        a.proto_files.edit.backspace()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.ensure_edit()
+        a.proto_paths.edit.backspace()
+        a.proto_paths.apply_edit()
     } else if w == 6 {
         a.form_kv.ensure_edit()
         a.form_kv.edit.backspace()
@@ -2430,6 +2455,14 @@ fn kv_cell_del(a: mut App, w: int) {
         a.oauth_kv.ensure_edit()
         a.oauth_kv.edit.del_right()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.ensure_edit()
+        a.proto_files.edit.del_right()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.ensure_edit()
+        a.proto_paths.edit.del_right()
+        a.proto_paths.apply_edit()
     } else if w == 6 {
         a.form_kv.ensure_edit()
         a.form_kv.edit.del_right()
@@ -2454,10 +2487,17 @@ fn kv_cell_undo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.undo()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.edit.undo()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.edit.undo()
+        a.proto_paths.apply_edit()
     } else if w == 6 {
         a.form_kv.edit.undo()
         a.form_kv.apply_edit()
     }
+    sug_consider(a, false)
 }
 
 fn kv_cell_redo(a: mut App) {
@@ -2474,10 +2514,17 @@ fn kv_cell_redo(a: mut App) {
     } else if w == 3 {
         a.oauth_kv.edit.redo()
         a.oauth_kv.apply_edit()
+    } else if w == 4 {
+        a.proto_files.edit.redo()
+        a.proto_files.apply_edit()
+    } else if w == 5 {
+        a.proto_paths.edit.redo()
+        a.proto_paths.apply_edit()
     } else if w == 6 {
         a.form_kv.edit.redo()
         a.form_kv.apply_edit()
     }
+    sug_consider(a, false)
 }
 
 // edit target resolution for text mutations: a focused KV table owns
@@ -2488,11 +2535,13 @@ fn edit_backspace(a: mut App) {
         w := active_kv(a)
         if w >= 0 {
             kv_cell_bs(a, w)
+            sug_consider(a, false)
             return
         }
     }
     a.url.backspace()
     sync_path_kv(a)
+    sug_consider(a, false)
 }
 
 fn edit_del_right(a: mut App) {
@@ -2501,11 +2550,13 @@ fn edit_del_right(a: mut App) {
         w := active_kv(a)
         if w >= 0 {
             kv_cell_del(a, w)
+            sug_consider(a, false)
             return
         }
     }
     a.url.del_right()
     sync_path_kv(a)
+    sug_consider(a, false)
 }
 
 fn rows_cur(a: mut App) -> int {
@@ -2611,11 +2662,9 @@ fn widget_text_char(a: mut App, ch: str) -> int {
     pin_tab(a)
     if a.focus == FUrl {
         a.url.insert(ch)
-        if ch == "$" {
-            vsug_start(a)
-        } else if a.vsug_on {
-            vsug_maybe_open(a)
-        }
+        // '$' is the env-var trigger; every other char may open or
+        // refresh a segment/env session on the url bar.
+        sug_consider(a, ch == "$")
         sync_path_kv(a)
         return ENone
     }
@@ -2685,6 +2734,7 @@ fn kv_type_char(a: mut App, ch: str) {
     } else if w == 6 {
         a.form_kv.type_char(ch)
     }
+    sug_consider(a, false)
 }
 
 // sync_path_kv derives Path-table rows from ":name" URL segments.
@@ -3521,6 +3571,9 @@ fn modal_text_char(a: mut App, m: int, ch: str) {
     }
     if m == MCurl || m == MSaveResp || m == MVarEdit || m == MSearch {
         mline_char(a, m, ch)
+        if m == MSaveResp {
+            sug_consider(a, false)
+        }
         return
     }
     if m == MPalette {
@@ -3528,6 +3581,7 @@ fn modal_text_char(a: mut App, m: int, ch: str) {
         a.pal_sel = 0
     } else if m == MSaveReq {
         save_field_char(a, ch)
+        sug_consider(a, false)
     } else if m == MVariables && a.vars_filtering {
         a.vars_filter.insert(ch)
     }
@@ -3555,6 +3609,7 @@ fn save_field_bs(a: mut App) {
     } else {
         a.save_desc.backspace()
     }
+    sug_consider(a, false)
 }
 
 fn save_field_move(a: mut App, to: int, shift: bool) {
@@ -3567,6 +3622,7 @@ fn save_field_move(a: mut App, to: int, shift: bool) {
     } else {
         a.save_desc.move(to, shift)
     }
+    sug_consider(a, false)
 }
 
 fn save_field_cur(a: ref App) -> int {

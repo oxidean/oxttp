@@ -131,10 +131,12 @@ Verified seams (this pass):
   Spike first: confirm `os.ls` error behavior on missing dir
   (expect empty slice — verify, don't assume).
 - Mounts (all via field adapter, no provider-side App mutation):
-  `a.proto_files`/`a.proto_paths` **value** cells (w==4/5),
-  `a.sresp_in` (MSaveResp), `a.save_file`/`a.save_folder` (MSaveReq).
-  Env-file fields: none exist in the TUI today — provider stays
-  field-agnostic; WI follow-up mounts when a field lands.
+  `a.proto_files`/`a.proto_paths` **value** cells (w==4/5). Save
+  output-name fields are deliberately unmounted: their validators
+  require plain filenames / collection-relative folders rather than
+  host filesystem paths, so the generic cwd provider would complete
+  values they reject. Env-file fields: none exist in the TUI today —
+  provider stays field-agnostic; WI follow-up mounts when a field lands.
 - Dispatch gates: extend the P1 session gate to fire while
   `kv_editing` on proto tables' value col and while MSaveResp/MSaveReq
   modal input is live — up/down/enter/escape must not leak to

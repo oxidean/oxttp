@@ -1,0 +1,771 @@
+package main
+
+// WI-0027 suggestion-core tests: provider descriptors (anchor_ok +
+// candidates), session dispatch grammar, $-var byte-identical
+// regression, url-segment tree + suppression + precedence, header-name
+// gating, file-path cap/anchor, and draft-restore invalidation.
+
+import "std/testing"
+import "std/os"
+import "github.com/oxidean/oxttp/core/term"
+
+let SUG_DIR = "/tmp/oxttp-sug-test"
+
+fn sug_mkdir() {
+    os.mkdir_all(SUG_DIR + "/sub")
+    os.writefile_(SUG_DIR + "/a.txt", "a")
+    os.writefile_(SUG_DIR + "/b.log", "b")
+    os.writefile_(SUG_DIR + "/sub/c.txt", "c")
+}
+
+// ---------- env-var provider (byte-identical $ path) ----------
+
+fn test_sug_env_var_accept_rewrites_url() {
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "MY_TOKEN", "sekrit")
+    session_set(a, "MY_OTHER", "x")
+    a.url.text = "http://ex.test/$MY_T"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "session open")
+    testing.expect_eq(a.sug.provider, SugPEnvVar, "env provider owns $")
+    testing.expect_eq(a.sug.field, SugFUrl, "url field")
+    testing.expect_eq(len(a.sug.cands), 1, "prefix filters to MY_TOKEN")
+    testing.expect_streq(a.sug.cands[0].label, "MY_TOKEN", "candidate label")
+    testing.expect_streq(a.sug.cands[0].insert, "$MY_TOKEN", "insert keeps $")
+    // enter accepts through the url-bar adapter
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect(!a.sug.on, "session closed on accept")
+    testing.expect_streq(a.url.text, "http://ex.test/$MY_TOKEN", "url rewritten")
+    testing.expect_eq(a.url.cur, len(a.url.text), "cursor at end")
+}
+
+fn test_sug_env_dispatch_grammar() {
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "AA", "1")
+    session_set(a, "AB", "2")
+    session_set(a, "BA", "3")
+    a.url.text = "$A"
+    a.url.cur = 2
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "open")
+    testing.expect_eq(len(a.sug.cands), 2, "two A-prefixed vars")
+    // down moves sel, clamps at the end
+    dispatch(a, knamed(term.KeyDown))
+    testing.expect_eq(a.sug.sel, 1, "sel moved")
+    dispatch(a, knamed(term.KeyDown))
+    testing.expect_eq(a.sug.sel, 1, "sel clamped")
+    dispatch(a, knamed(term.KeyUp))
+    testing.expect_eq(a.sug.sel, 0, "sel back")
+    // escape dismisses without touching text
+    dispatch(a, knamed(term.KeyEscape))
+    testing.expect(!a.sug.on, "escape closed")
+    testing.expect_streq(a.url.text, "$A", "text untouched")
+    // a non-grammar key passes through
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "reopened")
+    testing.expect(!sug_dispatch(a, kev("x", false, false, false)), "rune passes through")
+}
+
+// ---------- url-segment provider ----------
+
+fn sug_tree() -> UrlSegTree {
+    t := new_url_seg_tree()
+    t.add("http://example.com/api/users/list")
+    t.add("http://example.com/api/orders")
+    t.add("http://example.com/health")
+    t.add("http://other.test/v1/ping")
+    t.add("https://EXAMPLE.com/accounts/rotate")
+    return t
+}
+
+fn test_sug_urlseg_anchor_and_candidates() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "http://example.com/ap"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "segment session open")
+    testing.expect_eq(a.sug.provider, SugPUrlSeg, "url-segment provider")
+    testing.expect_eq(a.sug.visible, 8, "MaxVisible 8")
+    // "ap" subsequence-matches "api" only (health/orders don't match)
+    testing.expect_eq(len(a.sug.cands), 1, "one segment candidate")
+    testing.expect_streq(a.sug.cands[0].label, "api", "segment label")
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_streq(a.url.text, "http://example.com/api", "segment inserted")
+}
+
+fn test_sug_urlseg_host_case_insensitive() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "http://EXAMPLE.COM/he"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "open on upper host")
+    testing.expect_eq(len(a.sug.cands), 1, "health matched")
+    testing.expect_streq(a.sug.cands[0].label, "health", "health segment")
+}
+
+fn test_sug_urlseg_prefix_path() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    // two segments deep: prefix "api/" narrows to its children
+    a.url.text = "http://example.com/api/"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "open at segment boundary")
+    testing.expect_eq(len(a.sug.cands), 2, "orders+users under api")
+    labels := ""
+    i := 0
+    for i < len(a.sug.cands) {
+        labels = labels + a.sug.cands[i].label + ","
+        i = i + 1
+    }
+    testing.expect(str_contains(labels, "orders"), "orders offered")
+    testing.expect(str_contains(labels, "users"), "users offered")
+    testing.expect(!str_contains(labels, "health"), "health not under api")
+}
+
+fn test_sug_urlseg_suppression() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    // query region: cursor past '?' → no anchor
+    a.url.text = "http://example.com/api?x=ap"
+    a.url.cur = len(a.url.text)
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "query suppressed")
+    // fragment likewise
+    a.url.text = "http://example.com/api#ap"
+    a.url.cur = len(a.url.text)
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "fragment suppressed")
+    // cursor still inside the path before the '?' stays live
+    a.url.text = "http://example.com/ap?x=1"
+    a.url.cur = 21 // just after "ap", before '?'
+    testing.expect(sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "path before query anchors")
+    // curl command suppresses entirely
+    a.url.text = "curl http://example.com/ap"
+    a.url.cur = len(a.url.text)
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "curl suppressed")
+    // and via the session path
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "no session for curl bar")
+}
+
+fn test_sug_urlseg_env_precedence() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    session_set(a, "TOKEN", "x")
+    // '$' mid-path still wins the token over the segment provider
+    a.url.text = "http://example.com/$TO"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "session open")
+    testing.expect_eq(a.sug.provider, SugPEnvVar, "$ beats segment")
+    // once the token is a plain segment, the segment provider owns it
+    a.url.text = "http://example.com/ap"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "segment session")
+    testing.expect_eq(a.sug.provider, SugPUrlSeg, "segment after $")
+}
+
+// ---------- header-name provider ----------
+
+fn test_sug_header_name_cell() {
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0 // Headers
+    a.headers.rows = push(a.headers.rows, KVRow{name: "X-Custom", value: "1", enabled: true})
+    a.headers.cur = 0
+    a.headers.col = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("X-C")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "header session open")
+    testing.expect_eq(a.sug.provider, SugPHeader, "header provider")
+    testing.expect_eq(a.sug.field, SugFKv, "kv field")
+    testing.expect_eq(a.sug.aux, 0, "headers table")
+    found_static := false
+    found_row := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "X-CSRF-Token" {
+            found_static = true
+        }
+        if a.sug.cands[i].label == "X-Custom" {
+            found_row = true
+        }
+        i = i + 1
+    }
+    testing.expect(found_static, "static table candidate")
+    testing.expect(found_row, "existing table name deduped-in")
+    // accept writes through the cell edit buffer into the row
+    want := a.sug.cands[a.sug.sel].insert
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect(!a.sug.on, "closed on accept")
+    testing.expect_streq(a.headers.rows[0].name, want, "row name rewritten")
+    testing.expect_streq(a.headers.edit.text, want, "edit buffer holds insert")
+}
+
+fn test_sug_header_gating() {
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("Ac")
+    a.headers.col = 1 // VALUE cell — no header-name suggestions
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "value cell gets nothing")
+    // Query table name cell — header names must not leak there
+    a.req_tab = 3 // Query (http)
+    a.query_kv.editing = true
+    a.query_kv.edit = new_line_edit("Ac")
+    a.query_kv.col = 0
+    a.headers.editing = false
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "query name cell excluded")
+    // grpc Metadata tab maps to the same table but is not "Headers"
+    a.kind = KGrpc
+    a.req_tab = 0 // Metadata for grpc
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("Ac")
+    a.headers.col = 0
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "grpc metadata excluded")
+}
+
+fn test_sug_identity_candidate_dropped() {
+    // a candidate whose insert equals the already-typed span rewrites
+    // the text to itself while still eating enter/up/down — the KV
+    // cell-edit tests pin this (enter must commit, arrows must move).
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0
+    a.headers.rows = push(a.headers.rows, KVRow{name: "X-Custom", value: "1", enabled: true})
+    a.headers.cur = 0
+    a.headers.col = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("X-Custom")
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "identity-only match leaves no session")
+    // a real prefix still opens — the filter drops identity, not all
+    a.headers.edit = new_line_edit("X-C")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "partial prefix still suggests")
+}
+
+// ---------- file-path provider ----------
+
+fn test_sug_filepath_mounts_and_accept() {
+    sug_mkdir()
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/a")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "file-path session open")
+    testing.expect_eq(a.sug.provider, SugPFilePath, "file-path provider")
+    testing.expect_eq(a.sug.field, SugFKv, "proto kv field")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "a.txt" {
+            found = true
+            testing.expect_streq(a.sug.cands[i].insert, "a.txt", "file insert")
+        }
+        i = i + 1
+    }
+    testing.expect(found, "a.txt offered")
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a.txt", "path completed")
+    testing.expect(!a.sug.on, "closed")
+}
+
+fn test_sug_filepath_dir_marker_and_backslash_anchor() {
+    sug_mkdir()
+    a := new_app()
+    // bare separator lists the whole dir; directories gain '/'
+    an := sug_anchor_filepath(a, SUG_DIR + "/", len(SUG_DIR) + 1)
+    testing.expect(an.ok, "dir anchor")
+    testing.expect_streq(an.token, "", "empty token at boundary")
+    // backslash anchors too
+    an2 := sug_anchor_filepath(a, "dir\\fi", 6)
+    testing.expect(an2.ok, "backslash anchor")
+    testing.expect_eq(an2.start, 4, "start after backslash")
+    testing.expect_streq(an2.token, "fi", "token after backslash")
+    // no separator → no anchor
+    testing.expect(!sug_anchor_filepath(a, "plainname", 9).ok, "no sep no anchor")
+}
+
+fn test_sug_filepath_missing_dir_and_cap() {
+    a := new_app()
+    // missing dir → empty listing → no session
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("/tmp/oxttp-sug-no-such-dir-xyz/fo")
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "missing dir opens nothing")
+    // the <=512 corpus cap truncates synthetic listings
+    big := mkslice(str, 0)
+    i := 0
+    for i < 600 {
+        big = push(big, "f" + itoa(i))
+        i = i + 1
+    }
+    capped := sug_cap_entries(big)
+    testing.expect_eq(len(capped), 512, "cap at 512")
+    testing.expect_streq(capped[0], "f0", "first kept")
+    testing.expect_streq(capped[511], "f511", "last kept")
+}
+
+fn test_sug_filepath_proto_kv_mount() {
+    sug_mkdir()
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    // Proto tab (index 2 for grpc), files section → active_kv 4
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/a")
+    a.proto_files.col = 0
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "proto files session")
+    testing.expect_eq(a.sug.provider, SugPFilePath, "file-path on proto kv")
+    testing.expect_eq(a.sug.aux, 4, "proto_files table")
+}
+
+// ---------- session lifecycle ----------
+
+fn test_sug_draft_restore_closes_session() {
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOK", "x")
+    a.url.text = "$TO"
+    a.url.cur = 3
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "open before restore")
+    d := draft_capture(a)
+    draft_restore(a, d)
+    testing.expect(!a.sug.on, "restore kills session")
+}
+
+fn test_sug_modal_close_kills_session() {
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOK", "x")
+    a.url.text = "$TO"
+    a.url.cur = 3
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "url session open")
+    push_modal(a, MSaveResp)
+    pop_modal(a)
+    testing.expect(!a.sug.on, "pop_modal closes session")
+}
+
+fn test_sug_modal_push_kills_url_session() {
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOK", "x")
+    a.url.text = "$TO"
+    a.url.cur = 3
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "url session open")
+    push_modal(a, MJump)
+    // a live main-pane session must not eat the modal's grammar keys
+    testing.expect(!sug_dispatch(a, knamed(term.KeyEnter)), "enter passes through")
+    testing.expect(!a.sug.on, "session closed")
+    testing.expect_streq(a.url.text, "$TO", "url untouched")
+}
+
+fn test_sug_sel_clamped_to_visible_window() {
+    t := new_url_seg_tree()
+    i := 0
+    for i < 10 {
+        t.add("http://many.test/s" + itoa(i))
+        i = i + 1
+    }
+    a := new_app()
+    a.url_segs = t
+    a.focus = FUrl
+    a.url.text = "http://many.test/"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "open")
+    testing.expect_eq(len(a.sug.cands), 10, "ten candidates")
+    testing.expect_eq(a.sug.visible, 8, "visible window 8")
+    // sel walks the whole list; the scroll window follows it into
+    // view instead of clamping sel to the painted rows.
+    j := 0
+    for j < 12 {
+        dispatch(a, knamed(term.KeyDown))
+        j = j + 1
+    }
+    testing.expect_eq(a.sug.sel, 9, "sel reaches last candidate")
+    testing.expect_eq(a.sug.top, 2, "window scrolled to keep sel painted")
+    j = 0
+    for j < 12 {
+        dispatch(a, knamed(term.KeyUp))
+        j = j + 1
+    }
+    testing.expect_eq(a.sug.sel, 0, "sel back to top")
+    testing.expect_eq(a.sug.top, 0, "window scrolled back")
+}
+
+fn test_sug_filepath_dir_insert_gets_slash() {
+    // review T2: a directory candidate's insert gains '/' so accept
+    // descends — pinned against the real fixture listing.
+    sug_mkdir()
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open at dir boundary")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "sub" {
+            found = true
+            testing.expect_streq(a.sug.cands[i].insert, "sub/", "dir insert descends")
+        }
+        i = i + 1
+    }
+    testing.expect(found, "sub dir offered")
+    i = 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "sub" {
+            a.sug.sel = i
+        }
+        i = i + 1
+    }
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect(a.sug.on, "directory accept reopens inside subdir")
+    testing.expect(find(a.proto_files.edit.text, "/sub/") >= 0, "accept descended")
+}
+
+fn test_sug_filepath_control_byte_names_dropped() {
+    // review M1: POSIX names may carry C0/DEL bytes that would inject
+    // escapes through sug_paint — the listing filters them out.
+    sug_mkdir()
+    os.writefile_(SUG_DIR + "/\x1b[2Jevil", "x")
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open")
+    i := 0
+    for i < len(a.sug.cands) {
+        testing.expect(byteat(a.sug.cands[i].label, 0) != 27, "no ESC-led label")
+        i = i + 1
+    }
+}
+
+fn test_sug_urlseg_subsequence_match() {
+    // review T3: "ai" is a subsequence (not prefix) of "api" — pins
+    // subseq_match against a regression to prefix-only filtering.
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "http://example.com/ai"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "session open")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "api" {
+            found = true
+        }
+        i = i + 1
+    }
+    testing.expect(found, "api offered for subsequence ai")
+}
+
+fn test_sug_urlseg_tree_built_from_collection() {
+    // review T1: load_collection must feed parsed request URLs into
+    // a.url_segs — deleting the coll.oxl rebuild loop fails here.
+    scratch_coll()
+    a := app_in(COLL_SCRATCH)
+    a.focus = FUrl
+    a.url.text = "http://localhost:9/us"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "segment session from collection urls")
+    found := false
+    i := 0
+    for i < len(a.sug.cands) {
+        if a.sug.cands[i].label == "users" {
+            found = true
+        }
+        i = i + 1
+    }
+    testing.expect(found, "users segment offered")
+}
+
+fn test_sug_urlseg_schemeless_and_userinfo_hosts() {
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    // schemeless URLs are implicitly http://host/... on send — completion
+    // uses the same authority extraction.
+    a.url.text = "example.com/ap"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "schemeless host completes")
+    testing.expect_streq(a.sug.cands[0].label, "api", "schemeless api")
+    // userinfo is not part of the host key.
+    a2 := new_app()
+    a2.url_segs = sug_tree()
+    a2.focus = FUrl
+    a2.url.text = "http://user@example.com/ap"
+    a2.url.cur = len(a2.url.text)
+    sug_consider(a2, false)
+    testing.expect(a2.sug.on, "userinfo host completes")
+    testing.expect_streq(a2.sug.cands[0].label, "api", "userinfo api")
+}
+
+fn test_sug_env_identity_keeps_legacy_session() {
+    // Phase-1 byte-parity pin: unlike header/path providers, the env-var
+    // provider does not drop an identity candidate — a sole exact match
+    // keeps the legacy popup/session behavior.
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "ONLY", "x")
+    a.url.text = "$ONLY"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(a.sug.on, "exact env match keeps legacy session")
+    testing.expect_eq(a.sug.provider, SugPEnvVar, "env provider")
+}
+
+fn test_sug_save_fields_do_not_mount_host_paths() {
+    // Save file/response fields validate as plain filenames, not host
+    // filesystem paths — the generic path provider must not complete
+    // values their validators reject.
+    a := new_app()
+    push_modal(a, MSaveReq)
+    a.save_field = 1
+    a.save_file = new_line_edit("/tmp/a")
+    sug_consider(a, false)
+    testing.expect(!a.sug.on, "save_file unmounted")
+    a2 := new_app()
+    push_modal(a2, MSaveResp)
+    a2.sresp_in = new_line_edit("/tmp/a")
+    sug_consider(a2, false)
+    testing.expect(!a2.sug.on, "save_response unmounted")
+}
+
+fn test_sug_urlseg_nested_scheme_in_query_not_authority() {
+    // redirect-style query params often carry nested URLs; their "://" is
+    // query text, never the outer URL's scheme/authority marker.
+    hp := url_host_path("example.com/redir?u=http://evil/ap")
+    testing.expect_streq(hp.host, "example.com", "outer host wins")
+    testing.expect(hp.path_off < find("example.com/redir?u=http://evil/ap", "?"), "path starts before query")
+    a := new_app()
+    a.url_segs = sug_tree()
+    a.focus = FUrl
+    a.url.text = "example.com/redir?u=http://example.com/ap"
+    a.url.cur = len(a.url.text)
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "nested-url query suppressed")
+    hp2 := url_host_path("http://example.com?next=http://x/ap")
+    testing.expect_streq(hp2.host, "example.com", "query does not join authority")
+    hp3 := url_host_path("//example.com/ap")
+    testing.expect_streq(hp3.host, "example.com", "network-path host parsed")
+    testing.expect_streq(hp3.path, "/ap", "network-path path parsed")
+}
+
+fn test_sug_name_safe_unicode_and_encoded_c1() {
+    testing.expect(sug_name_safe("\xc3" + "\x9c" + "ber.proto"), "valid non-ASCII filename kept")
+    testing.expect(!sug_name_safe("\xc2\x9bx"), "encoded C1 control dropped")
+    testing.expect(!sug_name_safe("\x9bx"), "raw malformed C1 byte dropped")
+    testing.expect(!sug_name_safe("\x1bx"), "C0 control dropped")
+}
+
+fn test_sug_filepath_relative_listing_cache_key() {
+    // collection-relative proto listings cache under the resolved dir —
+    // a refresh must not rescan on every keystroke/repaint. This test
+    // mutates the shared fixture, so reset it first: a leftover
+    // two.proto from an earlier run would make a correct cache fail.
+    os.remove_all(SUG_DIR)
+    sug_mkdir()
+    os.mkdir_all(SUG_DIR + "/protos")
+    os.writefile_(SUG_DIR + "/protos/one.proto", "one")
+    a := new_app()
+    a.coll_dir = SUG_DIR
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("protos/")
+    an := sug_anchor_filepath(a, "protos/", len("protos/"))
+    testing.expect(an.ok, "relative proto anchor")
+    cs := sug_cands_filepath(a, an, "protos/")
+    testing.expect(len(cs) > 0, "initial listing populated")
+    testing.expect_streq(a.sug.lst_dir, SUG_DIR + "/protos/", "cache keyed by resolved dir")
+    os.writefile_(SUG_DIR + "/protos/two.proto", "two")
+    cs2 := sug_cands_filepath(a, an, "protos/")
+    saw_two := false
+    i := 0
+    for i < len(cs2) {
+        if cs2[i].label == "two.proto" {
+            saw_two = true
+        }
+        i = i + 1
+    }
+    testing.expect(!saw_two, "second lookup hits cache instead of rescanning")
+}
+
+fn test_sug_proto_accept_undo_restores_atomically() {
+    // completion accept snapshots the proto KV cell; ctrl+z through the
+    // real dispatch binding restores the pre-accept text in one step.
+    sug_mkdir()
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.rows = push(a.proto_files.rows, KVRow{name: SUG_DIR + "/a", value: "", enabled: true})
+    a.proto_files.cur = 0
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit(SUG_DIR + "/a")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "file session open")
+    dispatch(a, knamed(term.KeyEnter))
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a.txt", "completion accepted")
+    dispatch(a, kev("z", true, false, false))
+    testing.expect_streq(a.proto_files.edit.text, SUG_DIR + "/a", "ctrl+z restores pre-accept text")
+}
+
+fn test_sug_control_edits_do_not_open_env_session() {
+    // ctrl+delete/undo-style edits may mutate the URL, but only a typed
+    // '$' mints a new env-var completion session.
+    a := new_app()
+    a.focus = FUrl
+    session_set(a, "TOKEN", "x")
+    a.url.text = "http://x/$TOKEN"
+    a.url.cur = len(a.url.text)
+    dispatch(a, kev("k", true, false, false))
+    testing.expect(!a.sug.on, "ctrl+k no-op does not open env completion")
+}
+
+fn test_sug_selection_follows_candidate_across_refinement() {
+    // refinement reindexes candidates; the highlighted row follows the
+    // same insert instead of silently moving to the next candidate.
+    a := new_app()
+    a.focus = FReqPane
+    a.kind = KHttp
+    a.req_tab = 0
+    a.headers.rows = push(a.headers.rows, KVRow{name: "A", value: "", enabled: true})
+    a.headers.cur = 0
+    a.headers.col = 0
+    a.headers.editing = true
+    a.headers.edit = new_line_edit("A")
+    sug_consider(a, false)
+    testing.expect(a.sug.on, "header session open")
+    testing.expect_streq(a.sug.cands[0].insert, "Accept", "first A candidate")
+    testing.expect_streq(a.sug.cands[1].insert, "Accept-Encoding", "second A candidate")
+    a.sug.sel = 1
+    a.headers.edit.text = "Ac"
+    a.headers.edit.cur = len(a.headers.edit.text)
+    testing.expect(sug_refresh(a), "refresh after refinement")
+    testing.expect_streq(a.sug.cands[a.sug.sel].insert, "Accept-Encoding", "selection follows same candidate")
+}
+
+fn test_sug_proto_backspace_delete_dispatch() {
+    // proto KV cells share the ordinary cell edit mutations — completion
+    // mounted there must not leave backspace/delete dead.
+    a := new_app()
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.rows = push(a.proto_files.rows, KVRow{name: "abc", value: "", enabled: true})
+    a.proto_files.cur = 0
+    a.proto_files.editing = true
+    a.proto_files.edit = new_line_edit("abc")
+    dispatch(a, knamed(term.KeyBackspace))
+    testing.expect_streq(a.proto_files.rows[0].name, "ab", "backspace edits proto cell")
+    a.proto_files.edit.cur = 0
+    dispatch(a, knamed(term.KeyDelete))
+    testing.expect_streq(a.proto_files.rows[0].name, "b", "delete edits proto cell")
+}
+
+fn test_sug_review_token_unicode_boundary_edges() {
+    a := new_app()
+    an := sug_anchor_header(a, "X.Ac", 4)
+    testing.expect(an.ok, "period stays in header token")
+    testing.expect_streq(an.token, "X.Ac", "header anchor includes period")
+    testing.expect(!subseq_match("\xc3\xa9", "\xc3\xaa\xc2\xa9"), "utf8 bytes cannot combine across runes")
+    testing.expect(subseq_match("\xc3\x89", "\xc3\xa9x"), "latin1 uppercase folds for matching")
+
+    a.url.text = "http://h/api/users?q=1"
+    a.url.cur = len("http://h/api/u")
+    testing.expect(!sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "mid-segment cursor rejected")
+    a.url.text = "http://h/api/us?q=1"
+    a.url.cur = len("http://h/api/us")
+    testing.expect(sug_anchor_urlseg(a, a.url.text, a.url.cur).ok, "segment end before query allowed")
+}
+
+fn test_sug_empty_segments_and_env_ownership() {
+    t := new_url_seg_tree()
+    t.add("http://x/v1//users")
+    testing.expect_eq(len(t.nodes), 0, "empty-segment route excluded from index")
+    testing.expect_eq(len(t.hosts), 0, "rejected route registers no host")
+    t.add("http://h?x=1")
+    testing.expect_eq(len(t.hosts), 0, "query-only path registers no host")
+
+    t2 := new_url_seg_tree()
+    t2.add("http://h/f$x")
+    a := new_app()
+    a.url_segs = t2
+    a.focus = FUrl
+    a.url.text = "http://h/f$"
+    a.url.cur = len(a.url.text)
+    sug_consider(a, true)
+    testing.expect(!a.sug.on, "dollar token blocks url completion even without env candidates")
+}
+
+fn test_sug_filepath_backslash_lists_posix() {
+    // '\' anchors list the same directory on POSIX — the filesystem
+    // path normalizes while the field text keeps the typed separator.
+    os.remove_all(SUG_DIR)
+    sug_mkdir()
+    a := new_app()
+    a.coll_dir = SUG_DIR
+    a.kind = KGrpc
+    a.focus = FReqPane
+    a.req_tab = 2
+    a.proto_sel = 2
+    a.proto_files.editing = true
+    text := "sub\\c"
+    a.proto_files.edit = new_line_edit(text)
+    an := sug_anchor_filepath(a, text, len(text))
+    testing.expect(an.ok, "backslash anchor opens")
+    cs := sug_cands_filepath(a, an, text)
+    testing.expect_eq(len(cs), 1, "subdir lists through normalized path")
+    testing.expect_streq(cs[0].label, "c.txt", "backslash listing entry")
+}
