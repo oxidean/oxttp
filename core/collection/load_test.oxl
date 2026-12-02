@@ -1843,3 +1843,59 @@ fn test_marshal_redacted_review_round12() {
     last8 := len(se8.layers) - 1
     testing.expect_streq(se8.layers[last8].vars[0].value, "token", "session edit can't rewrite capture")
 }
+
+fn test_marshal_redacted_review_round13() {
+    // R1: per-string provenance — an escape-authored dollar stays
+    // literal even when a sibling string carries the same token raw.
+    // 'label' reopens as '\u0024ITEM' (literal) while 'other' keeps
+    // its substitutable '$ITEM'.
+    src1 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"label\":\"\\u0024ITEM\",\"other\":\"$ITEM\"}'\nvariable_scope:\n  variables:\n    ITEM: blue\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "sibtok fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "sibtok redacted marshal")
+    testing.expect(find(red1, "\\u0024ITEM") >= 0, "sibtok escape kept literal: " + red1)
+    testing.expect(find(red1, "\\\"$ITEM\\\"") >= 0 || find(red1, "$ITEM") >= 0, "sibtok raw ref kept: " + red1)
+
+    // R2: authored DEL pairs are real content — the verbatim splice
+    // keeps '\u007fITEM\u007f' spelled as authored, never folded to a
+    // placeholder's '\u0024'.
+    src2 := "name: N\nurl: https://h/x\nbody:\n  content: '{\"label\":\"\\u007fITEM\\u007f\"}'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "delpair fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "delpair redacted marshal")
+    testing.expect(find(red2, "u007fITEM") >= 0, "delpair spelling kept: " + red2)
+    testing.expect(find(red2, "u0024") < 0, "delpair never a dollar: " + red2)
+
+    // R3: requests without a variable_scope snapshot session vars too —
+    // an in-flight session edit can't leave '${QN}=sample' unmasked in
+    // history.
+    es3 := new(env.EnvSet)
+    l3 := env.EnvLayer{name: "s", source: "session", vars: nil}
+    l3.vars = push(l3.vars, model.KV{name: "QN", value: "token", enabled: true})
+    es3.layers = push(es3.layers, l3)
+    [r3, e3] = decode_src("name: N\nurl: https://h/x?${QN}=sample\n")
+    testing.expect(e3 == nil, "noscope fixture decodes")
+    se3 := scoped_env(r3, es3)
+    es3.layers[0].vars[0].value = "view"
+    sv3 := mkslice(model.KV, 0)
+    li3 := 0
+    for li3 < len(se3.layers) {
+        vi3 := 0
+        for vi3 < len(se3.layers[li3].vars) {
+            kv3 := se3.layers[li3].vars[vi3]
+            if kv3.enabled {
+                sv3 = push(sv3, kv3)
+            }
+            vi3 = vi3 + 1
+        }
+        li3 = li3 + 1
+    }
+    u3 := redact_url_sv("https://h/x?${QN}=sample", sv3)
+    testing.expect(find(u3, "${QN}=***") >= 0, "noscope history url masked: " + u3)
+    [red3, re3] = marshal_redacted_sv(r3, sv3)
+    testing.expect(re3 == nil, "noscope redacted marshal")
+    testing.expect(find(red3, "${QN}=***") >= 0, "noscope request yaml masked: " + red3)
+    testing.expect(find(red3, "sample") < 0, "noscope value gone: " + red3)
+}

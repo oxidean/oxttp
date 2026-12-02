@@ -2491,44 +2491,201 @@ fn dollar_out(s: str) -> str {
     return byte_replace(s, DOLLAR_SENT, "$")
 }
 
-// sentinel_out restores the paired-DEL placeholders raw_ref_sentinel
-// planted in emitted JSON text: '\x7f' + token + '\x7f' becomes a
-// '\u0024' escape — the decoded value keeps its literal dollar while
-// the draft spelling carries no '$' to substitute on resend. A lone
-// DEL was real content, not a placeholder, and stays a DEL.
-fn sentinel_out(s: str) -> str {
-    if find(s, DOLLAR_SENT) < 0 {
-        return s
+// TokCur walks a payload's string tokens in source order so each
+// decoded string can be checked against its own source spelling — a
+// '\u0024' in one string must not clear a '$' authored in another.
+struct TokCur { toks: []str, i: int }
+
+// next_tok returns the next source spelling, or "" once exhausted.
+fn next_tok(c: ref TokCur) -> str {
+    if c.i >= len(c.toks) {
+        return ""
     }
-    out := ""
+    t := c.toks[c.i]
+    c.i = c.i + 1
+    return t
+}
+
+// json_skip_toks advances the cursor past every string token a
+// subtree would have consumed so sibling positions stay aligned.
+fn json_skip_toks(c: ref TokCur, j: ref json.Json) {
+    if j.kind == 4 {
+        m := j.child
+        for m != nil {
+            next_tok(c)
+            json_skip_toks(c, m)
+            m = m.next
+        }
+        return
+    }
+    if j.kind == 5 {
+        e := j.child
+        for e != nil {
+            json_skip_toks(c, e)
+            e = e.next
+        }
+        return
+    }
+    if j.kind == 3 {
+        next_tok(c)
+    }
+}
+
+// jstr_toks collects the inner spelling of each JSON string token in
+// s — the text between quotes with escapes intact — in source order.
+fn jstr_toks(s: str) -> []str {
+    toks := mkslice(str, 0)
     i := 0
     for i < len(s) {
-        c := byteat(s, i)
-        if c != 127 {
-            out = out + substr(s, i, i + 1)
+        if byteat(s, i) != 34 {
             i = i + 1
             continue
         }
         j := i + 1
-        if j < len(s) && byteat(s, j) == 123 {
-            for j < len(s) && byteat(s, j) != 125 {
-                j = j + 1
+        for j < len(s) {
+            c := byteat(s, j)
+            if c == 92 {
+                j = j + 2
+                continue
             }
-            if j < len(s) {
-                j = j + 1
+            if c == 34 {
+                break
             }
-        } else {
-            for j < len(s) && cred_name_char(byteat(s, j)) {
-                j = j + 1
-            }
+            j = j + 1
         }
-        if j < len(s) && byteat(s, j) == 127 && j > i + 1 {
-            out = out + "\\u0024" + substr(s, i + 1, j)
+        toks = push(toks, substr(s, i + 1, j))
+        i = j + 1
+    }
+    return toks
+}
+
+// jstr_dec decodes one string token spelling — '\u0024' style escape
+// text included — back to its runtime bytes.
+fn jstr_dec(tok: str) -> str {
+    j := json.jparse("\"" + tok + "\"")
+    if j == nil || j.kind != 3 {
+        return ""
+    }
+    return j.s
+}
+
+// fix_tok rewrites a changed string's emitted spelling: planted
+// sentinel pairs emit as '\u0024' escapes while a DEL pair the source
+// genuinely carried stays DEL bytes, and a '$'-token absent from the
+// source spelling becomes '\u0024' — escape-authored dollars stay
+// literal on reopen either way.
+fn fix_tok(etok: str, sdec: str, stok: str) -> str {
+    out := ""
+    i := 0
+    for i < len(etok) {
+        c := byteat(etok, i)
+        if c == 127 {
+            j := i + 1
+            if j < len(etok) && byteat(etok, j) == 123 {
+                for j < len(etok) && byteat(etok, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(etok) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(etok) && cred_name_char(byteat(etok, j)) {
+                    j = j + 1
+                }
+            }
+            if j < len(etok) && byteat(etok, j) == 127 && j > i + 1 {
+                if find(sdec, substr(etok, i, j + 1)) >= 0 {
+                    out = out + substr(etok, i, j + 1)
+                } else {
+                    out = out + "\\u0024" + substr(etok, i + 1, j)
+                }
+                i = j + 1
+                continue
+            }
+            out = out + substr(etok, i, i + 1)
+            i = i + 1
+            continue
+        }
+        if c == 36 && i + 1 < len(etok) {
+            n := byteat(etok, i + 1)
+            if n == 36 {
+                out = out + "$$"
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(etok) && byteat(etok, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(etok) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(etok) {
+                    cc := byteat(etok, j)
+                    if !((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(stok, substr(etok, i, j)) < 0 {
+                out = out + "\\u0024" + substr(etok, i + 1, j)
+            } else {
+                out = out + substr(etok, i, j)
+            }
+            i = j
+            continue
+        }
+        out = out + substr(etok, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
+// spell_fix splices each source string spelling back into the emitted
+// document: an unchanged string keeps its exact authored form
+// ('\u0024', '\u007f', every escape verbatim), while a masked string
+// takes fix_tok so planted markers and escaped dollars stay literal.
+// Emitted strings beyond the source count pass through untouched.
+fn spell_fix(emitted: str, stoks: []str) -> str {
+    out := ""
+    i := 0
+    ti := 0
+    for i < len(emitted) {
+        if byteat(emitted, i) != 34 {
+            out = out + substr(emitted, i, i + 1)
+            i = i + 1
+            continue
+        }
+        j := i + 1
+        for j < len(emitted) {
+            c := byteat(emitted, j)
+            if c == 92 {
+                j = j + 2
+                continue
+            }
+            if c == 34 {
+                break
+            }
+            j = j + 1
+        }
+        etok := substr(emitted, i + 1, j)
+        if ti >= len(stoks) {
+            out = out + substr(emitted, i, j + 1)
             i = j + 1
             continue
         }
-        out = out + substr(s, i, i + 1)
-        i = i + 1
+        stok := stoks[ti]
+        ti = ti + 1
+        sdec := jstr_dec(stok)
+        if sdec == jstr_dec(etok) {
+            out = out + "\"" + stok + "\""
+        } else {
+            out = out + "\"" + fix_tok(etok, sdec, stok) + "\""
+        }
+        i = j + 1
     }
     return out
 }
@@ -2907,18 +3064,20 @@ fn json_subtree_refs(ns: NameSets, j: ref json.Json) -> NameSets {
 // non-secret string leaves take the row-value walk — a credentialed
 // URL or k=v secret inside "next"/"callback" text is credential
 // material even though the member name is innocent.
-fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, raw: str) -> NameSets {
+fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, cur: ref TokCur) -> NameSets {
     if j.kind == 4 {
         m := j.child
         for m != nil {
+            ktok := next_tok(cur)
             nm := m.key
             if has_var_ref(nm) && len(svars) > 0 {
-                nm = subst_once(raw_ref_sentinel(nm, raw), svars)
+                nm = subst_once(raw_ref_sentinel(nm, ktok), svars)
             }
             if secret_var_name(nm) {
                 ns = json_subtree_refs(ns, m)
+                json_skip_toks(cur, m)
             } else {
-                ns = json_tree_cred_refs(ns, m, svars, raw)
+                ns = json_tree_cred_refs(ns, m, svars, cur)
             }
             m = m.next
         }
@@ -2927,13 +3086,13 @@ fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, raw: s
     if j.kind == 5 {
         e := j.child
         for e != nil {
-            ns = json_tree_cred_refs(ns, e, svars, raw)
+            ns = json_tree_cred_refs(ns, e, svars, cur)
             e = e.next
         }
         return ns
     }
     if j.kind == 3 {
-        return row_cred_refs(ns, raw_ref_sentinel(j.s, raw), svars)
+        return row_cred_refs(ns, raw_ref_sentinel(j.s, next_tok(cur)), svars)
     }
     return ns
 }
@@ -2943,7 +3102,9 @@ fn json_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
     if j == nil || (j.kind != 4 && j.kind != 5) {
         return ns
     }
-    return json_tree_cred_refs(ns, j, svars, s)
+    cur := new(TokCur)
+    cur.toks = jstr_toks(s)
+    return json_tree_cred_refs(ns, j, svars, cur)
 }
 
 // raw_has_ref_tokens verifies the raw payload spelling carries every
@@ -2988,13 +3149,13 @@ fn raw_has_ref_tokens(raw: str, s: str) -> bool {
 }
 
 // raw_ref_sentinel rewrites each $-reference token in s whose literal
-// spelling raw does not carry into paired-DEL form — a '\u0024'
-// escape decodes to '$' the sender never substitutes, so an unbacked
-// token is literal text for classification, not a keepable reference.
-// The DEL pair marks the placeholder as inserted (an original DEL is
-// never sandwiched around a token); sentinel_out on the emitted JSON
-// text restores each pair as a '\u0024' escape — the reopened draft
-// keeps the literal spelling instead of a substitutable '$'.
+// spelling raw — this string's own source token — does not carry into
+// paired-DEL form: a '\u0024' escape decodes to '$' the sender never
+// substitutes, so an unbacked token is literal text for
+// classification, not a keepable reference. The DEL pair marks the
+// placeholder as inserted; spell_fix on the emitted document text
+// spells each planted pair '\u0024' — the reopened draft keeps the
+// literal spelling instead of a substitutable '$'.
 fn raw_ref_sentinel(s: str, raw: str) -> str {
     if find(s, "$") < 0 {
         return s
@@ -3044,32 +3205,39 @@ fn raw_ref_sentinel(s: str, raw: str) -> str {
 // members whose names classify as credential-bearing. Pure $-template
 // string values survive only when the payload substitutes at send
 // (sub) — with substitution off '$'-text is literal credential
-// material and masks like any literal — and only when the raw source
-// spelling carries the reference (raw_has_ref_tokens), since escapes
-// like '\u0024' decode to '$' the sender never substitutes. Arrays and
-// non-secret object subtrees recurse so nested input.client_secret
-// shapes are covered, and non-secret string leaves take free-value
-// redaction — a credentialed URL or k=v secret inside
-// "next"/"callback" text masks even though the member name is
-// innocent.
-fn redact_json_tree(j: ref json.Json, svars: []model.KV, raw: str, sub: bool) -> own json.Json {
+// material and masks like any literal — and only when the string's
+// own source spelling carries the reference (raw_has_ref_tokens on
+// the cursor's token), since escapes like '\u0024' decode to '$' the
+// sender never substitutes. Arrays and non-secret object subtrees
+// recurse so nested input.client_secret shapes are covered, and
+// non-secret string leaves take free-value redaction — a credentialed
+// URL or k=v secret inside "next"/"callback" text masks even though
+// the member name is innocent.
+fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: bool) -> own json.Json {
     if j.kind == 4 {
         out := json.jobj()
         m := j.child
         for m != nil {
+            ktok := next_tok(cur)
             nm := m.key
             if has_var_ref(nm) && sub && len(svars) > 0 {
-                nm = subst_once(raw_ref_sentinel(nm, raw), svars)
+                nm = subst_once(raw_ref_sentinel(nm, ktok), svars)
             }
             let val: own json.Json = nil
             if secret_var_name(nm) {
-                if m.kind == 3 && sub && all_var_refs(m.s) && raw_has_ref_tokens(raw, m.s) {
-                    val = json.jstr(m.s)
+                if m.kind == 3 {
+                    vtok := next_tok(cur)
+                    if sub && all_var_refs(m.s) && raw_has_ref_tokens(vtok, m.s) {
+                        val = json.jstr(m.s)
+                    } else {
+                        val = json.jstr("***")
+                    }
                 } else {
+                    json_skip_toks(cur, m)
                     val = json.jstr("***")
                 }
             } else {
-                val = redact_json_tree(m, svars, raw, sub)
+                val = redact_json_tree(m, svars, cur, sub)
             }
             json.jadd(out, m.key, val)
             m = m.next
@@ -3080,16 +3248,17 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, raw: str, sub: bool) ->
         out2 := json.jarr()
         e := j.child
         for e != nil {
-            json.jadd(out2, "", redact_json_tree(e, svars, raw, sub))
+            json.jadd(out2, "", redact_json_tree(e, svars, cur, sub))
             e = e.next
         }
         return out2
     }
     if j.kind == 3 {
-        // sentinel pairs stay in the emitted string — sentinel_out on
-        // the document text spells them '\u0024' so a resend of the
-        // reopened draft never substitutes an unbacked token.
-        return json.jstr(redact_value_sv_sub(raw_ref_sentinel(j.s, raw), svars, sub))
+        // sentinel pairs stay in the emitted string — spell_fix on
+        // the document text spells planted markers '\u0024' so a
+        // resend of the reopened draft never substitutes an unbacked
+        // token.
+        return json.jstr(redact_value_sv_sub(raw_ref_sentinel(j.s, next_tok(cur)), svars, sub))
     }
     return json.jclone(j)
 }
@@ -3107,8 +3276,10 @@ fn redact_json_value(s: str, svars: []model.KV, sub: bool) -> str {
         // credentialed URLs and k=v secrets in the body.
         return redact_value_sv_sub(s, svars, sub)
     }
-    r := redact_json_tree(j, svars, s, sub)
-    return sentinel_out(json.tojson(r))
+    cur := new(TokCur)
+    cur.toks = jstr_toks(s)
+    r := redact_json_tree(j, svars, cur, sub)
+    return spell_fix(json.tojson(r), cur.toks)
 }
 
 // redact_url strips userinfo and masks literal values of secret-named
@@ -4242,7 +4413,7 @@ fn scoped_env(r: ref PRequest, es: ref env.EnvSet) -> own env.EnvSet {
         i := 0
         for i < len(es.layers) {
             ly := es.layers[i]
-            if ly.source == "session" && !noscope {
+            if ly.source == "session" {
                 // copy vars into fresh storage — in-place session
                 // edits during an in-flight stream must not rewrite
                 // the send-time values history classification read.
@@ -4253,7 +4424,11 @@ fn scoped_env(r: ref PRequest, es: ref env.EnvSet) -> own env.EnvSet {
                     vi = vi + 1
                 }
                 ly.vars = nv
-                sess = push(sess, ly)
+                if noscope {
+                    out.layers = push(out.layers, ly)
+                } else {
+                    sess = push(sess, ly)
+                }
             } else {
                 out.layers = push(out.layers, ly)
                 work.layers = push(work.layers, ly)
