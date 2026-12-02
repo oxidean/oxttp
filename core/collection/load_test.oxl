@@ -1769,8 +1769,9 @@ fn test_marshal_redacted_review_round12() {
     [red3, re3] = marshal_redacted(r3)
     testing.expect(re3 == nil, "pend-eq redacted marshal")
     testing.expect(find(red3, "part-tail") < 0, "pend-eq value gone: " + red3)
-    testing.expect(find(red3, "${P}=***") >= 0, "pend-eq masked shape: " + red3)
-    testing.expect(find(red3, "&token") < 0, "pend-eq sep def dropped: " + red3)
+    testing.expect(find(red3, "&token=***") >= 0, "pend-eq masked shape: " + red3)
+    testing.expect(find(red3, "${P}") < 0, "pend-eq sep ref dropped: " + red3)
+    testing.expect(find(red3, "'&token'") < 0, "pend-eq sep def dropped: " + red3)
     testing.expect(find(red3, "'=part-'") < 0, "pend-eq eq def dropped: " + red3)
 
     // R4: a 'name='-carrying expansion classifies by its resolved name —
@@ -1983,4 +1984,98 @@ fn test_marshal_redacted_review_round15() {
     [red6, re6] = marshal_redacted(r6)
     testing.expect(re6 == nil, "multipart redacted marshal")
     testing.expect(find(red6, "hunter2") < 0, "multipart literal $-secret masked: " + red6)
+}
+
+fn test_marshal_redacted_review_round16() {
+    // A separator expansion's complete pairs redact too — '&token=second'
+    // inside the tail is credential material, not emit-safe text.
+    src1 := "name: N\nurl: https://h/x?token=first${S}1\nvariable_scope:\n  variables:\n    S: 'prefix&token=second&ok='\n"
+    [r1, e1] = decode_src(src1)
+    testing.expect(e1 == nil, "tailpair fixture decodes")
+    [red1, re1] = marshal_redacted(r1)
+    testing.expect(re1 == nil, "tailpair redacted marshal")
+    testing.expect(find(red1, "token=***&token=***&ok=1") >= 0, "tailpair masks complete pairs: " + red1)
+    testing.expect(find(red1, "second") < 0, "tailpair credential gone: " + red1)
+    testing.expect(find(red1, "prefix") < 0, "tailpair pre-bytes gone: " + red1)
+    testing.expect(find(red1, "'prefix&token") < 0, "tailpair def dropped: " + red1)
+
+    // An ordinary pending pair keeps its expansion value bytes — only a
+    // credential name drops them.
+    src2 := "name: N\nurl: https://h/x?token=first${S}-tail\nvariable_scope:\n  variables:\n    S: 'prefix&view=full'\n"
+    [r2, e2] = decode_src(src2)
+    testing.expect(e2 == nil, "pendkeep fixture decodes")
+    [red2, re2] = marshal_redacted(r2)
+    testing.expect(re2 == nil, "pendkeep redacted marshal")
+    testing.expect(find(red2, "view=full-tail") >= 0, "pendkeep ordinary value kept: " + red2)
+    testing.expect(find(red2, "prefix") < 0, "pendkeep pre-bytes gone: " + red2)
+    // credential pending name drops the expansion's value bytes.
+    src2b := "name: N\nurl: https://h/x?a=x${S}-tail\nvariable_scope:\n  variables:\n    S: '&token=zzz'\n"
+    [r2b, e2b] = decode_src(src2b)
+    testing.expect(e2b == nil, "pendcred fixture decodes")
+    [red2b, re2b] = marshal_redacted(r2b)
+    testing.expect(re2b == nil, "pendcred redacted marshal")
+    testing.expect(find(red2b, "token=***") >= 0, "pendcred masked: " + red2b)
+    testing.expect(find(red2b, "zzz") < 0, "pendcred value dropped: " + red2b)
+
+    // A credential complete pair inside the separator drops the
+    // variable even when the preceding pair is ordinary.
+    src2c := "name: N\nurl: https://h/x?a=x${S}1\nvariable_scope:\n  variables:\n    S: '&token=second&ok='\n"
+    [r2c, e2c] = decode_src(src2c)
+    testing.expect(e2c == nil, "tailcred fixture decodes")
+    [red2c, re2c] = marshal_redacted(r2c)
+    testing.expect(re2c == nil, "tailcred redacted marshal")
+    testing.expect(find(red2c, "a=x&token=***&ok=1") >= 0, "tailcred masks pair: " + red2c)
+    testing.expect(find(red2c, "second") < 0, "tailcred credential gone: " + red2c)
+
+    // A reference whose expansion supplies the assignment and
+    // credential bytes roots even when it ends before the value —
+    // '${E}' → 'ken=sample' joined to pending 'to' spells 'token'.
+    src3 := "name: N\nurl: https://h/x?q=1${P}${E}-tail\nvariable_scope:\n  variables:\n    P: '&to'\n    E: 'ken=sample'\n"
+    [r3, e3] = decode_src(src3)
+    testing.expect(e3 == nil, "rootref fixture decodes")
+    [red3, re3] = marshal_redacted(r3)
+    testing.expect(re3 == nil, "rootref redacted marshal")
+    testing.expect(find(red3, "q=1&token=***") >= 0, "rootref joined pair masked: " + red3)
+    testing.expect(find(red3, "sample") < 0, "rootref credential gone: " + red3)
+    testing.expect(find(red3, "ken=sample") < 0, "rootref def dropped: " + red3)
+    testing.expect(find(red3, "${E}") < 0, "rootref ref gone: " + red3)
+
+    // A pair-start reference supplying '=' plus credential pair text
+    // emits the sanitized pair structure — the definitions drop, so
+    // the raw '${E}$K' would dangle without a 'name=***' slot.
+    src4 := "name: N\nurl: https://h/x?${E}$K\nvariable_scope:\n  variables:\n    E: '=token=sek-embedded'\n    K: leaktail\n"
+    [r4, e4] = decode_src(src4)
+    testing.expect(e4 == nil, "sanpair fixture decodes")
+    [red4, re4] = marshal_redacted(r4)
+    testing.expect(re4 == nil, "sanpair redacted marshal")
+    testing.expect(find(red4, "token=***") >= 0, "sanpair sanitized emit: " + red4)
+    testing.expect(find(red4, "${E}") < 0, "sanpair ref gone: " + red4)
+    testing.expect(find(red4, "${K}") < 0, "sanpair tail ref gone: " + red4)
+    // a delimiter-only reference stays when its expansion is ordinary.
+    src4b := "name: N\nurl: https://h/x?${E}$K\nvariable_scope:\n  variables:\n    E: '='\n    K: x\n"
+    [r4b, e4b] = decode_src(src4b)
+    testing.expect(e4b == nil, "delimref fixture decodes")
+    [red4b, re4b] = marshal_redacted(r4b)
+    testing.expect(re4b == nil, "delimref redacted marshal")
+    testing.expect(find(red4b, "${E}$K") >= 0, "delimref refs kept: " + red4b)
+
+    // The next separator's pre-'&' bytes join the value before
+    // classification — 'tok' + 'en=sample' is 'token=sample', so the
+    // variable drops and the saved URL shows the joined redaction.
+    src5 := "name: N\nurl: https://h/x?next=tok${S}1\nvariable_scope:\n  variables:\n    S: 'en=sample&ok='\n"
+    [r5, e5] = decode_src(src5)
+    testing.expect(e5 == nil, "joinval fixture decodes")
+    [red5, re5] = marshal_redacted(r5)
+    testing.expect(re5 == nil, "joinval redacted marshal")
+    testing.expect(find(red5, "next=token=***&ok=1") >= 0, "joinval joined redact: " + red5)
+    testing.expect(find(red5, "sample") < 0, "joinval credential gone: " + red5)
+    testing.expect(find(red5, "en=sample") < 0, "joinval def dropped: " + red5)
+    // an ordinary joined value keeps the separator definition.
+    src5b := "name: N\nurl: https://h/x?next=tok${S}1\nvariable_scope:\n  variables:\n    S: 'fix&ok='\n"
+    [r5b, e5b] = decode_src(src5b)
+    testing.expect(e5b == nil, "joinkeep fixture decodes")
+    [red5b, re5b] = marshal_redacted(r5b)
+    testing.expect(re5b == nil, "joinkeep redacted marshal")
+    testing.expect(find(red5b, "next=tok${S}1") >= 0, "joinkeep ref survives: " + red5b)
+    testing.expect(find(red5b, "fix&ok=") >= 0, "joinkeep def survives: " + red5b)
 }

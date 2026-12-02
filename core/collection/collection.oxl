@@ -2047,20 +2047,74 @@ fn sep_pending(sep: str, svars: []model.KV) -> PairPend {
     return pd
 }
 
-// sep_tail_safe returns a separator expansion's emit-safe form: the
-// text from its first '&' through the pending pair's 'name=' — any
-// post-'=' bytes join a masked value and stay out of history.
-fn sep_tail_safe(pd: PairPend) -> str {
-    i := len(pd.tail) - 1
-    for i >= 0 && byteat(pd.tail, i) != 38 {
-        i = i - 1
+// sep_tail_cred reports whether a separator expansion's complete
+// pairs (every '&'-segment but the pending last one) carry credential
+// material — a secret name or a value that holds credential text.
+// The pending pair's name classifies through the pending machinery
+// instead.
+fn sep_tail_cred(pd: PairPend, svars: []model.KV, d: int) -> bool {
+    pos := 0
+    for pos < len(pd.tail) {
+        n := pos + 1
+        for n < len(pd.tail) && byteat(pd.tail, n) != 38 {
+            n = n + 1
+        }
+        if n == len(pd.tail) {
+            return false
+        }
+        body := substr(pd.tail, pos + 1, n)
+        eq := find(body, "=")
+        if eq >= 0 {
+            if secret_var_name_dec(substr(body, 0, eq)) {
+                return true
+            }
+            if value_holds_cred(substr(body, eq + 1, len(body)), svars, d) {
+                return true
+            }
+        }
+        pos = n
     }
-    if i < 0 {
-        return pd.tail
-    }
-    out := substr(pd.tail, 0, i + 1) + pd.name
-    if pd.eq {
-        out = out + "="
+    return false
+}
+
+// sep_tail_safe returns a separator expansion's emit-safe form: every
+// complete pair redacts like scanned pair text (secret names mask,
+// ordinary values pass through the nested classifier) and the pending
+// pair emits 'name='/'name' — credential names drop the expansion's
+// value bytes while ordinary names keep them through the classifier.
+fn sep_tail_safe(pd: PairPend, svars: []model.KV, d: int) -> str {
+    out := ""
+    pos := 0
+    for pos < len(pd.tail) {
+        n := pos + 1
+        for n < len(pd.tail) && byteat(pd.tail, n) != 38 {
+            n = n + 1
+        }
+        body := substr(pd.tail, pos + 1, n)
+        if n == len(pd.tail) {
+            // pending pair: 'name=' stays so the literal continuation
+            // joins a masked or kept value on reopen.
+            out = out + "&" + pd.name
+            if pd.eq {
+                out = out + "="
+                if !secret_var_name_dec(pd.name) {
+                    out = out + redact_nested_value_sv(substr(body, len(pd.name) + 1, len(body)), svars, false, d + 1)
+                }
+            }
+            return out
+        }
+        eq := find(body, "=")
+        if eq < 0 {
+            out = out + substr(pd.tail, pos, n)
+        } else {
+            nm := substr(body, 0, eq)
+            if secret_var_name_dec(nm) {
+                out = out + "&" + nm + "=***"
+            } else {
+                out = out + "&" + nm + "=" + redact_nested_value_sv(substr(body, eq + 1, len(body)), svars, false, d + 1)
+            }
+        }
+        pos = n
     }
     return out
 }
@@ -2355,6 +2409,10 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars, true)
         j := sc.pend
+        // the separator after this pair is read up front: its
+        // expansion's pre-'&' bytes join this pair's value on the
+        // wire, so classification must see the joined form.
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
         // psec tracks whether this pair's wire value is credential
         // material — a following separator whose expansion carries
         // pre-'&' bytes drops: those bytes joined this value, so the
@@ -2381,13 +2439,18 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
             if vs >= 0 && nsec {
                 // the separator's name material ('&token=') is
                 // credential-reachable too — its variable must drop
-                // or a reopened draft resurrects the secret name.
+                // or a reopened draft resurrects the secret name. A
+                // reference supplying the assignment or pair bytes
+                // inside the name span ('${E}' → 'ken=sample') roots
+                // the same way — its expansion can begin before
+                // sc.vs yet still carry the credential bytes.
+                ns = ns_name_refs(ns, substr(u, i, vs), svars)
                 ns = ns_refs(ns, substr(u, spend, i), true)
                 ns = ns_refs(ns, substr(u, vs, j), true)
                 psec = true
             } else if vs >= 0 {
                 v := substr(u, vs, j)
-                psec = value_holds_cred(subst_once(v, svars), svars, d)
+                psec = value_holds_cred(subst_once(v, svars) + pd.pre, svars, d)
                 if urlish(v) {
                     ns = url_cred_refs_d(ns, v, svars, d + 1)
                 } else {
@@ -2411,7 +2474,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
             // so classify the substituted value and root the span's
             // refs when it holds credential material — the same reach
             // the redact side walks.
-            psec = value_holds_cred(subst_once(substr(u, sc.vs, j), svars), svars, d)
+            psec = value_holds_cred(subst_once(substr(u, sc.vs, j), svars) + pd.pre, svars, d)
             if psec {
                 ns = ns_refs(ns, substr(u, i, j), true)
             } else {
@@ -2419,7 +2482,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
             }
         } else if sc.ne > i {
             v := substr(u, sc.vs, j)
-            psec = value_holds_cred(subst_once(v, svars), svars, d)
+            psec = value_holds_cred(subst_once(v, svars) + pd.pre, svars, d)
             if urlish(v) {
                 ns = url_cred_refs_d(ns, v, svars, d + 1)
             } else {
@@ -2433,11 +2496,12 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
                 ns = nested_cred_refs_d(ns, v, svars, d + 1)
             }
         }
-        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
-        if psec && len(pd.pre) > 0 {
-            // this separator's pre-'&' expansion bytes joined the
-            // pair's credential value — the variable's definition
-            // retains part of the secret unless it drops.
+        if (psec && len(pd.pre) > 0) || sep_tail_cred(pd, svars, d) {
+            // this separator's expansion carries credential bytes the
+            // pending-pair machinery cannot classify: pre-'&' material
+            // that joined a credential value, or a complete pair like
+            // '&token=x' inside the tail. The variable's definition
+            // retains the secret unless it drops.
             ns = ns_refs(ns, substr(u, sc.pend, sc.next), true)
         }
         pn = pd.name
@@ -3459,9 +3523,14 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
     psec := false
     ppre := ""
     ptail := ""
+    ptcred := false
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars, sub)
         j := sc.pend
+        // this pair's trailing separator is read up front: its
+        // expansion's pre-'&' bytes join this value on the wire, so
+        // classification and the emit decision must see the join.
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
         mask := false
         nsec := false
         vstart := j
@@ -3496,13 +3565,17 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // or a template resolving to '&'s, preserved verbatim;
             // when its variable dropped, the resolved tail it
             // supplied emits in its place.
-            if psec && len(ppre) > 0 {
+            if (psec && len(ppre) > 0) || ptcred {
                 out = out + ptail
-            } else if len(pn) > 0 && pe && nsec {
-                // the separator supplied '&name=' for a masked pair —
-                // its definition drops, so emit the resolved pair
+            } else if len(pn) > 0 && nsec {
+                // the separator supplied name material for a masked
+                // pair ('&name=' or the name head a literal continues)
+                // — its definition drops, so emit the resolved pair
                 // structure or reopening keeps a dangling reference.
-                out = out + "&" + pn + "="
+                out = out + "&" + pn
+                if pe {
+                    out = out + "="
+                }
             } else {
                 out = out + substr(u, prev_pend, i)
             }
@@ -3514,7 +3587,12 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
                 out = out + "***"
             } else {
                 v := substr(u, i, j)
-                if urlish(v) {
+                if len(pd.pre) > 0 && value_holds_cred(subst_once(v, svars) + pd.pre, svars, d) {
+                    // the separator's pre-'&' bytes complete a
+                    // credential value — emit the joined redacted
+                    // form since its definition drops.
+                    out = out + redact_nested_value_sv(subst_once(v, svars) + pd.pre, svars, false, d + 1)
+                } else if urlish(v) {
                     out = out + redact_url_sv_d(v, svars, sub, d + 1)
                 } else {
                     out = out + redact_nested_value_sv(v, svars, sub, d + 1)
@@ -3545,8 +3623,16 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // empty pair name — a leading '=' (literal or
             // template-resolved), or a pair-start reference supplying
             // '=v' — the value is itself pair-shaped text; redact
-            // credential positions inside it.
-            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, sub, d + 1)
+            // credential positions inside it. When the reference
+            // supplied '=' and the substituted value holds credential
+            // pair text, the saved URL emits the sanitized pair
+            // structure — the definition drops, so the raw template
+            // would dangle without a 'name=***' slot.
+            if sc.vs == i && sub && value_holds_cred(subst_once(substr(u, i, j), svars), svars, d) {
+                out = out + redact_nested_value_sv(subst_once(substr(u, i, j), svars), svars, false, d + 1)
+            } else {
+                out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, sub, d + 1)
+            }
         } else if sc.ne > i && urlish(substr(u, sc.vs, j)) {
             out = out + substr(u, i, sc.vs) + redact_url_sv_d(substr(u, sc.vs, j), svars, sub, d + 1)
         } else if sc.ne > i {
@@ -3555,16 +3641,23 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
             // or percent-encoded nested text (?next=a%3Ftoken%3Dsek)
             // — the decode-aware nested path covers them all.
             v := substr(u, sc.vs, j)
-            out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, sub, d + 1)
+            if len(pd.pre) > 0 && value_holds_cred(subst_once(v, svars) + pd.pre, svars, d) {
+                // the separator's pre-'&' bytes complete a credential
+                // value ('tok' + 'en=sample' → 'token=sample') — the
+                // definition drops, so emit the joined redacted form.
+                out = out + substr(u, i, sc.vs) + redact_nested_value_sv(subst_once(v, svars) + pd.pre, svars, false, d + 1)
+            } else {
+                out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, sub, d + 1)
+            }
         } else {
             out = out + substr(u, i, j)
         }
-        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
         ppre = pd.pre
-        ptail = sep_tail_safe(pd)
+        ptail = sep_tail_safe(pd, svars, d)
+        ptcred = sep_tail_cred(pd, svars, d)
         pn = pd.name
         pe = pd.eq
-        psec = nsec || value_holds_cred(subst_once(substr(u, vstart, j), svars), svars, d)
+        psec = nsec || value_holds_cred(subst_once(substr(u, vstart, j), svars) + pd.pre, svars, d)
         i = sc.next
     }
     tail_lo := prev_pend
