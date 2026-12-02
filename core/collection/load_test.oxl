@@ -1622,12 +1622,12 @@ fn test_marshal_redacted_review_round10() {
     // credential material under secret names (masks, never kept as a
     // template), member names classify literally, and the dep walk
     // skips the payload entirely.
-    src8 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"password\": \"literal-pw\",\"${KN}\":\"visible-v\"}'\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n    KN: token\n"
+    src8 := "name: N\nurl: https://h/x\noptions:\n  substitute_body_variables: false\nbody:\n  content: '{\"password\": \"$DEMO\",\"${KN}\":\"visible-v\"}'\nvariable_scope:\n  variables:\n    DEMO: unrelated-local\n    KN: token\n"
     [r8, e8] = decode_src(src8)
     testing.expect(e8 == nil, "suboff-json fixture decodes")
     [red8, re8] = marshal_redacted(r8)
     testing.expect(re8 == nil, "suboff-json redacted marshal")
-    testing.expect(find(red8, "literal-pw") < 0, "suboff literal secret leaf masked: " + red8)
+    testing.expect(find(red8, "***") >= 0, "suboff $-ref secret leaf masked: " + red8)
     testing.expect(find(red8, "$DEMO") < 0, "suboff literal $-text masked: " + red8)
     testing.expect(find(red8, "visible-v") >= 0, "literal member name not resolved: " + red8)
     testing.expect(find(red8, "unrelated-local") >= 0, "suboff var kept: " + red8)

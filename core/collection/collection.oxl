@@ -1418,6 +1418,18 @@ fn scheme_marker(u: str) -> int {
     i := 0
     for i < len(pre) {
         c := byteat(pre, i)
+        // a delimiter inside ${...} is reference text, not URL
+        // structure — SC/HEME-style locals resolve to real schemes.
+        if c == 36 && i + 1 < len(pre) && byteat(pre, i + 1) == 123 {
+            j := i + 2
+            for j < len(pre) && byteat(pre, j) != 125 {
+                j = j + 1
+            }
+            if j < len(pre) {
+                i = j + 1
+                continue
+            }
+        }
         if c <= 32 || c == 47 || c == 63 || c == 35 || c == 64 || c == 38 || c == 61 {
             return -1
         }
@@ -1660,7 +1672,11 @@ fn strip_url_userinfo(u: str, svars: []model.KV, sub: bool) -> str {
 // start when a template supplies the '?' — the resolved tail inside
 // the reference ('${Q}' → '?token=') classifies the following literal
 // pair like text after a literal delimiter.
-struct QRegion { qs: int, qe: int, fs: int, fo: int, ps: int }
+// fnm/feq carry the open pair a template-supplied '#' leaves behind:
+// the opener's resolved tail ('#access_token=') ends mid-pair, so the
+// fragment's literal head continues that pair's name (feq false) or
+// value (feq true) — the same shape sep_pending tracks inside queries.
+struct QRegion { qs: int, qe: int, fs: int, fo: int, ps: int, fnm: str, feq: bool }
 
 // tpl_skip returns the index just past a ${...} reference (or a $$
 // escape pair) opening at i, or i when none does — '&', '=' and '#'
@@ -1699,7 +1715,7 @@ fn tpl_skip(u: str, i: int, sub: bool) -> int {
 // (h/x${SEP}token=demo with SEP='?') — the region then opens just
 // past the reference; unresolved or env-only templates leave qs < 0.
 fn query_region(u: str, svars: []model.KV, sub: bool) -> QRegion {
-    qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1, ps: -1}
+    qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1, ps: -1, fnm: "", feq: false}
     qi := -1
     pi := -1
     hi := -1
@@ -1796,6 +1812,22 @@ fn query_region(u: str, svars: []model.KV, sub: bool) -> QRegion {
         }
         i = i + 1
     }
+    // a reference that opened the fragment (${F} → '#access_token=')
+    // can end mid-pair: the resolved tail's last '&'-segment is the
+    // open pair the literal fragment head continues. A literal '#'
+    // resolves to itself and leaves nothing pending.
+    if qr.fo >= 0 && qr.fs > qr.fo {
+        tsrc := substr(u, qr.fo, qr.fs)
+        tv := subst_iter(tsrc, svars)
+        if tv != tsrc {
+            hp2 := find(tv, "#")
+            if hp2 >= 0 {
+                pd := pair_tail_pending(substr(tv, hp2 + 1, len(tv)))
+                qr.fnm = pd.name
+                qr.feq = pd.eq
+            }
+        }
+    }
     if qi < 0 || (hi >= 0 && hi < qi) {
         return qr
     }
@@ -1865,13 +1897,19 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV, sub: bool) -> QS
                 sc.ne = j
                 sc.vs = ni
             }
-            if sc.ne < 0 && tv != tsrc && len(tv) > 0 && byteat(tv, len(tv) - 1) == 61 && find(tv, "=") == len(tv) - 1 && find(tv, "&") < 0 {
-                // '${QUERY}' → 'token=' — the reference itself carries
-                // the name's tail plus the assignment delimiter; the
-                // name slice keeps the template so pair_name_secret
-                // resolves it, and the value starts after the span.
-                sc.ne = ni
-                sc.vs = ni
+            if sc.ne < 0 && tv != tsrc && find(tv, "=") >= 0 && find(tv, "&") < 0 {
+                // the expansion's first '=' is the pair delimiter:
+                // '=v' keeps the literal name and opens the value at
+                // the reference; 'n=' or 'n=v' carry name bytes too,
+                // so the name slice keeps the template for
+                // pair_name_secret to resolve whole.
+                if byteat(tv, 0) == 61 {
+                    sc.ne = j
+                    sc.vs = j
+                } else {
+                    sc.ne = ni
+                    sc.vs = ni
+                }
             }
             j = ni
             continue
@@ -1897,9 +1935,14 @@ fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV, sub: bool) -> QS
                     sc.ne = j
                     sc.vs = k
                 }
-                if sc.ne < 0 && len(tv) > 0 && byteat(tv, len(tv) - 1) == 61 && find(tv, "=") == len(tv) - 1 && find(tv, "&") < 0 {
-                    sc.ne = k
-                    sc.vs = k
+                if sc.ne < 0 && find(tv, "=") >= 0 && find(tv, "&") < 0 {
+                    if byteat(tv, 0) == 61 {
+                        sc.ne = j
+                        sc.vs = j
+                    } else {
+                        sc.ne = k
+                        sc.vs = k
+                    }
                 }
             }
             j = k
@@ -2019,6 +2062,16 @@ fn scope_resolve(s: str, r: ref PRequest) -> str {
     return subst_iter(s, r.variable_scope.variables)
 }
 
+// scope_resolve_sv is scope_resolve against an explicit var set — the
+// history path passes the send-time layer set so session/env names
+// resolve to what the wire actually saw.
+fn scope_resolve_sv(s: str, svars: []model.KV) -> str {
+    if !has_var_ref(s) {
+        return s
+    }
+    return subst_iter(s, svars)
+}
+
 // secret_var_name_dec classifies a query-pair name after
 // percent-decoding — api%5Fkey is api_key on the wire.
 fn secret_var_name_dec(nm: str) -> bool {
@@ -2134,6 +2187,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
     i = qr.ps
     pn := ""
     pe := false
+    spend := i
     for i < scan_end {
         sc := query_pair_scan(u, i, scan_end, svars, true)
         j := sc.pend
@@ -2150,6 +2204,10 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
                 vs = sc.vs
             }
             if vs >= 0 && pair_name_secret(nmp, svars) {
+                // the separator's name material ('&token=') is
+                // credential-reachable too — its variable must drop
+                // or a reopened draft resurrects the secret name.
+                ns = ns_refs(ns, substr(u, spend, i), true)
                 ns = ns_refs(ns, substr(u, vs, j), true)
             } else if vs >= 0 {
                 v := substr(u, vs, j)
@@ -2160,6 +2218,10 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
                 }
             }
         } else if sc.ne > i && pair_name_secret(substr(u, i, sc.ne), svars) {
+            // a template inside the name slice ('tok${E}' → 'token',
+            // E: 'en=y') carries delimiter and value bytes the kept
+            // scope text would leak — root name refs with the value's.
+            ns = ns_refs(ns, substr(u, i, sc.ne), true)
             ns = ns_refs(ns, substr(u, sc.vs, j), true)
         } else if sc.ne == i && sc.vs > i {
             // empty pair name — a leading '=' (literal or
@@ -2185,6 +2247,7 @@ fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets 
         pd := sep_pending(substr(u, sc.pend, sc.next), svars)
         pn = pd.name
         pe = pd.eq
+        spend = sc.pend
         i = sc.next
     }
     return frag_cred_refs_d(ns, u, svars, qr, d)
@@ -2205,7 +2268,44 @@ fn frag_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, qr: QRegion, d: int
             ns = url_cred_refs_d(ns, tv, svars, d + 1)
         }
     }
-    return row_cred_refs_d(ns, substr(u, qr.fs, len(u)), svars, d + 1)
+    tail := substr(u, qr.fs, len(u))
+    if len(qr.fnm) > 0 {
+        // the reference opener ended mid-pair — 'access_token=' inside
+        // ${F} makes the literal tail its value; classify through the
+        // synthetic-query trick so secret names root their refs.
+        pre := qr.fnm
+        if qr.feq {
+            pre = pre + "="
+        }
+        return url_cred_refs_d(ns, "?" + pre + tail, svars, d + 1)
+    }
+    return row_cred_refs_d(ns, tail, svars, d + 1)
+}
+
+// frag_value_redact_d redacts fragment pair text past the opener —
+// literal '#' or a reference resolving to one. When the opener's
+// resolved tail ended mid-pair (fnm/feq), the literal head continues
+// that pair: synthesizing '?name[=]tail' runs it through the ordinary
+// pair machinery, and the emitted prefix is stripped so the draft
+// keeps only its own text.
+fn frag_value_redact_d(u: str, qr: QRegion, svars: []model.KV, sub: bool, d: int) -> str {
+    tail := substr(u, qr.fs, len(u))
+    if len(tail) == 0 {
+        return ""
+    }
+    if len(qr.fnm) == 0 {
+        return redact_value_sv_d(tail, svars, sub, d + 1)
+    }
+    pre := qr.fnm
+    if qr.feq {
+        pre = pre + "="
+    }
+    m := redact_url_sv_d("?" + pre + tail, svars, sub, d + 1)
+    drop := 1 + len(pre)
+    if len(m) <= drop {
+        return ""
+    }
+    return substr(m, drop, len(m))
 }
 
 // nested_cred_refs_d roots $-refs in a query-pair value that may be
@@ -2515,7 +2615,7 @@ fn redact_value_sv_d(s: str, svars: []model.KV, sub: bool, d: int) -> str {
         // fragment as free/pair text conservatively; the prefix keeps
         // the ordinary free-prefix rules (colon-userinfo strips, bare
         // email-shaped user@host stays).
-        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, sub, d + 1) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, sub, d + 1)
+        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, sub, d + 1) + frag_value_redact_d(s, qr, svars, sub, d + 1)
     }
     if find(s, "=") < 0 || !pairtext_ok(s) {
         return redact_free_prefix_d(s, svars, sub, d + 1)
@@ -2648,18 +2748,18 @@ fn json_subtree_refs(ns: NameSets, j: ref json.Json) -> NameSets {
 // non-secret string leaves take the row-value walk — a credentialed
 // URL or k=v secret inside "next"/"callback" text is credential
 // material even though the member name is innocent.
-fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV) -> NameSets {
+fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, raw: str) -> NameSets {
     if j.kind == 4 {
         m := j.child
         for m != nil {
             nm := m.key
             if has_var_ref(nm) && len(svars) > 0 {
-                nm = subst_iter(nm, svars)
+                nm = subst_iter(raw_ref_sentinel(nm, raw), svars)
             }
             if secret_var_name(nm) {
                 ns = json_subtree_refs(ns, m)
             } else {
-                ns = json_tree_cred_refs(ns, m, svars)
+                ns = json_tree_cred_refs(ns, m, svars, raw)
             }
             m = m.next
         }
@@ -2668,13 +2768,13 @@ fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV) -> Nam
     if j.kind == 5 {
         e := j.child
         for e != nil {
-            ns = json_tree_cred_refs(ns, e, svars)
+            ns = json_tree_cred_refs(ns, e, svars, raw)
             e = e.next
         }
         return ns
     }
     if j.kind == 3 {
-        return row_cred_refs(ns, j.s, svars)
+        return row_cred_refs(ns, raw_ref_sentinel(j.s, raw), svars)
     }
     return ns
 }
@@ -2684,7 +2784,7 @@ fn json_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
     if j == nil || (j.kind != 4 && j.kind != 5) {
         return ns
     }
-    return json_tree_cred_refs(ns, j, svars)
+    return json_tree_cred_refs(ns, j, svars, s)
 }
 
 // raw_has_ref_tokens verifies the raw payload spelling carries every
@@ -2728,6 +2828,56 @@ fn raw_has_ref_tokens(raw: str, s: str) -> bool {
     return true
 }
 
+// raw_ref_sentinel rewrites each $-reference token in s whose literal
+// spelling raw does not carry into DOLLAR_SENT form — a '\u0024'
+// escape decodes to '$' the sender never substitutes, so an unbacked
+// token is literal text for classification, not a keepable reference.
+// dollar_out on the redacted result restores kept spellings to '$'.
+fn raw_ref_sentinel(s: str, raw: str) -> str {
+    if find(s, "$") < 0 || find(s, DOLLAR_SENT) >= 0 {
+        return s
+    }
+    out := ""
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == 36 && i + 1 < len(s) {
+            n := byteat(s, i + 1)
+            if n == 36 {
+                out = out + substr(s, i, i + 2)
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(s) && byteat(s, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(s) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(s) {
+                    c := byteat(s, j)
+                    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(raw, substr(s, i, j)) < 0 {
+                out = out + DOLLAR_SENT + substr(s, i + 1, j)
+            } else {
+                out = out + substr(s, i, j)
+            }
+            i = j
+            continue
+        }
+        out = out + substr(s, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
 // redact_json_tree deep-copies a parsed JSON value, masking object
 // members whose names classify as credential-bearing. Pure $-template
 // string values survive only when the payload substitutes at send
@@ -2747,7 +2897,7 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, raw: str, sub: bool) ->
         for m != nil {
             nm := m.key
             if has_var_ref(nm) && sub && len(svars) > 0 {
-                nm = subst_iter(nm, svars)
+                nm = subst_iter(raw_ref_sentinel(nm, raw), svars)
             }
             let val: own json.Json = nil
             if secret_var_name(nm) {
@@ -2774,7 +2924,7 @@ fn redact_json_tree(j: ref json.Json, svars: []model.KV, raw: str, sub: bool) ->
         return out2
     }
     if j.kind == 3 {
-        return json.jstr(redact_value_sv_sub(j.s, svars, sub))
+        return json.jstr(dollar_out(redact_value_sv_sub(raw_ref_sentinel(j.s, raw), svars, sub)))
     }
     return json.jclone(j)
 }
@@ -2828,7 +2978,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         // first byte after the fragment opener, whether that opener is
         // literal '#' or a template resolving to one.
         if qr.fs >= 0 {
-            return substr(u, 0, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, sub, d + 1)
+            return substr(u, 0, qr.fs) + frag_value_redact_d(u, qr, svars, sub, d + 1)
         }
         return u
     }
@@ -2922,7 +3072,7 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
         // first content byte is separator plus opener text — literal
         // '#' or the reference resolving to it, preserved verbatim;
         // fragment pair text redacts like query text.
-        return out + substr(u, tail_lo, qr.fs) + redact_value_sv_d(substr(u, qr.fs, len(u)), svars, sub, d + 1)
+        return out + substr(u, tail_lo, qr.fs) + frag_value_redact_d(u, qr, svars, sub, d + 1)
     }
     return out + substr(u, tail_lo, len(u))
 }
@@ -2948,10 +3098,12 @@ fn redact_nested_value_sv(v: str, svars: []model.KV, sub: bool, d: int) -> str {
 // send time). Redacted snapshots drop the matching
 // variable_scope.variables entries so a `$SECRET` chain cannot smuggle
 // literal credentials into history.
-fn secret_cred_vars(r: ref PRequest) -> []str {
+fn secret_cred_vars(r: ref PRequest, esvars: []model.KV) -> []str {
     ns := NameSets{names: mkslice(str, 0), full: mkslice(str, 0)}
-    svars := mkslice(model.KV, 0)
-    if r.variable_scope != nil {
+    // esvars is the effective send-time layer set — empty falls back
+    // to file-local variable_scope for standalone serialization.
+    svars := esvars
+    if len(svars) == 0 && r.variable_scope != nil {
         svars = r.variable_scope.variables
     }
     if r.auth != nil {
@@ -2993,7 +3145,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
     for i < len(r.headers) {
         h := r.headers[i]
         i = i + 1
-        if cred_header(scope_resolve(h.name, r)) {
+        if cred_header(scope_resolve_sv(h.name, svars)) {
             ns = ns_refs(ns, h.value, true)
         } else {
             // non-credential names can still carry credentialed URLs
@@ -3011,7 +3163,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
     for i < len(r.params) {
         kv := r.params[i]
         i = i + 1
-        if secret_var_name(scope_resolve(kv.name, r)) {
+        if secret_var_name(scope_resolve_sv(kv.name, svars)) {
             ns = ns_refs(ns, kv.value, true)
         } else {
             ns = row_cred_refs(ns, kv.value, svars)
@@ -3035,7 +3187,7 @@ fn secret_cred_vars(r: ref PRequest) -> []str {
             fnm := kv.name
             sub_on := subbody_on(r)
             if sub_on {
-                fnm = scope_resolve(kv.name, r)
+                fnm = scope_resolve_sv(kv.name, svars)
             }
             // with body substitution off the value is literal text —
             // '$'-shaped content names no variable, so it roots no
@@ -3146,12 +3298,20 @@ fn name_listed(names: []str, n: str) -> bool {
 // omitempty throughout (only non-defaults written). redact omits auth
 // credential fields for history snapshots.
 fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
+    return encode_mode_sv(r, redact, mkslice(model.KV, 0))
+}
+
+// encode_mode_sv is encode_mode against an explicit var set — the
+// history path passes the send-time layer set so secret-named refs
+// defined outside variable_scope (${QN} in session vars) still
+// resolve to their sent names; empty falls back to file-local scope.
+fn encode_mode_sv(r: ref PRequest, redact: bool, esvars: []model.KV) -> [own yaml.YNode, err] {
     ve0 := capture.validate(r.captures)
     if ve0 != nil {
         return nil, ve0
     }
-    svars := mkslice(model.KV, 0)
-    if r.variable_scope != nil {
+    svars := esvars
+    if len(svars) == 0 && r.variable_scope != nil {
         svars = r.variable_scope.variables
     }
     root := new(yaml.YNode)
@@ -3182,7 +3342,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             for i < len(r.headers) {
                 h := r.headers[i]
                 i = i + 1
-                if cred_header(scope_resolve(h.name, r)) && !all_var_refs(h.value) {
+                if cred_header(scope_resolve_sv(h.name, svars)) && !all_var_refs(h.value) {
                     continue
                 }
                 h.value = redact_value_sv(h.value, svars)
@@ -3202,7 +3362,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             for i < len(r.params) {
                 kv := r.params[i]
                 i = i + 1
-                if secret_var_name(scope_resolve(kv.name, r)) && !all_var_refs(kv.value) {
+                if secret_var_name(scope_resolve_sv(kv.name, svars)) && !all_var_refs(kv.value) {
                     continue
                 }
                 kv.value = redact_value_sv(kv.value, svars)
@@ -3261,7 +3421,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     fnm := kv.name
                     sub_on := subbody_on(r)
                     if sub_on {
-                        fnm = scope_resolve(kv.name, r)
+                        fnm = scope_resolve_sv(kv.name, svars)
                     }
                     // substitution off → the value is literal text, so
                     // '$'-shaped content is credential material, not a
@@ -3272,9 +3432,10 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     kv.value = redact_value_sv_sub(kv.value, svars, sub_on)
                     kept = push(kept, kv)
                 }
-                if len(kept) > 0 {
-                    yput(bm, "form_data", ykv_list(kept))
-                }
+                // keep the kind key even when every row was a dropped
+                // credential — an empty list still decodes to
+                // has_form_data so the editor restores on reopen.
+                yput(bm, "form_data", ykv_list(kept))
             } else {
                 yput(bm, "form_data", ykv_list(b.form_data))
             }
@@ -3295,9 +3456,9 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                     mp.content_type = redact_value_sv_sub(mp.content_type, svars, subbody_on(r))
                     kept = push(kept, mp)
                 }
-                if len(kept) > 0 {
-                    yput(bm, "multipart", ypart_list(kept))
-                }
+                // same as form_data: an empty list still decodes to
+                // has_multipart so the editor restores on reopen.
+                yput(bm, "multipart", ypart_list(kept))
             } else {
                 yput(bm, "multipart", ypart_list(b.multipart))
             }
@@ -3512,7 +3673,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         inner.kind = 1
         cred_vars := mkslice(str, 0)
         if redact {
-            cred_vars = secret_cred_vars(r)
+            cred_vars = secret_cred_vars(r, svars)
         }
         i := 0
         for i < len(r.variable_scope.variables) {
@@ -3596,7 +3757,15 @@ fn marshal(r: ref PRequest) -> [str, err] {
 // with empty credential fields — history is a record, not a
 // credential store; the user re-enters secrets on resend.
 fn marshal_redacted(r: ref PRequest) -> [str, err] {
-    [n, e] = encode_mode(r, true)
+    return marshal_redacted_sv(r, mkslice(model.KV, 0))
+}
+
+// marshal_redacted_sv classifies against an explicit var set — the
+// TUI history path passes the send-time env layers captured at send,
+// so a session/env-defined name (${QN} → token) resolves like the
+// wire did and its literal value still masks in req_yaml.
+fn marshal_redacted_sv(r: ref PRequest, svars: []model.KV) -> [str, err] {
+    [n, e] = encode_mode_sv(r, true, svars)
     if e != nil {
         return "", e
     }
