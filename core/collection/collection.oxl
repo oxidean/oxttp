@@ -3876,11 +3876,30 @@ fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
 // free-value classifier, then re-encode so the stored template stays
 // wire-equivalent — the same normalization the nested-URL path
 // always applied, now covering non-absolute decoded shapes too.
+// When the decoded form sanitizes to itself the raw spelling decides:
+// a credential pair the decoded shape hid (a sibling's 'note+name'
+// bytes fail pairtext_ok, 'token=fixture%26note%2Bname=x') still
+// masks through the raw classifier. An ordinary value keeps the
+// author's own spelling — re-encoding '%3d' as '%3D' (or '=' as
+// '%3D') is normalization that reads as a change while redacting
+// nothing — unless the kept text carries dollar material, which
+// still emits the '%24' convention so it never becomes a template.
 fn redact_nested_value_sv(v: str, svars: []model.KV, sub: bool, d: int) -> str {
     if find(v, "%") >= 0 {
         [dv, de] = dec_keep_dollar(v)
         if de == nil && dv != v {
-            return url.queryescape(dollar_out(redact_value_sv_d(dv, svars, sub, d)))
+            r := redact_value_sv_d(dv, svars, sub, d)
+            if r != dv {
+                return url.queryescape(dollar_out(r))
+            }
+            rv := redact_value_sv_d(v, svars, sub, d)
+            if rv != v {
+                return rv
+            }
+            if find(dv, "$") >= 0 || find(dv, DOLLAR_SENT) >= 0 {
+                return url.queryescape(dollar_out(dv))
+            }
+            return v
         }
     }
     return redact_value_sv_d(v, svars, sub, d)
