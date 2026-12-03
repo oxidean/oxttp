@@ -1229,64 +1229,2872 @@ fn has_var_ref(s: str) -> bool {
     return len(cred_ref_names(s)) > 0
 }
 
+// all_var_refs reports whether s consists solely of whitespace and
+// $-variable references — the only shape redacted snapshots may keep
+// from a credential position. Any literal byte mixed with a template
+// ($K:suffix, abc$TOK) loses the keep: substitution would materialize
+// that literal secret text into the outgoing request.
+fn all_var_refs(s: str) -> bool {
+    i := 0
+    seen := false
+    for i < len(s) {
+        c := byteat(s, i)
+        if c == 32 || c == 9 || c == 10 || c == 13 {
+            i = i + 1
+            continue
+        }
+        if c != 36 {
+            return false
+        }
+        i = i + 1
+        if i < len(s) && byteat(s, i) == 123 {
+            j := i + 1
+            for j < len(s) && byteat(s, j) != 125 {
+                j = j + 1
+            }
+            // env.substitute resolves even the empty name (${}) —
+            // cred_ref_names keeps the same parity, so '${}' counts
+            // as a reference here too rather than literal text.
+            if j >= len(s) {
+                return false
+            }
+            i = j + 1
+            seen = true
+            continue
+        }
+        if i >= len(s) || !cred_name_start(byteat(s, i)) {
+            return false
+        }
+        for i < len(s) && cred_name_char(byteat(s, i)) {
+            i = i + 1
+        }
+        seen = true
+    }
+    return seen
+}
+
+// template_or_empty is the keep rule for a credential field: empty
+// means no literal secret material; otherwise only a value composed
+// solely of variable references is safe to preserve in history.
+fn template_or_empty(s: str) -> bool {
+    return len(s) == 0 || all_var_refs(s)
+}
+
+// auth_header reports whether a request header name conventionally
+// carries credential material — the fixed subset cred_header extends
+// with the secret-name heuristic.
+fn auth_header(n: str) -> bool {
+    l := ascii_lower(n)
+    return l == "authorization" || l == "proxy-authorization" || l == "cookie"
+}
+
+// secret_segment_term matches the short ambiguous credential terms as
+// whole name segments. Segment matching is deliberate: auth/code/sig
+// must hit X-Auth, zip_code and signature without bleeding into author,
+// oauth, decode, opcode, or design.
+fn secret_segment_term(seg: str) -> bool {
+    return seg == "pass" || seg == "key" || seg == "code" || seg == "otp" || seg == "pin" || seg == "csrf" || seg == "auth" || seg == "creds" || seg == "signature" || seg == "sig"
+}
+
+// secret_var_name mirrors the TUI env-masking heuristic — a variable
+// whose name advertises secrecy drops from redacted snapshots when its
+// value is a literal; a $-template value names another variable and is
+// kept.
+fn secret_var_name(n: str) -> bool {
+    l := ascii_lower(n)
+    // unambiguous credential terms match as substrings so glued
+    // compounds (mytoken, apikey, accessToken) still classify; the
+    // short ambiguous terms pass/key are segment-matched below so
+    // passenger_id, keyboard, monkey, compass stay ordinary.
+    if find(l, "secret") >= 0 || find(l, "token") >= 0 || find(l, "session") >= 0 || find(l, "jwt") >= 0 || find(l, "bearer") >= 0 || find(l, "credential") >= 0 || find(l, "password") >= 0 || find(l, "passwd") >= 0 || find(l, "passphrase") >= 0 || find(l, "passcode") >= 0 || find(l, "apikey") >= 0 || find(l, "accesskey") >= 0 || find(l, "privatekey") >= 0 || find(l, "secretkey") >= 0 || find(l, "sessionkey") >= 0 || find(l, "encryptionkey") >= 0 || find(l, "signingkey") >= 0 || find(l, "sshkey") >= 0 || find(l, "pwd") >= 0 || find(l, "passkey") >= 0 {
+        return true
+    }
+    // pass/key match only as whole segments of the ORIGINAL name —
+    // boundaries are non-alphanumerics, alpha<->digit flips, and
+    // camelCase humps including acronym tails (user_pass, api_key,
+    // myKey, key2, APIKey, session.Key hit; passenger_id, keyboard,
+    // monkey, compass stay ordinary).
+    // Punctuation-delimited whole terms match first, case-insensitively
+    // — X-API-kEy and PASS classify where hump-splitting would shatter
+    // the term into k/Ey; keyboard, passenger_id and monkey still miss
+    // because the term must span a full non-alphanumeric segment.
+    i := 0
+    start := 0
+    for i <= len(l) {
+        boundary := i == len(l)
+        if !boundary {
+            c := byteat(l, i)
+            boundary = !((c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57))
+        }
+        if boundary {
+            if i > start {
+                seg := substr(l, start, i)
+                if secret_segment_term(seg) {
+                    return true
+                }
+            }
+            start = i + 1
+        }
+        i = i + 1
+    }
+    i = 0
+    start = 0
+    for i <= len(n) {
+        boundary := false
+        cur_alnum := false
+        if i < len(n) {
+            c := byteat(n, i)
+            cur_alnum = (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57)
+            if !cur_alnum {
+                boundary = true
+            } else if i > start {
+                p := byteat(n, i - 1)
+                p_alpha := (p >= 97 && p <= 122) || (p >= 65 && p <= 90)
+                c_alpha := (c >= 97 && c <= 122) || (c >= 65 && c <= 90)
+                if p_alpha != c_alpha {
+                    boundary = true
+                } else if c >= 65 && c <= 90 {
+                    if p >= 97 && p <= 122 || p >= 48 && p <= 57 {
+                        boundary = true
+                    } else if p >= 65 && p <= 90 && i + 1 < len(n) && byteat(n, i + 1) >= 97 && byteat(n, i + 1) <= 122 {
+                        boundary = true
+                    }
+                }
+            }
+        } else {
+            boundary = true
+        }
+        if boundary {
+            if i > start {
+                seg := ascii_lower(substr(n, start, i))
+                if secret_segment_term(seg) {
+                    return true
+                }
+            }
+            start = i
+            if !cur_alnum {
+                start = i + 1
+            }
+        }
+        i = i + 1
+    }
+    return false
+}
+
+// cred_header reports whether a header name marks credential material —
+// the conventional auth headers plus any secret-named row (X-Api-Key,
+// Session-Token, ...). Redacted snapshots drop literal values for these
+// rows and root their $-refs as credential dependencies.
+fn cred_header(n: str) -> bool {
+    return auth_header(n) || secret_var_name(n)
+}
+
+// UrlSpan carries a URL's parsed spans for redaction: astart/aend bound
+// the authority component (after scheme:// or a leading //, or from the
+// start for scheme-less drafts — the span ends at the first
+// path/query/fragment delimiter); ustart/uend bound the userinfo
+// (everything through the last @ or %40), utok is that delimiter's
+// byte length, -1 uend when the authority carries none. uts is the
+// start of a delimiter-supplying reference whose resolved text also
+// carries host bytes ('${DEST}' → '@h') — -1 when the delimiter is
+// literal or the reference contributes only the '@'.
+struct UrlSpan { astart: int, aend: int, ustart: int, uend: int, utok: int, uts: int }
+
+// scheme_marker returns the index just past "://" when it introduces a
+// real scheme — an alpha lead followed by scheme chars only — else -1.
+// A "://" sitting inside a query/fragment value (h/x?next=http://u:p@y)
+// is not a scheme marker; treating it as one would anchor the authority
+// scan inside the query and corrupt the URL.
+fn scheme_marker(u: str) -> int {
+    // a '://' inside a complete ${...} span is reference text, not the
+    // URL scheme — ${SC://HEME}://h resolves its real scheme at send
+    // time, so the search skips whole references before accepting a
+    // marker. An unterminated '${' falls back to literal scanning.
+    si := -1
+    p := 0
+    for p + 2 < len(u) {
+        c := byteat(u, p)
+        if c == 36 && byteat(u, p + 1) == 123 {
+            j := p + 2
+            for j < len(u) && byteat(u, j) != 125 {
+                j = j + 1
+            }
+            if j < len(u) {
+                p = j + 1
+                continue
+            }
+        }
+        if c == 58 && byteat(u, p + 1) == 47 && byteat(u, p + 2) == 47 {
+            si = p
+            break
+        }
+        p = p + 1
+    }
+    if si <= 0 {
+        return -1
+    }
+    pre := substr(u, 0, si)
+    // URL delimiters and whitespace can never appear inside a scheme —
+    // this keeps a "://" sitting in a query/fragment value
+    // (h/x?next=http://u:p@y) or in free text from anchoring the
+    // authority scan mid-URL.
+    i := 0
+    for i < len(pre) {
+        c := byteat(pre, i)
+        // a delimiter inside ${...} is reference text, not URL
+        // structure — SC/HEME-style locals resolve to real schemes.
+        if c == 36 && i + 1 < len(pre) && byteat(pre, i + 1) == 123 {
+            j := i + 2
+            for j < len(pre) && byteat(pre, j) != 125 {
+                j = j + 1
+            }
+            if j < len(pre) {
+                i = j + 1
+                continue
+            }
+        }
+        if c <= 32 || c == 47 || c == 63 || c == 35 || c == 64 || c == 38 || c == 61 {
+            return -1
+        }
+        i = i + 1
+    }
+    c0 := byteat(pre, 0)
+    if !(c0 >= 65 && c0 <= 90 || c0 >= 97 && c0 <= 122 || c0 == 36) {
+        return -1
+    }
+    // a $-template scheme (${SCHEME}://...) resolves at send time —
+    // the literal "://" still delimits the authority for redaction.
+    if has_var_ref(pre) {
+        return si + 3
+    }
+    i = 1
+    for i < si {
+        c := byteat(pre, i)
+        ok := c >= 65 && c <= 90 || c >= 97 && c <= 122 || c >= 48 && c <= 57 || c == 43 || c == 45 || c == 46
+        if !ok {
+            return -1
+        }
+        i = i + 1
+    }
+    return si + 3
+}
+
+// tpl_userinfo_at reports whether a resolved template value supplies a
+// userinfo delimiter in authority position — a literal '@' or '%40'
+// before the first '/', '?' or '#' the expansion contributes.
+// '/team@archive' is path text and '?x=@' is query text, so only a
+// delimiter landing ahead of every boundary byte makes the reference a
+// credential boundary.
+fn tpl_userinfo_at(tv: str) -> bool {
+    at := find(tv, "@")
+    enc := find(tv, "%40")
+    if enc >= 0 && (at < 0 || enc < at) {
+        at = enc
+    }
+    if at < 0 {
+        return false
+    }
+    i := 0
+    for i < len(tv) {
+        c := byteat(tv, i)
+        if c == 47 || c == 63 || c == 35 {
+            return at < i
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// tpl_userinfo_host reports whether a resolved template value carries
+// destination-host bytes after its last userinfo delimiter —
+// '${DEST}' → '@h' keeps the destination inside the reference, so
+// stripping must keep the reference text or the stored URL loses the
+// host. Consulted only when tpl_userinfo_at already holds.
+fn tpl_userinfo_host(tv: str) -> bool {
+    at := -1
+    tok := 0
+    i := 0
+    for i < len(tv) {
+        c := byteat(tv, i)
+        if c == 64 {
+            at = i
+            tok = 1
+        } else if c == 37 && i + 2 < len(tv) && byteat(tv, i + 1) == 52 && byteat(tv, i + 2) == 48 {
+            at = i
+            tok = 3
+            i = i + 2
+        }
+        i = i + 1
+    }
+    if at < 0 {
+        return false
+    }
+    j := at + tok
+    if j >= len(tv) {
+        return false
+    }
+    c2 := byteat(tv, j)
+    return c2 != 47 && c2 != 63 && c2 != 35
+}
+
+fn url_spans(u: str, svars: []model.KV, sub: bool) -> UrlSpan {
+    sp := UrlSpan{astart: 0, aend: 0, ustart: -1, uend: -1, utok: 1, uts: -1}
+    sm := scheme_marker(u)
+    if sm >= 0 {
+        sp.astart = sm
+    } else if len(u) > 1 && byteat(u, 0) == 47 && byteat(u, 1) == 47 {
+        sp.astart = 2
+    }
+    end := sp.astart
+    for end < len(u) {
+        ni := tpl_skip(u, end, sub)
+        if ni != end {
+            end = ni
+            continue
+        }
+        c := byteat(u, end)
+        if c == 47 || c == 63 || c == 35 {
+            break
+        }
+        end = end + 1
+    }
+    sp.aend = end
+    last_at := -1
+    last_tok := 1
+    last_ts := -1
+    i := sp.astart
+    for i < sp.aend {
+        ni := tpl_skip(u, i, sub)
+        if ni != i {
+            // a ${...} reference can itself supply the userinfo
+            // delimiter ('${AT}' → '@' or '%40') — the span end
+            // stands in for the in-template boundary so the refs
+            // inside still root as credential material. When the
+            // expansion also carries host bytes ('${DEST}' → '@h')
+            // the reference start is kept so stripping can retain it.
+            tsrc := substr(u, i, ni)
+            tv := subst_once(tsrc, svars)
+            if tv != tsrc && tpl_userinfo_at(tv) {
+                last_at = ni
+                last_tok = 0
+                last_ts = -1
+                if tpl_userinfo_host(tv) {
+                    last_ts = i
+                }
+            }
+            i = ni
+            continue
+        }
+        c := byteat(u, i)
+        if c == 36 && i + 1 < sp.aend && cred_name_start(byteat(u, i + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — same rule.
+            j := i + 1
+            for j < sp.aend && cred_name_char(byteat(u, j)) {
+                j = j + 1
+            }
+            tsrc := substr(u, i, j)
+            tv := subst_once(tsrc, svars)
+            if tv != tsrc && tpl_userinfo_at(tv) {
+                last_at = j
+                last_tok = 0
+                last_ts = -1
+                if tpl_userinfo_host(tv) {
+                    last_ts = i
+                }
+            }
+            i = j
+            continue
+        }
+        if c == 64 {
+            last_at = i
+            last_tok = 1
+            last_ts = -1
+        } else if c == 37 && i + 2 < sp.aend && byteat(u, i + 1) == 52 && byteat(u, i + 2) == 48 {
+            // %40 — a percent-encoded '@'; servers that decode the
+            // authority treat it as the userinfo delimiter.
+            last_at = i
+            last_tok = 3
+            last_ts = -1
+        }
+        i = i + 1
+    }
+    if last_at >= 0 {
+        sp.ustart = sp.astart
+        sp.uend = last_at
+        sp.utok = last_tok
+        sp.uts = last_ts
+    }
+    return sp
+}
+
+// ui_pure reports whether a userinfo span is pure $-template around
+// ':' separators — the shared keep rule for URL authority and
+// free/scheme-less prefixes. Any literal byte in any segment loses
+// the keep ($U:sekrit, user:$P both fail) since substitution would
+// materialize the literal into the outgoing request.
+fn ui_pure(ui: str) -> bool {
+    part := ""
+    k := 0
+    for k <= len(ui) {
+        // a ':' inside ${...} belongs to the reference name — only a
+        // bare colon splits segments.
+        if k < len(ui) && byteat(ui, k) == 36 {
+            nk := tpl_skip(ui, k, true)
+            if nk != k {
+                part = part + substr(ui, k, nk)
+                k = nk
+                continue
+            }
+        }
+        if k == len(ui) || byteat(ui, k) == 58 {
+            if !all_var_refs(part) {
+                return false
+            }
+            part = ""
+        } else {
+            part = part + substr(ui, k, k + 1)
+        }
+        k = k + 1
+    }
+    return len(ui) > 0
+}
+
+// strip_url_userinfo removes "user:pass@" credentials from a URL —
+// absolute, protocol-relative (//host), and scheme-less (host/path)
+// forms alike. Userinfo carrying a $-template is kept so
+// reopen-as-draft still resolves; URLs without userinfo pass through
+// unchanged.
+fn strip_url_userinfo(u: str, svars: []model.KV, sub: bool) -> str {
+    sp := url_spans(u, svars, sub)
+    if sp.uend < 0 {
+        return u
+    }
+    ui := substr(u, sp.ustart, sp.uend)
+    // the pure-template keep holds only when the sender substitutes —
+    // with substitution off '$'-text is literal credential material.
+    if sub && ui_pure(ui) {
+        return u
+    }
+    if sp.uts >= 0 {
+        // the delimiter reference also carries the destination host —
+        // keep its template text so the stored URL still names it;
+        // the reference's own definition drops through the cred walk.
+        return substr(u, 0, sp.ustart) + substr(u, sp.uts, len(u))
+    }
+    return substr(u, 0, sp.ustart) + substr(u, sp.uend + sp.utok, len(u))
+}
+
+// url_cred_refs collects $-refs from the credential-carrying parts of
+// a URL: the userinfo span and secret-named query param values — the
+// surfaces redact_url masks or keeps as templates.
+// QRegion carries a URL's query-string bounds — qs < 0 when there is
+// no '?' before the fragment. fs is the first byte of fragment content
+// and fo the fragment opener's start ('#' itself, or the reference
+// resolving to one); both are -1 when no fragment exists. ps is the
+// first byte of pair text: qs + 1 for a literal '?', or the reference
+// start when a template supplies the '?' — the resolved tail inside
+// the reference ('${Q}' → '?token=') classifies the following literal
+// pair like text after a literal delimiter.
+// fnm/feq carry the open pair a template-supplied '#' leaves behind:
+// the opener's resolved tail ('#access_token=') ends mid-pair, so the
+// fragment's literal head continues that pair's name (feq false) or
+// value (feq true) — the same shape sep_pending tracks inside queries.
+struct QRegion { qs: int, qe: int, fs: int, fo: int, ps: int, fnm: str, feq: bool }
+
+// tpl_skip returns the index just past a ${...} reference (or a $$
+// escape pair) opening at i, or i when none does — '&', '=' and '#'
+// inside reference text are not structural. '$$' collapses to a
+// literal dollar at substitution, so the '{' after it opens nothing.
+// With substitution off (sub false) '$'-text is literal input: the
+// reference span does not exist and every byte stays structural.
+fn tpl_skip(u: str, i: int, sub: bool) -> int {
+    if !sub || i + 1 >= len(u) {
+        return i
+    }
+    c := byteat(u, i)
+    if c == 36 {
+        n := byteat(u, i + 1)
+        if n == 36 {
+            return i + 2
+        }
+        if n == 123 {
+            k := i + 2
+            for k < len(u) && byteat(u, k) != 125 {
+                k = k + 1
+            }
+            if k < len(u) {
+                return k + 1
+            }
+        }
+    }
+    return i
+}
+
+// query_region returns u's query string span — empty (qs < 0) when
+// there is no '?' before the fragment. A '?' or '#' inside a ${...}
+// reference is reference text, not a delimiter; a '?' inside the
+// fragment is fragment text, not a query start. A template whose
+// variable_scope value contains '?' supplies the delimiter itself
+// (h/x${SEP}token=demo with SEP='?') — the region then opens just
+// past the reference; unresolved or env-only templates leave qs < 0.
+fn query_region(u: str, svars: []model.KV, sub: bool) -> QRegion {
+    qr := QRegion{qs: -1, qe: -1, fs: -1, fo: -1, ps: -1, fnm: "", feq: false}
+    qi := -1
+    pi := -1
+    hi := -1
+    i := 0
+    for i < len(u) {
+        ni := tpl_skip(u, i, sub)
+        if ni != i {
+            // ${...} span ($$ collapses to a literal dollar and can
+            // never carry '?'): resolve through variable_scope — a
+            // resolved value containing '?' makes the ref the query
+            // delimiter, so literal pairs after it still classify; a
+            // resolved '#' opens the fragment even after '?' was seen.
+            if ni > i + 2 && byteat(u, i + 1) == 123 {
+                tsrc := substr(u, i, ni)
+                tv := subst_once(tsrc, svars)
+                if tv != tsrc {
+                    qp := find(tv, "?")
+                    hp := find(tv, "#")
+                    if hp >= 0 && (qp < 0 || hp < qp) {
+                        // resolved '#' opens the fragment inside the
+                        // template — a '?' after it is fragment text,
+                        // and everything past the reference is fragment.
+                        hi = ni
+                        qr.fs = ni
+                        qr.fo = i
+                        break
+                    }
+                    if qp >= 0 {
+                        if qi < 0 {
+                            qi = ni - 1
+                            // pair text starts at the reference itself —
+                            // its resolved tail ('?token=') supplies the
+                            // open pair's name so the literal
+                            // continuation classifies with it.
+                            pi = i
+                        }
+                        if hp >= 0 {
+                            // resolved '?...#...' — the fragment opens
+                            // inside the same reference; mark it or the
+                            // fragment boundary is lost entirely.
+                            hi = ni
+                            qr.fs = ni
+                            qr.fo = i
+                            break
+                        }
+                    }
+                }
+            }
+            i = ni
+            continue
+        }
+        c := byteat(u, i)
+        if c == 63 && qi < 0 {
+            qi = i
+            pi = i + 1
+        } else if c == 36 && i + 1 < len(u) && cred_name_start(byteat(u, i + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — same rule.
+            j := i + 1
+            for j < len(u) && cred_name_char(byteat(u, j)) {
+                j = j + 1
+            }
+            tsrc := substr(u, i, j)
+            tv := subst_once(tsrc, svars)
+            if tv != tsrc {
+                qp := find(tv, "?")
+                hp := find(tv, "#")
+                if hp >= 0 && (qp < 0 || hp < qp) {
+                    hi = j
+                    qr.fs = j
+                    qr.fo = i
+                    break
+                }
+                if qp >= 0 {
+                    if qi < 0 {
+                        qi = j - 1
+                        pi = i
+                    }
+                    if hp >= 0 {
+                        hi = j
+                        qr.fs = j
+                        qr.fo = i
+                        break
+                    }
+                }
+            }
+            i = j
+            continue
+        }
+        if c == 35 {
+            hi = i
+            qr.fs = i + 1
+            qr.fo = i
+            break
+        }
+        i = i + 1
+    }
+    // a reference that opened the fragment (${F} → '#access_token=')
+    // can end mid-pair: the resolved tail's last '&'-segment is the
+    // open pair the literal fragment head continues. A literal '#'
+    // resolves to itself and leaves nothing pending.
+    if qr.fo >= 0 && qr.fs > qr.fo {
+        tsrc := substr(u, qr.fo, qr.fs)
+        tv := subst_once(tsrc, svars)
+        if tv != tsrc {
+            hp2 := find(tv, "#")
+            if hp2 >= 0 {
+                pd := pair_tail_pending(substr(tv, hp2 + 1, len(tv)))
+                qr.fnm = pd.name
+                qr.feq = pd.eq
+            }
+        }
+    }
+    if qi < 0 || (hi >= 0 && hi < qi) {
+        return qr
+    }
+    qr.qs = qi
+    qr.ps = pi
+    qr.qe = len(u)
+    if hi > qi {
+        qr.qe = hi
+    }
+    return qr
+}
+
+// tpl_pure reports whether a resolved template value consists solely
+// of ch bytes — '${AMP}' → '&' makes the reference itself the query
+// pair separator and '${EQ}' → '=' the assignment delimiter, so pair
+// scanning must see through variable_scope rather than skipping every
+// ${...} span as opaque reference text.
+fn tpl_pure(tv: str, ch: int) -> bool {
+    if len(tv) == 0 {
+        return false
+    }
+    i := 0
+    for i < len(tv) {
+        if byteat(tv, i) != ch {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// QScan carries one query pair's span: pair text is u[is,pend); when
+// ne >= 0 the name is u[is,ne), the assignment delimiter u[ne,vs)
+// (a literal '=' or a template resolving to one), and the value
+// u[vs,pend). The separator between pairs is u[pend,next) — '&' or a
+// template resolving to '&'s — and the next pair starts at next
+// (== end at the query's end). ne < 0 means the pair carries no
+// assignment delimiter outside reference text. veq marks the case
+// where the reference at vs supplied '=' plus more bytes — masking
+// re-emits a safe '=' so the pair keeps its k=v shape. rn carries the
+// resolved pair name when a reference supplies 'name=' ('q=token'
+// classifies 'q', not the whole expansion); empty means classify the
+// source name slice.
+struct QScan { pend: int, ne: int, vs: int, next: int, veq: bool, rn: str }
+
+// query_pair_scan finds the pair starting at i inside u[i,end): the
+// first '&' outside ${...} references ends it — except a reference
+// resolving to '&'s, which IS the separator (pair text stops before
+// the reference, next resumes after it, and the reference text itself
+// is preserved as the separator). The first '=' outside references —
+// or a reference resolving to '='s — splits name from value; '='
+// inside braces belongs to the variable name (?x=${A=B}), not the
+// split, and '$$' collapses to a literal dollar at substitution.
+fn query_pair_scan(u: str, i: int, end: int, svars: []model.KV, sub: bool) -> QScan {
+    sc := QScan{pend: end, ne: -1, vs: -1, next: end, veq: false, rn: ""}
+    j := i
+    for j < end {
+        ni := tpl_skip(u, j, sub)
+        if ni != j {
+            tsrc := substr(u, j, ni)
+            tv := subst_once(tsrc, svars)
+            // any '&' inside the expansion is a pair boundary — pure
+            // '&'s separate like literal text, and '&token=' ends this
+            // pair while opening the next mid-template; the loop reads
+            // the pending name/assignment off the separator span.
+            if tv != tsrc && find(tv, "&") >= 0 {
+                // the expansion's pre-'&' bytes can still carry this
+                // pair's assignment: 'ken=sample&ok=' completes a flag
+                // 'to' as 'token=sample' before the separator opens
+                // 'ok' — record it like a reference-supplied 'n='.
+                if sc.ne < 0 {
+                    eq2 := find(substr(tv, 0, find(tv, "&")), "=")
+                    if eq2 >= 0 {
+                        sc.ne = j
+                        sc.vs = j
+                        sc.rn = subst_once(substr(u, i, j), svars) + substr(tv, 0, eq2)
+                    }
+                }
+                sc.pend = j
+                sc.next = ni
+                return sc
+            }
+            if sc.ne < 0 && tv != tsrc && tpl_pure(tv, 61) {
+                sc.ne = j
+                sc.vs = ni
+            }
+            if sc.ne < 0 && tv != tsrc && find(tv, "=") >= 0 && find(tv, "&") < 0 {
+                // the expansion's first '=' is the pair delimiter:
+                // '=v' keeps the literal name and opens the value at
+                // the reference (veq so masking re-emits the '=' the
+                // reference supplied); 'n=' or 'n=v' carry name bytes
+                // too, so the name slice keeps the template while rn
+                // carries the resolved name for classification.
+                if byteat(tv, 0) == 61 {
+                    sc.ne = j
+                    sc.vs = j
+                    sc.veq = true
+                } else {
+                    sc.ne = ni
+                    sc.vs = ni
+                    sc.rn = subst_once(substr(u, i, j), svars) + substr(tv, 0, find(tv, "="))
+                }
+            }
+            j = ni
+            continue
+        }
+        c := byteat(u, j)
+        if c == 36 && j + 1 < end && cred_name_start(byteat(u, j + 1)) {
+            // bare $NAME refs aren't tpl_skip spans — a scope value
+            // of '&'s or '='s still delimits the pair
+            // (?token$EQsekrit, ?a${AMP}b$AMPc).
+            k := j + 1
+            for k < end && cred_name_char(byteat(u, k)) {
+                k = k + 1
+            }
+            tsrc := substr(u, j, k)
+            tv := subst_once(tsrc, svars)
+            if tv != tsrc {
+                if find(tv, "&") >= 0 {
+                    if sc.ne < 0 {
+                        eq2 := find(substr(tv, 0, find(tv, "&")), "=")
+                        if eq2 >= 0 {
+                            sc.ne = j
+                            sc.vs = j
+                            sc.rn = subst_once(substr(u, i, j), svars) + substr(tv, 0, eq2)
+                        }
+                    }
+                    sc.pend = j
+                    sc.next = k
+                    return sc
+                }
+                if sc.ne < 0 && tpl_pure(tv, 61) {
+                    sc.ne = j
+                    sc.vs = k
+                }
+                if sc.ne < 0 && find(tv, "=") >= 0 && find(tv, "&") < 0 {
+                    if byteat(tv, 0) == 61 {
+                        sc.ne = j
+                        sc.vs = j
+                        sc.veq = true
+                    } else {
+                        sc.ne = k
+                        sc.vs = k
+                        sc.rn = subst_once(substr(u, i, j), svars) + substr(tv, 0, find(tv, "="))
+                    }
+                }
+            }
+            j = k
+            continue
+        }
+        if c == 38 {
+            sc.pend = j
+            sc.next = j + 1
+            return sc
+        }
+        if c == 61 && sc.ne < 0 {
+            sc.ne = j
+            sc.vs = j + 1
+        }
+        j = j + 1
+    }
+    return sc
+}
+
+// PairPend is the open pair a template-supplied tail or separator
+// leaves behind: name is the last '&'-segment's name text and eq is
+// true when its '=' already landed — literal text then continues the
+// value; without '=' it continues the name. pval carries the
+// expansion's value bytes after that '=' — the literal continuation
+// appends them on the wire. For separators, pre is the expansion's
+// bytes before its first '&' (they join the PRECEDING pair's value —
+// credential material when that value is) and tail the text from
+// that '&' onward.
+struct PairPend { name: str, eq: bool, pre: str, tail: str, pval: str }
+
+// pair_tail_pending reads a template-supplied pair-text tail for the
+// open pair it leaves behind. Empty name/eq when the tail ends on a
+// clean separator.
+fn pair_tail_pending(tail: str) -> PairPend {
+    amp := -1
+    i := 0
+    for i < len(tail) {
+        if byteat(tail, i) == 38 {
+            amp = i
+        }
+        i = i + 1
+    }
+    seg := substr(tail, amp + 1, len(tail))
+    eq := find(seg, "=")
+    if eq >= 0 {
+        return PairPend{name: substr(seg, 0, eq), eq: true, pre: "", tail: "", pval: substr(seg, eq + 1, len(seg))}
+    }
+    return PairPend{name: seg, eq: false, pre: "", tail: "", pval: ""}
+}
+
+// sep_pending derives the open pair a query separator leaves behind:
+// a literal '&' or a pure-'&' template leaves none, while a template
+// whose expansion mixes '&' with pair text ('&token=') leaves the
+// tail's name and assignment state so the next literal pair classifies
+// with it — the same boundary a literal '&' supplies.
+fn sep_pending(sep: str, svars: []model.KV) -> PairPend {
+    if len(sep) == 0 || byteat(sep, 0) != 36 {
+        return PairPend{name: "", eq: false, pre: "", tail: "", pval: ""}
+    }
+    tv := subst_once(sep, svars)
+    if tv == sep || find(tv, "&") < 0 {
+        return PairPend{name: "", eq: false, pre: "", tail: "", pval: ""}
+    }
+    // the expansion's bytes before its first '&' continue the
+    // preceding pair's value — a 'prefix&ok=' separator carries that
+    // value's tail inside the variable's own definition.
+    amp := find(tv, "&")
+    pd := pair_tail_pending(tv)
+    pd.pre = substr(tv, 0, amp)
+    pd.tail = substr(tv, amp, len(tv))
+    return pd
+}
+
+// sep_tail_cred reports whether a separator expansion's complete
+// pairs (every '&'-segment but the pending last one) carry credential
+// material — a secret name or a value that holds credential text.
+// The pending pair's name classifies through the pending machinery
+// instead.
+fn sep_tail_cred(pd: PairPend, svars: []model.KV, d: int) -> bool {
+    pos := 0
+    for pos < len(pd.tail) {
+        n := pos + 1
+        for n < len(pd.tail) && byteat(pd.tail, n) != 38 {
+            n = n + 1
+        }
+        if n == len(pd.tail) {
+            // the pending pair's own definition bytes are credential
+            // material when it names a secret and carries a nonempty
+            // value — a trailing '${P}' holding '&token=sample' drops
+            // like a scanned pair; an empty value ('&token=') keeps so
+            // the literal continuation supplies the wire value.
+            return pd.eq && len(pd.pval) > 0 && secret_var_name_dec(pd.name)
+        }
+        body := substr(pd.tail, pos + 1, n)
+        eq := find(body, "=")
+        if eq >= 0 {
+            if secret_var_name_dec(substr(body, 0, eq)) {
+                return true
+            }
+            if value_holds_cred(substr(body, eq + 1, len(body)), svars, d) {
+                return true
+            }
+        }
+        pos = n
+    }
+    return false
+}
+
+// lit_dollar_esc escapes literal '$' bytes in resolved expansion text
+// so draft output stays literal on resend — a '$$' scope escape
+// resolved to '$ITEM' on the wire and must write '$$ITEM' back or the
+// reopened request substitutes it again.
+fn lit_dollar_esc(s: str) -> str {
+    if find(s, "$") < 0 {
+        return s
+    }
+    return byte_replace(s, "$", "$$")
+}
+
+// brace_join appends already-escaped expansion text, bracing a
+// trailing bare '$NAME' in base when app's first byte would extend
+// its name — '...$A' + 'tail' resends as '...${A}tail' so the
+// reopened draft performs the original lookup. Escaped ('$$'
+// literal) or already-braced tails stay as they are.
+fn brace_join(base: str, app: str) -> str {
+    if len(app) == 0 || !cred_name_char(byteat(app, 0)) {
+        return base + app
+    }
+    e := len(base)
+    s := e
+    for s > 0 && cred_name_char(byteat(base, s - 1)) {
+        s = s - 1
+    }
+    if s == e || s == 0 || byteat(base, s - 1) != 36 || !cred_name_start(byteat(base, s)) {
+        // no trailing name tail, no '$' before it, or the tail can't
+        // open a bare name ('$1' is literal text, never a reference —
+        // bracing it to '${1}' would resolve a '1' variable on resend).
+        return base + app
+    }
+    // the '$' ahead of the name tail must be a live reference — an
+    // even run of dollars means each was a '$$' escape literal.
+    k := s - 1
+    for k > 0 && byteat(base, k - 1) == 36 {
+        k = k - 1
+    }
+    if (s - k) % 2 == 0 {
+        return base + app
+    }
+    return substr(base, 0, s - 1) + "${" + substr(base, s, e) + "}" + app
+}
+
+// sep_tail_safe returns a separator expansion's emit-safe form: every
+// complete pair redacts like scanned pair text (secret names mask,
+// ordinary values pass through the nested classifier) and the pending
+// pair emits 'name='/'name' — credential names drop the expansion's
+// value bytes, as does a pending value whose join with the literal
+// continuation holds credential material (drop_pv); ordinary names
+// keep their bytes through the classifier.
+// pv_mode steers the pending pair's value emit: 0 keeps the classified
+// bytes, 1 drops them (the literal continuation completes a credential
+// position and masks separately), 2 masks — a trailing separator's
+// pending value is complete inside the expansion ('&token=sample' at
+// query end emits '&token=***').
+fn sep_tail_safe(pd: PairPend, svars: []model.KV, d: int, pv_mode: int) -> str {
+    out := ""
+    pos := 0
+    for pos < len(pd.tail) {
+        n := pos + 1
+        for n < len(pd.tail) && byteat(pd.tail, n) != 38 {
+            n = n + 1
+        }
+        body := substr(pd.tail, pos + 1, n)
+        if n == len(pd.tail) {
+            // pending pair: 'name=' stays so the literal continuation
+            // joins a masked or kept value on reopen.
+            out = out + "&" + lit_dollar_esc(pd.name)
+            if pd.eq {
+                out = out + "="
+                if pv_mode == 2 {
+                    out = out + "***"
+                } else if pv_mode == 0 && !secret_var_name_dec(pd.name) {
+                    out = out + lit_dollar_esc(redact_nested_value_sv(pd.pval, svars, false, d + 1))
+                }
+            }
+            return out
+        }
+        eq := find(body, "=")
+        if eq < 0 {
+            out = out + lit_dollar_esc(substr(pd.tail, pos, n))
+        } else {
+            nm := substr(body, 0, eq)
+            if secret_var_name_dec(nm) {
+                out = out + "&" + lit_dollar_esc(nm) + "=***"
+            } else {
+                out = out + "&" + lit_dollar_esc(nm) + "=" + lit_dollar_esc(redact_nested_value_sv(substr(body, eq + 1, len(body)), svars, false, d + 1))
+            }
+        }
+        pos = n
+    }
+    return out
+}
+
+// scope_lookup returns the last variable_scope definition for name,
+// "" when undefined — mirrors kv_lookup's last-wins merge.
+fn scope_lookup(vars: []model.KV, name: str) -> str {
+    v := ""
+    i := len(vars) - 1
+    for i >= 0 {
+        if vars[i].name == name {
+            return vars[i].value
+        }
+        i = i - 1
+    }
+    return v
+}
+
+// subst_once applies env.substitute — exactly one pass, the planner's
+// own send-time expansion. vars must be the effective send-time set:
+// scoped_env capture, or raw file scope run through scope_prepared.
+// Iterating would misread stored literals — N: '$$K' captures as
+// '$K', and the wire sends '$K'; a second pass resolves it again and
+// misclassifies the literal as X-Api-Key. env parity matters:
+// ${...} accepts any text up to '}' (${QN-X}, ${}), not just
+// identifiers — model.substitute would leave those templates literal
+// and under-redact.
+fn subst_once(s: str, vars: []model.KV) -> str {
+    if len(vars) == 0 || find(s, "$") < 0 {
+        return s
+    }
+    set := new(env.EnvSet)
+    set.layers = push(set.layers, env.EnvLayer{name: "variable_scope", source: "file", vars: vars})
+    [nxt, ne] = env.substitute(s, set, false)
+    if ne != nil {
+        return s
+    }
+    return nxt
+}
+
+// scope_prepared resolves each scope value against the entries before
+// it — the same ordered expansion scoped_env performs at capture —
+// so a standalone marshal_redacted classifies against the values the
+// wire saw, not their templates. An ordered alias ('$K') stores its
+// resolved name; an escaped '$$K' stores a literal '$K'.
+fn scope_prepared(vars: []model.KV) -> []model.KV {
+    work := new(env.EnvSet)
+    sc := env.EnvLayer{name: "variable_scope", source: "file", vars: nil}
+    work.layers = push(work.layers, sc)
+    si := len(work.layers) - 1
+    out := mkslice(model.KV, 0)
+    i := 0
+    for i < len(vars) {
+        kv := vars[i]
+        val := kv.value
+        [v, ve] = env.substitute(kv.value, work, false)
+        if ve == nil {
+            val = v
+        }
+        row := model.KV{name: kv.name, value: val, enabled: kv.enabled}
+        sc.vars = push(sc.vars, row)
+        work.layers[si].vars = sc.vars
+        out = push(out, row)
+        i = i + 1
+    }
+    return out
+}
+
+// scope_resolve renders s through the request's variable_scope
+// literals — header/param names can themselves be templates
+// ($HN → Authorization), and credential classification must see the
+// resolved name. Returns s unchanged without a scope or refs.
+fn scope_resolve(s: str, r: ref PRequest) -> str {
+    if r.variable_scope == nil || !has_var_ref(s) {
+        return s
+    }
+    return subst_once(s, scope_prepared(r.variable_scope.variables))
+}
+
+// scope_resolve_sv is scope_resolve against an explicit var set — the
+// history path passes the send-time layer set so session/env names
+// resolve to what the wire actually saw. One pass only: the planner
+// substitutes a row name once, so a captured '$$K' → '$K' literal
+// must not expand a second time into a credential-looking name.
+fn scope_resolve_sv(s: str, svars: []model.KV) -> str {
+    if !has_var_ref(s) {
+        return s
+    }
+    return subst_once(s, svars)
+}
+
+// secret_var_name_dec classifies a query-pair name after
+// percent-decoding — api%5Fkey is api_key on the wire.
+fn secret_var_name_dec(nm: str) -> bool {
+    if find(nm, "%") >= 0 {
+        [dn, de] = url.queryunescape(nm)
+        if de == nil {
+            nm = dn
+        }
+    }
+    return secret_var_name(nm)
+}
+
+// pair_name_secret classifies a query-pair name for redaction —
+// template names resolve through variable_scope first (${QN} is
+// token when QN: token), then percent-decode like literal names.
+fn pair_name_secret(nm: str, svars: []model.KV) -> bool {
+    if has_var_ref(nm) && len(svars) > 0 {
+        nm = subst_once(nm, svars)
+    }
+    return secret_var_name_dec(nm)
+}
+
+// scan_name picks a pair's classification name: the resolved name a
+// reference supplied ('${P}' → 'q=token' classifies 'q'), or the
+// source name slice otherwise.
+fn scan_name(u: str, i: int, sc: QScan) -> str {
+    if len(sc.rn) > 0 {
+        return sc.rn
+    }
+    return substr(u, i, sc.ne)
+}
+
+// scan_pair_secret classifies a scanned pair name for secrecy: sc.rn
+// is already resolved text — a '$$'-collapsed '$K' inside it is a
+// literal the scanner kept, not a live reference — so it
+// percent-decodes only. A raw name slice still resolves refs.
+fn scan_pair_secret(u: str, i: int, sc: QScan, svars: []model.KV) -> bool {
+    if len(sc.rn) > 0 {
+        return secret_var_name_dec(sc.rn)
+    }
+    return pair_name_secret(substr(u, i, sc.ne), svars)
+}
+
+// pend_name_secret classifies a separator-pending pair name joined
+// with this pair's name material: pn and sc.rn are resolved text
+// (percent-decode only — re-substituting would resolve literal '$'
+// bytes the escape produced), while a raw name slice still resolves.
+fn pend_name_secret(u: str, i: int, sc: QScan, pn: str, svars: []model.KV) -> bool {
+    if len(sc.rn) > 0 {
+        return secret_var_name_dec(pn + sc.rn)
+    }
+    return secret_var_name_dec(pn + subst_once(substr(u, i, sc.ne), svars))
+}
+
+// value_holds_cred reports whether resolved value text tv carries
+// credential material the redact side would mask or strip — the same
+// classification, applied where source text hides the structure
+// inside expansions (reference-supplied '=' and pair text). tv is
+// already substituted: its '$' bytes are literals a '$$' escape
+// produced (never live references — template mode would re-resolve
+// and keep-rule them) and its '%HH' bytes still decode on the wire,
+// so the check runs the literal decode-aware classifier. Decoded
+// text compares against its decoded baseline so re-encode case
+// noise ('%3d' → '%3D') never reads as a change.
+fn value_holds_cred(tv: str, svars: []model.KV, d: int) -> bool {
+    if redact_value_sv_d(tv, mkslice(model.KV, 0), false, d + 1) != tv {
+        return true
+    }
+    // the decoded form classifies too — 'token=fixture%26note%2Bname=x'
+    // fails pairtext_ok decoded ('note+name' is not a pair name) yet
+    // the raw encoding is still a credential pair; and 'token%3Dsample'
+    // is only credential-shaped decoded. Either representation decides.
+    if find(tv, "%") >= 0 {
+        [dv, de] = dec_keep_dollar(tv)
+        if de == nil && dv != tv {
+            return redact_value_sv_d(dv, mkslice(model.KV, 0), false, d + 1) != dv
+        }
+    }
+    return false
+}
+
+// ns_name_refs roots the name-slice refs whose expansions carry more
+// than name bytes. A '${QN}' resolving to 'token' supplies only the
+// pair's name — its definition must stay in the snapshot or the
+// reopened pair loses the name entirely; 'tok${E}' with E: 'en=y'
+// carries delimiter and value bytes the kept scope text would leak,
+// so its refs drop with the value's.
+fn ns_name_refs(ns: NameSets, nm: str, svars: []model.KV) -> NameSets {
+    i := 0
+    for i < len(nm) {
+        c := byteat(nm, i)
+        if c != 36 || i + 1 >= len(nm) {
+            i = i + 1
+            continue
+        }
+        n := byteat(nm, i + 1)
+        if n == 36 {
+            i = i + 2
+            continue
+        }
+        j := i + 1
+        if n == 123 {
+            for j < len(nm) && byteat(nm, j) != 125 {
+                j = j + 1
+            }
+            if j < len(nm) {
+                j = j + 1
+            }
+        } else {
+            for j < len(nm) && cred_name_char(byteat(nm, j)) {
+                j = j + 1
+            }
+        }
+        if j > i + 1 {
+            tsrc := substr(nm, i, j)
+            tv := subst_once(tsrc, svars)
+            if tv != tsrc && (find(tv, "=") >= 0 || find(tv, "&") >= 0) {
+                ns = ns_refs(ns, tsrc, true)
+            }
+        }
+        i = j
+    }
+    return ns
+}
+
+// subbody_on reports the effective substitute_body_variables option —
+// form_data row names substitute only when it is set (default true).
+fn subbody_on(r: ref PRequest) -> bool {
+    return r.options == nil || r.options.substitute_body_variables
+}
+
+// NameSets tracks variables reachable from credential surfaces.
+// names are definitions dropped from redacted snapshots; full marks
+// the subset whose entire value is credential-reachable (auth fields,
+// credential header/param/body values, userinfo, secret query values)
+// — those expand every $-ref in their value. Position-rooted names
+// (authority-position URL templates like $BASE) expand only the
+// credential positions inside URL-shaped values, so path-position
+// templates stay resolvable.
+struct NameSets { names: []str, full: []str }
+
+fn ns_add(ns: NameSets, n: str, isfull: bool) -> NameSets {
+    if !name_listed(ns.names, n) {
+        ns.names = push(ns.names, n)
+    }
+    if isfull && !name_listed(ns.full, n) {
+        ns.full = push(ns.full, n)
+    }
+    return ns
+}
+
+// ns_refs roots every $-ref in s — isfull marks them credential- or
+// position-rooted for the fixpoint's expansion rule.
+fn ns_refs(ns: NameSets, s: str, isfull: bool) -> NameSets {
+    refs := cred_ref_names(s)
+    i := 0
+    for i < len(refs) {
+        ns = ns_add(ns, refs[i], isfull)
+        i = i + 1
+    }
+    return ns
+}
+
+fn url_cred_refs(ns: NameSets, u: str, svars: []model.KV) -> NameSets {
+    return url_cred_refs_d(ns, u, svars, 0)
+}
+
+// url_cred_refs_d carries nested-URL depth — query values that are
+// themselves URLs (or pair-shaped text that re-enters the scanner)
+// recurse, and a crafted '?next=' chain must not grow the stack
+// without bound. Past the cap the value's refs simply go unrooted.
+fn url_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        // fail closed: past the nesting cap every $-ref in the value
+        // roots as credential-reachable rather than letting a crafted
+        // '?next=' chain hide definitions from the drop set.
+        return ns_refs(ns, u, true)
+    }
+    // the dep walk scans template-aware: every walked field either
+    // substitutes unconditionally (URL, headers, params, scope) or is
+    // reached only when substitute_body_variables is on.
+    sp := url_spans(u, svars, true)
+    if sp.uend > sp.ustart {
+        ns = ns_refs(ns, substr(u, sp.ustart, sp.uend), true)
+    }
+    // authority-position $-refs can expand to userinfo or a nested URL
+    // through variable_scope at send time ($BASE → https://$U:$P@h) —
+    // resolve each through scope and root the walk only when the
+    // literal carries credential shape (userinfo or further refs); a
+    // clean base URL (https://h.test) stays resolvable — literal
+    // secrets inside it are masked in place by redact_url_maybe.
+    arefs := cred_ref_names(substr(u, sp.astart, sp.aend))
+    i := 0
+    for i < len(arefs) {
+        v := scope_lookup(svars, arefs[i])
+        if len(v) > 0 && (find(v, "@") >= 0 || has_var_ref(v)) {
+            ns = ns_add(ns, arefs[i], false)
+        }
+        i = i + 1
+    }
+    qr := query_region(u, svars, true)
+    if qr.qs < 0 {
+        // No query — the fragment still carries credential pair text
+        // for implicit-flow callback URLs (#access_token=…); walk it
+        // like the redact side's fragment branch.
+        return frag_cred_refs_d(ns, u, svars, qr, d)
+    }
+    end := qr.qe
+    scan_end := end
+    if qr.fo >= 0 && qr.fo < scan_end {
+        // the fragment opener is a reference inside the query region —
+        // pair text stops before it; the opener's resolved content is
+        // walked as fragment below.
+        scan_end = qr.fo
+    }
+    i = qr.ps
+    pn := ""
+    pe := false
+    ppv := ""
+    spend := i
+    for i < scan_end {
+        sc := query_pair_scan(u, i, scan_end, svars, true)
+        j := sc.pend
+        // the separator after this pair is read up front: its
+        // expansion's pre-'&' bytes join this pair's value on the
+        // wire, so classification must see the joined form.
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        // psec tracks whether this pair's wire value is credential
+        // material — a following separator whose expansion carries
+        // pre-'&' bytes drops: those bytes joined this value, so the
+        // variable's saved definition would retain part of it.
+        psec := false
+        if len(pn) > 0 || pe {
+            // a separator template opened this pair mid-expansion: pe
+            // means it supplied '=' so the literal text is all value
+            // continuation — even an empty name ('&=tok' leaves '=tok'
+            // pending, and 'en=sample' joins to 'token=sample');
+            // otherwise the literal head extends its name.
+            vs := -1
+            nsec := false
+            if pe {
+                vs = i
+                nsec = secret_var_name_dec(pn)
+            } else if sc.ne >= 0 {
+                // an assignment found at any point joins the pending
+                // name — literal 'lit=' or the pair-start reference
+                // ('${E}' → '=part-'), where vs == i makes the whole
+                // span the value; 'assignment here' is distinct from
+                // 'no assignment' (flag continuation).
+                vs = sc.vs
+                nsec = pend_name_secret(u, i, sc, pn, svars)
+            }
+            if vs >= 0 && nsec {
+                // the separator's name material ('&token=') is
+                // credential-reachable too — its variable must drop
+                // or a reopened draft resurrects the secret name. A
+                // reference supplying the assignment or pair bytes
+                // inside the name span ('${E}' → 'ken=sample') roots
+                // the same way — its expansion can begin before
+                // sc.vs yet still carry the credential bytes.
+                ns = ns_name_refs(ns, substr(u, i, vs), svars)
+                ns = ns_refs(ns, substr(u, spend, i), true)
+                ns = ns_refs(ns, substr(u, vs, j), true)
+                psec = true
+            } else if vs >= 0 {
+                v := substr(u, vs, j)
+                jv := subst_once(v, svars)
+                if pe {
+                    // the pending pair's wire value begins with the
+                    // separator's own expansion bytes — 'tok' +
+                    // literal 'en=sample' is 'token=sample'.
+                    jv = ppv + jv
+                }
+                if value_holds_cred(jv + pd.pre, svars, d) {
+                    // every source reference whose bytes contribute to
+                    // the credential position roots — the separator
+                    // that supplied them drops with the literal span.
+                    ns = ns_refs(ns, substr(u, spend, j), true)
+                    psec = true
+                } else if urlish(v) {
+                    ns = url_cred_refs_d(ns, v, svars, d + 1)
+                } else {
+                    ns = nested_cred_refs_d(ns, v, svars, d + 1)
+                }
+            }
+        } else if sc.ne > i && scan_pair_secret(u, i, sc, svars) {
+            // a template inside the name slice is rooted only when its
+            // expansion supplies delimiter or value bytes ('tok${E}',
+            // E: 'en=y') — a pure-name reference ('${QN}' → 'token')
+            // keeps its definition so the reopened pair still resolves
+            // the name.
+            ns = ns_name_refs(ns, substr(u, i, sc.ne), svars)
+            ns = ns_refs(ns, substr(u, sc.vs, j), true)
+            psec = true
+        } else if sc.ne == i && sc.vs >= i {
+            // empty pair name — a leading '=' (literal or a
+            // pair-start reference supplying '=v'). The value is
+            // itself pair-shaped text; a reference-supplied '='
+            // (sc.vs == i) hides that structure inside the expansion,
+            // so classify the substituted value and root the span's
+            // refs when it holds credential material — the same reach
+            // the redact side walks.
+            psec = value_holds_cred(subst_once(substr(u, sc.vs, j), svars) + pd.pre, svars, d)
+            if psec {
+                ns = ns_refs(ns, substr(u, i, j), true)
+            } else {
+                ns = nested_cred_refs_d(ns, substr(u, sc.vs, j), svars, d + 1)
+            }
+        } else if sc.ne > i {
+            v := substr(u, sc.vs, j)
+            psec = value_holds_cred(subst_once(v, svars) + pd.pre, svars, d)
+            if psec {
+                // refs whose substituted bytes completed the
+                // credential position root with the value — 'tok${A}'
+                // drops A when 'en=sample' joins behind it.
+                ns = ns_refs(ns, v, true)
+            } else if urlish(v) {
+                ns = url_cred_refs_d(ns, v, svars, d + 1)
+            } else {
+                // not URL-shaped itself, but it can still carry a
+                // '?'-tail (?next=a@b.com?token=$K), scheme-less
+                // userinfo (?next=$U:$P@h), bare k=v pairs, or a
+                // percent-encoded nested text (?next=a%3Ftoken%3D$K)
+                // — the decode-aware nested walker covers them all
+                // through the same value_url_kind classification the
+                // redaction side uses.
+                ns = nested_cred_refs_d(ns, v, svars, d + 1)
+            }
+        }
+        if (psec && len(pd.pre) > 0) || sep_tail_cred(pd, svars, d) {
+            // this separator's expansion carries credential bytes the
+            // pending-pair machinery cannot classify: pre-'&' material
+            // that joined a credential value, or a complete pair like
+            // '&token=x' inside the tail. The variable's definition
+            // retains the secret unless it drops.
+            ns = ns_refs(ns, substr(u, sc.pend, sc.next), true)
+        }
+        pn = pd.name
+        pe = pd.eq
+        ppv = pd.pval
+        spend = sc.pend
+        i = sc.next
+    }
+    return frag_cred_refs_d(ns, u, svars, qr, d)
+}
+
+// frag_cred_refs_d roots $-refs in a URL's fragment past the opener —
+// literal '#' or a reference resolving to one. A reference opener's
+// resolved text is fragment content too and gets its own walk so
+// refs inside its secret pairs root like literal fragment pairs.
+fn frag_cred_refs_d(ns: NameSets, u: str, svars: []model.KV, qr: QRegion, d: int) -> NameSets {
+    if qr.fs < 0 {
+        return ns
+    }
+    if qr.fo >= 0 && qr.fo < qr.fs {
+        tsrc := substr(u, qr.fo, qr.fs)
+        tv := subst_once(tsrc, svars)
+        if tv != tsrc {
+            ns = url_cred_refs_d(ns, tv, svars, d + 1)
+        }
+    }
+    tail := substr(u, qr.fs, len(u))
+    if len(qr.fnm) > 0 {
+        // the reference opener ended mid-pair — 'access_token=' inside
+        // ${F} makes the literal tail its value; classify through the
+        // synthetic-query trick so secret names root their refs.
+        pre := qr.fnm
+        if qr.feq {
+            pre = pre + "="
+        }
+        return url_cred_refs_d(ns, "?" + pre + tail, svars, d + 1)
+    }
+    return row_cred_refs_d(ns, tail, svars, d + 1)
+}
+
+// frag_value_redact_d redacts fragment pair text past the opener —
+// literal '#' or a reference resolving to one. When the opener's
+// resolved tail ended mid-pair (fnm/feq), the literal head continues
+// that pair: synthesizing '?name[=]tail' runs it through the ordinary
+// pair machinery, and the emitted prefix is stripped so the draft
+// keeps only its own text.
+fn frag_value_redact_d(u: str, qr: QRegion, svars: []model.KV, sub: bool, d: int) -> str {
+    tail := substr(u, qr.fs, len(u))
+    if len(tail) == 0 {
+        return ""
+    }
+    if len(qr.fnm) == 0 {
+        return redact_value_sv_d(tail, svars, sub, d + 1)
+    }
+    pre := qr.fnm
+    if qr.feq {
+        pre = pre + "="
+    }
+    m := redact_url_sv_d("?" + pre + tail, svars, sub, d + 1)
+    drop := 1 + len(pre)
+    if len(m) <= drop {
+        return ""
+    }
+    return substr(m, drop, len(m))
+}
+
+// nested_cred_refs_d roots $-refs in a query-pair value that may be
+// percent-encoded pair/URL text: decode once, then run the free-value
+// classifier on the decoded form so nested non-absolute shapes
+// (query-tails, scheme-less userinfo, encoded pairs) root like the
+// literal text they carry on the wire.
+fn nested_cred_refs_d(ns: NameSets, v: str, svars: []model.KV, d: int) -> NameSets {
+    dv := v
+    if find(v, "%") >= 0 {
+        [d2, de2] = dec_keep_dollar(v)
+        if de2 == nil {
+            dv = d2
+        }
+    }
+    return row_cred_refs_d(ns, dv, svars, d)
+}
+
+// DOLLAR_SENT stands in for a literal '$' decoded from %24 so the
+// decoded text can't be mistaken for a $-template — only a '$'
+// written in the draft is a reference. \x7f is inert to every scan
+// here (not a URL structural byte, not a ref char) and re-encodes
+// through queryescape back to %24.
+let DOLLAR_SENT = "\x7f"
+
+// byte_replace swaps every occurrence of old for new in s.
+fn byte_replace(s: str, old: str, new: str) -> str {
+    if len(old) == 0 || find(s, old) < 0 {
+        return s
+    }
+    out := mkslice(byte, 0)
+    i := 0
+    n := len(old)
+    for i < len(s) {
+        if i + n <= len(s) && substr(s, i, i + n) == old {
+            j := 0
+            for j < len(new) {
+                out = push(out, byteat(new, j))
+                j = j + 1
+            }
+            i = i + n
+        } else {
+            out = push(out, byteat(s, i))
+            i = i + 1
+        }
+    }
+    return out as str
+}
+
+// dec_keep_dollar decodes a percent-encoded query value while
+// preserving '$' provenance: %24 becomes the sentinel before decode so
+// an encoded literal dollar stays literal through redaction. Falls
+// back to plain queryunescape when the sentinel could collide — an
+// encoded (%7f) or raw DEL byte already present.
+fn dec_keep_dollar(v: str) -> [str, err] {
+    if find(ascii_lower(v), "%7f") >= 0 || find(v, DOLLAR_SENT) >= 0 {
+        return url.queryunescape(v)
+    }
+    return url.queryunescape(byte_replace(v, "%24", DOLLAR_SENT))
+}
+
+// dollar_out restores sentinel bytes to '$' after redaction so
+// queryescape re-encodes them as %24 — wire-equivalent to the draft's
+// literal dollar, never a template.
+fn dollar_out(s: str) -> str {
+    return byte_replace(s, DOLLAR_SENT, "$")
+}
+
+// TokCur walks a payload's string tokens in source order so each
+// decoded string can be checked against its own source spelling — a
+// '\u0024' in one string must not clear a '$' authored in another.
+// emap records, in emitted-string order, which source token produced
+// each one — a masked subtree emits '***' where the source had no
+// string, so positional pairing alone would drift.
+struct TokCur { toks: []str, i: int, emap: []int }
+
+// next_tok returns the next source spelling, or "" once exhausted.
+fn next_tok(c: ref TokCur) -> str {
+    if c.i >= len(c.toks) {
+        return ""
+    }
+    t := c.toks[c.i]
+    c.i = c.i + 1
+    return t
+}
+
+// json_skip_toks advances the cursor past every string token a
+// subtree would have consumed so sibling positions stay aligned.
+fn json_skip_toks(c: ref TokCur, j: ref json.Json) {
+    if j.kind == 4 {
+        m := j.child
+        for m != nil {
+            next_tok(c)
+            json_skip_toks(c, m)
+            m = m.next
+        }
+        return
+    }
+    if j.kind == 5 {
+        e := j.child
+        for e != nil {
+            json_skip_toks(c, e)
+            e = e.next
+        }
+        return
+    }
+    if j.kind == 3 {
+        next_tok(c)
+    }
+}
+
+// jstr_toks collects the inner spelling of each JSON string token in
+// s — the text between quotes with escapes intact — in source order.
+fn jstr_toks(s: str) -> []str {
+    toks := mkslice(str, 0)
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) != 34 {
+            i = i + 1
+            continue
+        }
+        j := i + 1
+        for j < len(s) {
+            c := byteat(s, j)
+            if c == 92 {
+                j = j + 2
+                continue
+            }
+            if c == 34 {
+                break
+            }
+            j = j + 1
+        }
+        toks = push(toks, substr(s, i + 1, j))
+        i = j + 1
+    }
+    return toks
+}
+
+// jstr_dec decodes one string token spelling — '\u0024' style escape
+// text included — back to its runtime bytes.
+fn jstr_dec(tok: str) -> str {
+    j := json.jparse("\"" + tok + "\"")
+    if j == nil || j.kind != 3 {
+        return ""
+    }
+    return j.s
+}
+
+// fix_tok rewrites a changed string's emitted spelling: planted
+// sentinel pairs emit as '\u0024' escapes while a DEL pair the source
+// genuinely carried stays DEL bytes, and a '$'-token absent from the
+// source spelling becomes '\u0024' — escape-authored dollars stay
+// literal on reopen either way.
+fn fix_tok(etok: str, sdec: str, stok: str) -> str {
+    out := ""
+    i := 0
+    for i < len(etok) {
+        c := byteat(etok, i)
+        if c == 127 {
+            j := i + 1
+            if j < len(etok) && byteat(etok, j) == 123 {
+                for j < len(etok) && byteat(etok, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(etok) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(etok) && cred_name_char(byteat(etok, j)) {
+                    j = j + 1
+                }
+            }
+            if j < len(etok) && byteat(etok, j) == 127 && j > i + 1 {
+                if find(sdec, substr(etok, i, j + 1)) >= 0 {
+                    out = out + substr(etok, i, j + 1)
+                } else {
+                    out = out + "\\u0024" + substr(etok, i + 1, j)
+                }
+                i = j + 1
+                continue
+            }
+            out = out + substr(etok, i, i + 1)
+            i = i + 1
+            continue
+        }
+        if c == 36 && i + 1 < len(etok) {
+            n := byteat(etok, i + 1)
+            if n == 36 {
+                out = out + "$$"
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(etok) && byteat(etok, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(etok) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(etok) {
+                    cc := byteat(etok, j)
+                    if !((cc >= 65 && cc <= 90) || (cc >= 97 && cc <= 122) || (cc >= 48 && cc <= 57) || cc == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(stok, substr(etok, i, j)) < 0 {
+                out = out + "\\u0024" + substr(etok, i + 1, j)
+            } else {
+                out = out + substr(etok, i, j)
+            }
+            i = j
+            continue
+        }
+        out = out + substr(etok, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
+// spell_fix splices each source string spelling back into the emitted
+// document: an unchanged string keeps its exact authored form
+// ('\u0024', '\u007f', every escape verbatim), while a masked string
+// takes fix_tok so planted markers and escaped dollars stay literal.
+// emap pairs each emitted token with its source token index (-1 when
+// a mask inserted a string where the source had none), so a replaced
+// subtree can't drift the pairing. Emitted strings beyond the map
+// pass through untouched.
+fn spell_fix(emitted: str, stoks: []str, emap: []int) -> str {
+    out := ""
+    i := 0
+    ti := 0
+    for i < len(emitted) {
+        if byteat(emitted, i) != 34 {
+            out = out + substr(emitted, i, i + 1)
+            i = i + 1
+            continue
+        }
+        j := i + 1
+        for j < len(emitted) {
+            c := byteat(emitted, j)
+            if c == 92 {
+                j = j + 2
+                continue
+            }
+            if c == 34 {
+                break
+            }
+            j = j + 1
+        }
+        etok := substr(emitted, i + 1, j)
+        if ti >= len(emap) {
+            out = out + substr(emitted, i, j + 1)
+            i = j + 1
+            continue
+        }
+        si := emap[ti]
+        ti = ti + 1
+        if si < 0 || si >= len(stoks) {
+            out = out + substr(emitted, i, j + 1)
+            i = j + 1
+            continue
+        }
+        stok := stoks[si]
+        sdec := jstr_dec(stok)
+        if sdec == jstr_dec(etok) {
+            out = out + "\"" + stok + "\""
+        } else {
+            out = out + "\"" + fix_tok(etok, sdec, stok) + "\""
+        }
+        i = j + 1
+    }
+    return out
+}
+
+// urlish reports whether s carries an absolute or protocol-relative URL
+// — the shapes redact_url can safely parse. Scheme-less authority text
+// (user:pw@host, a@b) is excluded so plain values are never mangled.
+fn urlish(s: str) -> bool {
+    if scheme_marker(s) >= 0 {
+        return true
+    }
+    if len(s) > 1 && byteat(s, 0) == 47 && byteat(s, 1) == 47 {
+        return true
+    }
+    // a scheme-less URL can still carry an absolute URL inside
+    // (h/x?next=http://u:p@y) — accept the "://" shape only when the
+    // value is pure URL text; prose like "alice@x (see https://h/)"
+    // keeps its whitespace and is left alone.
+    if find(s, "://") < 0 {
+        return false
+    }
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) <= 32 {
+            return false
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// redact_url_maybe applies redact_url only to URL-shaped values —
+// variable_scope literals and similar free-ish fields where a plain
+// "user@host" must not be mistaken for authority userinfo.
+fn redact_url_maybe(s: str) -> str {
+    return redact_url_maybe_sv(s, mkslice(model.KV, 0))
+}
+
+fn redact_url_maybe_sv(s: str, svars: []model.KV) -> str {
+    if urlish(s) {
+        return redact_url_sv(s, svars)
+    }
+    return s
+}
+
+// pairtext_ok reports whether s is shaped like query-pair text — every
+// '&'-separated segment either carries no '=' (a flag) or has a
+// tokenish name ([A-Za-z0-9_.${}-]). Prose like "the key= is missing"
+// and JSON like {"a":"token=x"} fail the name check so free-form
+// values are never mangled by the pair-text path.
+// hex_dig reports whether c is an ASCII hex digit — for the '%HH'
+// check inside pair names.
+fn hex_dig(c: int) -> bool {
+    return (c >= 48 && c <= 57) || (c >= 65 && c <= 70) || (c >= 97 && c <= 102)
+}
+
+fn pairtext_ok(s: str) -> bool {
+    i := 0
+    n := len(s)
+    for i < n {
+        j := i
+        for j < n && byteat(s, j) != 38 {
+            j = j + 1
+        }
+        eq := find(substr(s, i, j), "=")
+        if eq > 0 {
+            nm := substr(s, i, i + eq)
+            k := 0
+            for k < len(nm) {
+                c := byteat(nm, k)
+                ok := (c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95 || c == 45 || c == 46 || c == 36 || c == 123 || c == 125
+                if !ok && c == 37 {
+                    // '%' only as a percent-escape — '%61ccess_token'
+                    // decodes to a credential pair name and must stay
+                    // pair-shaped for classification.
+                    ok = k + 2 < len(nm) && hex_dig(byteat(nm, k + 1)) && hex_dig(byteat(nm, k + 2))
+                    if ok {
+                        k = k + 2
+                    }
+                }
+                if !ok {
+                    return false
+                }
+                k = k + 1
+            }
+        }
+        if j >= n {
+            break
+        }
+        i = j + 1
+    }
+    return true
+}
+
+// value_url_kind classifies free-text values for redaction:
+//   0 — not URL-shaped: pair-text or prose keeps its own path
+//   1 — full URL path: urlish, leading '?', or whitespace-free
+//       non-pair text with '/' before the real query start
+//       (scheme-less path/authority like h/x?next=…)
+//   2 — query-tail only: any other text with a real query region —
+//       the prefix gets redact_free_prefix and only the query span
+//       is pair-redacted, so an '@'-bearing kept value is never
+//       eaten as userinfo and prose with embedded secrets still
+//       masks. The '?' position comes from query_region so '?'
+//       inside ${...} reference text or '#' fragment text can
+//       never split the value wrongly.
+fn value_url_kind(s: str, svars: []model.KV, sub: bool) -> int {
+    if urlish(s) {
+        return 1
+    }
+    qr := query_region(s, svars, sub)
+    if qr.qs < 0 {
+        return 0
+    }
+    if qr.qs == 0 {
+        return 1
+    }
+    if find(s, "=") >= 0 && pairtext_ok(s) {
+        return 0
+    }
+    k := 0
+    for k < len(s) {
+        if byteat(s, k) <= 32 {
+            return 2
+        }
+        k = k + 1
+    }
+    j := 0
+    for j < qr.qs {
+        if byteat(s, j) == 47 {
+            return 1
+        }
+        j = j + 1
+    }
+    return 2
+}
+
+// redact_free_prefix redacts credential material in the pre-query
+// span of a kind-2 value. Whitespace marks prose — kept verbatim.
+// Pair-shaped text masks secret-named pairs via the synthetic
+// query trick; a whitespace-free userinfo span strips only when it
+// carries ':' (password shape) — bare 'user@host' is email-plausible
+// and stays, and $-templates survive for reopen-as-draft.
+fn redact_free_prefix(p: str, svars: []model.KV) -> str {
+    return redact_free_prefix_d(p, svars, true, 0)
+}
+
+fn redact_free_prefix_d(p: str, svars: []model.KV, sub: bool, d: int) -> str {
+    if d > 16 {
+        // fail closed: a prefix too deep to classify is masked whole
+        // rather than passed through unredacted.
+        return "***"
+    }
+    if len(p) == 0 {
+        return p
+    }
+    k := 0
+    for k < len(p) {
+        if byteat(p, k) <= 32 {
+            return p
+        }
+        k = k + 1
+    }
+    if find(p, "=") >= 0 && pairtext_ok(p) {
+        out := redact_url_sv_d("?" + p, svars, sub, d + 1)
+        if len(out) > 0 && byteat(out, 0) == 63 {
+            return substr(out, 1, len(out))
+        }
+        return out
+    }
+    sp := url_spans(p, svars, sub)
+    if sp.uend >= 0 {
+        ui := substr(p, sp.ustart, sp.uend)
+        // colon marks password shape; the strip then wants the same
+        // colon-split purity as URL userinfo — mixed literal+template
+        // spans ($U:sekrit@h, user:$P@h) carry a literal secret into
+        // history if the template half wins the keep. Substitution-off
+        // values are all literal, so the pure-template keep inverts.
+        if find(ui, ":") >= 0 && !(sub && ui_pure(ui)) {
+            return substr(p, 0, sp.ustart) + substr(p, sp.uend + sp.utok, len(p))
+        }
+    }
+    return p
+}
+
+// redact_value_sv redacts credential material in a free-text value:
+// URL-shaped text goes through redact_url_sv; '?'-carrying text that
+// is not URL-shaped redacts its prefix via redact_free_prefix and
+// pair-redacts only the query_region span (kind 2), or falls to
+// bare k=v pair text (variable_scope literals, kept row values)
+// which masks secret-named pair values via a synthetic query
+// region. pairtext_ok keeps prose and JSON-shaped content
+// untouched.
+fn redact_value_sv(s: str, svars: []model.KV) -> str {
+    return redact_value_sv_d(s, svars, true, 0)
+}
+
+// redact_value_sv_sub is the substitute_body_variables-aware entry —
+// body payloads that substitute at send keep $-templates; with the
+// option off '$'-text is literal credential material and every
+// template keep-rule inverts (scope resolution is dropped too, so
+// names classify exactly as sent).
+fn redact_value_sv_sub(s: str, svars: []model.KV, sub: bool) -> str {
+    return redact_value_sv_d(s, svars, sub, 0)
+}
+
+fn redact_value_sv_d(s: str, svars: []model.KV, sub: bool, d: int) -> str {
+    if d > 16 {
+        // fail closed: a value too deep to classify is masked whole
+        // rather than passed through unredacted.
+        return "***"
+    }
+    if !sub {
+        // nothing substitutes at send — every byte is literal, so no
+        // name or template resolves through variable_scope.
+        svars = mkslice(model.KV, 0)
+    }
+    kind := value_url_kind(s, svars, sub)
+    if kind == 1 {
+        return redact_url_sv_d(s, svars, sub, d + 1)
+    }
+    qr := query_region(s, svars, sub)
+    if kind == 2 {
+        tail := redact_url_sv_d("?" + substr(s, qr.ps, qr.qe), svars, sub, d + 1)
+        suffix := substr(s, qr.qe, len(s))
+        if qr.fs >= 0 {
+            // query_region stops the query at the fragment opener;
+            // pair-shaped fragment text is credential material too.
+            suffix = substr(s, qr.qe, qr.fs) + redact_value_sv_d(substr(s, qr.fs, len(s)), svars, sub, d + 1)
+        }
+        // ds is the delimiter's start — a literal '?' sits at qs; a
+        // template-supplied opener keeps its reference inside the pair
+        // tail, so the emitted separator span is empty (ps < qs).
+        ds := qr.qs
+        if qr.ps < ds {
+            ds = qr.ps
+        }
+        return redact_free_prefix_d(substr(s, 0, ds), svars, sub, d + 1) + substr(s, ds, qr.ps) + substr(tail, 1, len(tail)) + suffix
+    }
+    if qr.qs < 0 && qr.fs >= 0 {
+        // No query — '#' comes first, so a '?' inside the fragment is
+        // fragment text rather than a query delimiter. Treat the
+        // fragment as free/pair text conservatively; the prefix keeps
+        // the ordinary free-prefix rules (colon-userinfo strips, bare
+        // email-shaped user@host stays).
+        return redact_free_prefix_d(substr(s, 0, qr.fs), svars, sub, d + 1) + frag_value_redact_d(s, qr, svars, sub, d + 1)
+    }
+    if find(s, "=") < 0 || !pairtext_ok(s) {
+        return redact_free_prefix_d(s, svars, sub, d + 1)
+    }
+    out := redact_url_sv_d("?" + s, svars, sub, d + 1)
+    if len(out) > 0 && byteat(out, 0) == 63 {
+        return substr(out, 1, len(out))
+    }
+    return out
+}
+
+// free_cred_refs roots $-refs in credential positions of non-URL text —
+// userinfo-shaped spans ($U:$P@h carries no scheme but is still
+// credential material) and secret-named k=v pairs. Used for
+// variable_scope literals that aren't URL-shaped enough for
+// url_cred_refs.
+fn free_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    return free_cred_refs_d(ns, s, svars, 0)
+}
+
+fn free_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        return ns_refs(ns, s, true)
+    }
+    // userinfo shape only counts in whitespace-free text — prose like
+    // "Contact: $A@b.com" is not an authority.
+    clean := true
+    k := 0
+    for k < len(s) {
+        if byteat(s, k) <= 32 {
+            clean = false
+            break
+        }
+        k = k + 1
+    }
+    if clean {
+        sp := url_spans(s, svars, true)
+        if sp.uend > sp.ustart {
+            ns = ns_refs(ns, substr(s, sp.ustart, sp.uend), true)
+        }
+    }
+    if find(s, "=") >= 0 && pairtext_ok(s) {
+        ns = url_cred_refs_d(ns, "?"+s, svars, d + 1)
+    }
+    return ns
+}
+
+// scope_val_cred_refs roots $-refs in credential positions of a
+// variable_scope literal — URL-shaped or '?'-carrying values through
+// url_cred_refs, userinfo-shaped or k=v pair text through
+// free_cred_refs, fragment pairs through the fragment walk. Runs for
+// every scope entry, not only credential-rooted ones, so a plain
+// CONFIG: token=$TOK can't smuggle TOK's literal past the dependency
+// walk. The coverage mirrors row_cred_refs exactly.
+fn scope_val_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    return row_cred_refs(ns, s, svars)
+}
+
+// row_cred_refs roots $-refs in credential positions of a kept row
+// value — URL-shaped or '?'-carrying values go through url_cred_refs,
+// bare k=v pair text through the synthetic-query trick. Other values
+// carry no reliable credential signal.
+fn row_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    return row_cred_refs_d(ns, s, svars, 0)
+}
+
+fn row_cred_refs_d(ns: NameSets, s: str, svars: []model.KV, d: int) -> NameSets {
+    if d > 16 {
+        return ns_refs(ns, s, true)
+    }
+    if len(s) == 0 {
+        return ns
+    }
+    kind := value_url_kind(s, svars, true)
+    if kind == 1 {
+        return url_cred_refs_d(ns, s, svars, d + 1)
+    }
+    qr := query_region(s, svars, true)
+    if kind == 2 {
+        // pair text starts at qr.ps — for a template-supplied opener
+        // the reference itself belongs to the first pair's name text
+        // ('${Q}' → '?token=' classifies the following literal like a
+        // literal delimiter), so the walk must start where the redact
+        // side starts or refs after it misclassify as flags.
+        ds := qr.qs
+        if qr.ps < ds {
+            ds = qr.ps
+        }
+        ns = free_cred_refs_d(ns, substr(s, 0, ds), svars, d + 1)
+        ns = url_cred_refs_d(ns, "?"+substr(s, qr.ps, qr.qe), svars, d + 1)
+        // pair-shaped fragment text past the query end is credential
+        // material too — the redact side masks it the same way.
+        return frag_cred_refs_d(ns, s, svars, qr, d)
+    }
+    if qr.qs < 0 && qr.fs >= 0 {
+        // '#' opens the fragment without a query — mirror of
+        // redact_value_sv_d's fragment branch: the prefix keeps the
+        // ordinary free rules, the fragment content walks as value
+        // text.
+        ns = free_cred_refs_d(ns, substr(s, 0, qr.fs), svars, d + 1)
+        return frag_cred_refs_d(ns, s, svars, qr, d)
+    }
+    // kind-0 values still carry credential positions free text can
+    // hide — whitespace-free userinfo shapes ($U:$P@h with no scheme)
+    // and secret-named k=v pairs — same coverage the redaction side
+    // applies via redact_free_prefix.
+    return free_cred_refs_d(ns, s, svars, d + 1)
+}
+
+// json_subtree_refs roots every $-ref in string leaves of a JSON
+// subtree. Used when the subtree itself sits in a credential position —
+// object shape does not make nested literal expansion safe.
+fn json_subtree_refs(ns: NameSets, j: ref json.Json) -> NameSets {
+    if j.kind == 3 {
+        return ns_refs(ns, j.s, true)
+    }
+    if j.kind == 4 || j.kind == 5 {
+        c := j.child
+        for c != nil {
+            ns = json_subtree_refs(ns, c)
+            c = c.next
+        }
+    }
+    return ns
+}
+
+// json_cred_refs walks object/array JSON and roots refs whose values
+// sit under secret-named members, recursively. Non-secret subtrees
+// still recurse so input.client_secret shapes are covered, and
+// non-secret string leaves take the row-value walk — a credentialed
+// URL or k=v secret inside "next"/"callback" text is credential
+// material even though the member name is innocent.
+// json_key_dec decodes JSON string escapes in a substituted member
+// name for classification — a scope value can carry '\u0074oken'
+// escapes the sender's JSON parser resolves after substitution.
+// Falls back to the undecoded text when the spelling no longer
+// parses as a string.
+fn json_key_dec(nm: str) -> str {
+    j := json.jparse("\"" + nm + "\"")
+    if j == nil || j.kind != 3 {
+        return nm
+    }
+    return j.s
+}
+
+// json_member_name classifies an object member name as it arrives on
+// the wire: the raw token substitutes first (scope values can carry
+// JSON escapes like '\u0074oken'), then the result decodes so escaped
+// credential names classify. With substitution off the draft key is
+// literal — m.key is already the decoded form, so nothing applies.
+fn json_member_name(key: str, ktok: str, svars: []model.KV, sub: bool) -> str {
+    if !sub || !has_var_ref(key) || len(svars) == 0 {
+        return key
+    }
+    return json_key_dec(subst_once(raw_ref_sentinel(key, ktok), svars))
+}
+
+fn json_tree_cred_refs(ns: NameSets, j: ref json.Json, svars: []model.KV, cur: ref TokCur) -> NameSets {
+    if j.kind == 4 {
+        m := j.child
+        for m != nil {
+            ktok := next_tok(cur)
+            nm := json_member_name(m.key, ktok, svars, true)
+            if secret_var_name(nm) {
+                ns = json_subtree_refs(ns, m)
+                json_skip_toks(cur, m)
+            } else {
+                ns = json_tree_cred_refs(ns, m, svars, cur)
+            }
+            m = m.next
+        }
+        return ns
+    }
+    if j.kind == 5 {
+        e := j.child
+        for e != nil {
+            ns = json_tree_cred_refs(ns, e, svars, cur)
+            e = e.next
+        }
+        return ns
+    }
+    if j.kind == 3 {
+        return row_cred_refs(ns, raw_ref_sentinel(j.s, next_tok(cur)), svars)
+    }
+    return ns
+}
+
+fn json_cred_refs(ns: NameSets, s: str, svars: []model.KV) -> NameSets {
+    j := json.jparse(s)
+    if j == nil || (j.kind != 4 && j.kind != 5) {
+        return ns
+    }
+    cur := new(TokCur)
+    cur.toks = jstr_toks(s)
+    return json_tree_cred_refs(ns, j, svars, cur)
+}
+
+// raw_has_ref_tokens verifies the raw payload spelling carries every
+// $-reference the decoded string shows — a '\u0024' escape decodes to
+// '$' but the sender never substitutes it, so template keeps are
+// decided from the source spelling, not the decoded value.
+fn raw_has_ref_tokens(raw: str, s: str) -> bool {
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == 36 && i + 1 < len(s) {
+            n := byteat(s, i + 1)
+            if n == 36 {
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(s) && byteat(s, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(s) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(s) {
+                    c := byteat(s, j)
+                    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(raw, substr(s, i, j)) < 0 {
+                return false
+            }
+            i = j
+            continue
+        }
+        i = i + 1
+    }
+    return true
+}
+
+// raw_ref_sentinel rewrites each $-reference token in s whose literal
+// spelling raw — this string's own source token — does not carry into
+// paired-DEL form: a '\u0024' escape decodes to '$' the sender never
+// substitutes, so an unbacked token is literal text for
+// classification, not a keepable reference. The DEL pair marks the
+// placeholder as inserted; spell_fix on the emitted document text
+// spells each planted pair '\u0024' — the reopened draft keeps the
+// literal spelling instead of a substitutable '$'.
+fn raw_ref_sentinel(s: str, raw: str) -> str {
+    if find(s, "$") < 0 {
+        return s
+    }
+    out := ""
+    i := 0
+    for i < len(s) {
+        if byteat(s, i) == 36 && i + 1 < len(s) {
+            n := byteat(s, i + 1)
+            if n == 36 {
+                out = out + substr(s, i, i + 2)
+                i = i + 2
+                continue
+            }
+            j := i + 1
+            if n == 123 {
+                for j < len(s) && byteat(s, j) != 125 {
+                    j = j + 1
+                }
+                if j < len(s) {
+                    j = j + 1
+                }
+            } else {
+                for j < len(s) {
+                    c := byteat(s, j)
+                    if !((c >= 65 && c <= 90) || (c >= 97 && c <= 122) || (c >= 48 && c <= 57) || c == 95) {
+                        break
+                    }
+                    j = j + 1
+                }
+            }
+            if j > i + 1 && find(raw, substr(s, i, j)) < 0 {
+                out = out + DOLLAR_SENT + substr(s, i + 1, j) + DOLLAR_SENT
+            } else {
+                out = out + substr(s, i, j)
+            }
+            i = j
+            continue
+        }
+        out = out + substr(s, i, i + 1)
+        i = i + 1
+    }
+    return out
+}
+
+// redact_json_tree deep-copies a parsed JSON value, masking object
+// members whose names classify as credential-bearing. Pure $-template
+// string values survive only when the payload substitutes at send
+// (sub) — with substitution off '$'-text is literal credential
+// material and masks like any literal — and only when the string's
+// own source spelling carries the reference (raw_has_ref_tokens on
+// the cursor's token), since escapes like '\u0024' decode to '$' the
+// sender never substitutes. Arrays and non-secret object subtrees
+// recurse so nested input.client_secret shapes are covered, and
+// non-secret string leaves take free-value redaction — a credentialed
+// URL or k=v secret inside "next"/"callback" text masks even though
+// the member name is innocent.
+fn redact_json_tree(j: ref json.Json, svars: []model.KV, cur: ref TokCur, sub: bool) -> own json.Json {
+    if j.kind == 4 {
+        out := json.jobj()
+        m := j.child
+        for m != nil {
+            ktok := next_tok(cur)
+            cur.emap = push(cur.emap, cur.i - 1)
+            nm := json_member_name(m.key, ktok, svars, sub)
+            let val: own json.Json = nil
+            if secret_var_name(nm) {
+                if m.kind == 3 {
+                    vtok := next_tok(cur)
+                    cur.emap = push(cur.emap, cur.i - 1)
+                    if sub && all_var_refs(m.s) && raw_has_ref_tokens(vtok, m.s) {
+                        val = json.jstr(m.s)
+                    } else {
+                        val = json.jstr("***")
+                    }
+                } else {
+                    cur.emap = push(cur.emap, -1)
+                    json_skip_toks(cur, m)
+                    val = json.jstr("***")
+                }
+            } else {
+                val = redact_json_tree(m, svars, cur, sub)
+            }
+            json.jadd(out, m.key, val)
+            m = m.next
+        }
+        return out
+    }
+    if j.kind == 5 {
+        out2 := json.jarr()
+        e := j.child
+        for e != nil {
+            json.jadd(out2, "", redact_json_tree(e, svars, cur, sub))
+            e = e.next
+        }
+        return out2
+    }
+    if j.kind == 3 {
+        // sentinel pairs stay in the emitted string — spell_fix on
+        // the document text spells planted markers '\u0024' so a
+        // resend of the reopened draft never substitutes an unbacked
+        // token.
+        vtok := next_tok(cur)
+        cur.emap = push(cur.emap, cur.i - 1)
+        return json.jstr(redact_value_sv_sub(raw_ref_sentinel(j.s, vtok), svars, sub))
+    }
+    return json.jclone(j)
+}
+
+// redact_json_value masks credential-named members in JSON object/array
+// text. Parse failures and scalar JSON pass through unchanged — the
+// redactor is conservative, never a rewrite of free-form content.
+// sub carries the payload's substitute_body_variables semantics:
+// these bodies substitute at send under the same option, so template
+// keeps and member-name resolution follow it.
+fn redact_json_value(s: str, svars: []model.KV, sub: bool) -> str {
+    j := json.jparse(s)
+    if j == nil || (j.kind != 4 && j.kind != 5) {
+        // not a JSON payload — the free-text classifier still masks
+        // credentialed URLs and k=v secrets in the body.
+        return redact_value_sv_sub(s, svars, sub)
+    }
+    cur := new(TokCur)
+    cur.toks = jstr_toks(s)
+    cur.emap = mkslice(int, 0)
+    r := redact_json_tree(j, svars, cur, sub)
+    return spell_fix(json.tojson(r), cur.toks, cur.emap)
+}
+
+// redact_url strips userinfo and masks literal values of secret-named
+// query params (api_key, access_token, ...), recursing into query
+// values that are themselves URLs (?next=https://u:p@h/). $-templates
+// survive so reopen-as-draft still resolves; fragments pass through
+// untouched.
+fn redact_url(u: str) -> str {
+    return redact_url_sv(u, mkslice(model.KV, 0))
+}
+
+fn redact_url_sv(u: str, svars: []model.KV) -> str {
+    return redact_url_sv_d(u, svars, true, 0)
+}
+
+fn redact_url_sv_d(u: str, svars: []model.KV, sub: bool, d: int) -> str {
+    if d > 16 {
+        // fail closed: a URL too deep to classify is masked whole
+        // rather than passed through unredacted.
+        return "***"
+    }
+    if !sub {
+        // substitution off — every byte is literal; no name or
+        // template resolves through variable_scope.
+        svars = mkslice(model.KV, 0)
+    }
+    u = strip_url_userinfo(u, svars, sub)
+    qr := query_region(u, svars, sub)
+    if qr.qs < 0 {
+        // No query — the fragment still carries credential pair text
+        // for implicit-flow callback URLs (#access_token=…). fs is the
+        // first byte after the fragment opener, whether that opener is
+        // literal '#' or a template resolving to one.
+        if qr.fs >= 0 {
+            return substr(u, 0, qr.fs) + frag_value_redact_d(u, qr, svars, sub, d + 1)
+        }
+        return u
+    }
+    end := qr.qe
+    scan_end := end
+    if qr.fo >= 0 && qr.fo < scan_end {
+        // the fragment opener is a reference inside the query region —
+        // pair text stops before it or a masked pair would swallow the
+        // opener (?token=sek${F} → "***" losing the '#' reference).
+        scan_end = qr.fo
+    }
+    // ps is the first pair-text byte — after a literal '?', or the
+    // reference that supplied it ('${Q}' → '?token=' lets the resolved
+    // tail classify the following literal pair through the ordinary
+    // name slice).
+    out := substr(u, 0, qr.ps)
+    i := qr.ps
+    first := true
+    prev_pend := scan_end
+    pn := ""
+    pe := false
+    // psec/ppre/ppd carry the previous iteration's state for the
+    // separator emit: psec marks a credential wire value, and when the
+    // separator template's expansion carried pre-'&' bytes those bytes
+    // were part of it — the variable drops, so only the expansion's
+    // safe tail ('&name=' shape) can emit in place of the reference.
+    // ppv holds the dropped separator's pending value bytes — they
+    // open the pending pair's wire value on the next iteration.
+    psec := false
+    ppre := ""
+    ppd := PairPend{name: "", eq: false, pre: "", tail: "", pval: ""}
+    ppv := ""
+    ptcred := false
+    for i < scan_end {
+        sc := query_pair_scan(u, i, scan_end, svars, sub)
+        j := sc.pend
+        // this pair's trailing separator is read up front: its
+        // expansion's pre-'&' bytes join this value on the wire, so
+        // classification and the emit decision must see the join.
+        pd := sep_pending(substr(u, sc.pend, sc.next), svars)
+        mask := false
+        nsec := false
+        pend_cred := false
+        vstart := j
+        if pe {
+            // the pair's name and '=' live inside the separator —
+            // the literal text is all value continuation, even when
+            // the pending name is empty ('&=tok' + 'en=sample' joins
+            // to '=token=sample', its value pair-shaped). pn is
+            // already resolved text: '$$'-collapsed '$' bytes inside
+            // it are literals, never re-substituted. The wire value
+            // also begins with the separator expansion's own pending
+            // bytes — 'tok' + literal 'en=sample' is 'token=sample',
+            // credential even when the pending name is not.
+            nsec = secret_var_name_dec(pn)
+            pend_cred = !nsec && value_holds_cred(ppv + subst_once(substr(u, i, j), svars) + pd.pre, svars, d)
+            mask = (nsec || pend_cred) && !(sub && all_var_refs(substr(u, i, j)))
+            vstart = i
+        } else if len(pn) > 0 {
+            // the literal head extends the template-supplied name —
+            // classify the joined name. Any assignment found counts,
+            // including a pair-start reference ('${E}' → '=part-'):
+            // 'assignment here' vs 'no assignment' separates a masked
+            // value from a flag continuation.
+            if sc.ne >= 0 {
+                nsec = pend_name_secret(u, i, sc, pn, svars)
+                mask = nsec && !(sub && all_var_refs(substr(u, sc.vs, j)))
+                vstart = sc.vs
+            }
+        } else if sc.ne > i {
+            nsec = scan_pair_secret(u, i, sc, svars)
+            mask = nsec && !(sub && all_var_refs(substr(u, sc.vs, j)))
+            vstart = sc.vs
+        } else if sc.ne == i && sc.vs >= i {
+            vstart = sc.vs
+        }
+        if !first {
+            // the separator is whatever sits between the pairs — '&'
+            // or a template resolving to '&'s, preserved verbatim;
+            // when its variable dropped, the resolved tail it
+            // supplied emits in its place.
+            if (psec && len(ppre) > 0) || ptcred || pend_cred {
+                // pre-'&' bytes that joined an ordinary value emit
+                // verbatim (escaped — they are resolved text); only a
+                // credential join drops them. pend_cred means the
+                // pending join is credential too — the separator's
+                // pending bytes are part of it, so the reference is
+                // replaced by its sanitized tail rather than copied.
+                if !psec {
+                    out = brace_join(out, lit_dollar_esc(ppre))
+                }
+                // the pending pair's joined value decides whether its
+                // expansion bytes emit: 'tok' + 'en=sample' drops so
+                // the literal masks alone.
+                dpv := 0
+                if pe && pend_cred {
+                    dpv = 1
+                }
+                out = out + sep_tail_safe(ppd, svars, d, dpv)
+            } else if len(pn) > 0 && nsec {
+                // the separator supplied name material for a masked
+                // pair ('&name=' or the name head a literal continues)
+                // — its definition drops, so emit the resolved pair
+                // structure or reopening keeps a dangling reference.
+                if !psec {
+                    out = brace_join(out, lit_dollar_esc(ppre))
+                }
+                out = out + "&" + lit_dollar_esc(pn)
+                if pe {
+                    out = out + "="
+                }
+            } else {
+                out = out + substr(u, prev_pend, i)
+            }
+        }
+        first = false
+        prev_pend = j
+        if pe {
+            if mask {
+                out = out + "***"
+            } else {
+                v := substr(u, i, j)
+                if len(pd.pre) > 0 && value_holds_cred(ppv + subst_once(v, svars) + pd.pre, svars, d) {
+                    // the separator's pre-'&' bytes complete a
+                    // credential value — emit the joined redacted
+                    // form since its definition drops. The pending
+                    // pair's wire value opens with the dropped
+                    // expansion's own bytes (ppv).
+                    out = out + lit_dollar_esc(redact_nested_value_sv(ppv + subst_once(v, svars) + pd.pre, svars, false, d + 1))
+                } else if urlish(v) {
+                    out = out + redact_url_sv_d(v, svars, sub, d + 1)
+                } else {
+                    out = out + redact_nested_value_sv(v, svars, sub, d + 1)
+                }
+            }
+        } else if len(pn) > 0 && sc.ne < 0 {
+            // flag continuation — no assignment anywhere, so the
+            // literal text only extends the template's pair name;
+            // nothing to mask.
+            out = out + substr(u, i, j)
+        } else if mask {
+            if len(sc.rn) > 0 {
+                // the name and '=' lived inside the definition the
+                // mask drops — emit the resolved pair structure so
+                // reopening keeps a usable 'name=***' pair. sc.rn is
+                // resolved text: '$' escapes back to '$$' so a
+                // resend never re-substitutes a literal dollar.
+                out = out + lit_dollar_esc(sc.rn) + "=***"
+            } else {
+                out = out + substr(u, i, sc.vs)
+                if sc.veq {
+                    // the masked reference supplied '=' and more —
+                    // emit a safe '=' so the pair keeps its k=v shape
+                    // (?token=***, not the flag ?token***).
+                    out = out + "="
+                }
+                out = out + "***"
+            }
+        } else if sc.ne == i && sc.vs >= i {
+            // empty pair name — a leading '=' (literal or
+            // template-resolved), or a pair-start reference supplying
+            // '=v' — the value is itself pair-shaped text; redact
+            // credential positions inside it. When the reference
+            // supplied '=' and the substituted value holds credential
+            // pair text, the saved URL emits the sanitized pair
+            // structure — the definition drops, so the raw template
+            // would dangle without a 'name=***' slot.
+            if sc.vs == i && sub && value_holds_cred(subst_once(substr(u, i, j), svars), svars, d) {
+                out = out + lit_dollar_esc(redact_nested_value_sv(subst_once(substr(u, i, j), svars), svars, false, d + 1))
+            } else {
+                out = out + substr(u, i, sc.vs) + redact_nested_value_sv(substr(u, sc.vs, j), svars, sub, d + 1)
+            }
+        } else if sc.ne > i {
+            // the joined-value check runs before the URL-shaped
+            // branch — a URL value whose separator prefix completes a
+            // credential pair ('...?to' + 'ken%3Dfixture') emits the
+            // joined redacted form rather than the raw slice while the
+            // separator emitter drops the prefix bytes entirely.
+            v := substr(u, sc.vs, j)
+            jv := subst_once(v, svars) + pd.pre
+            if value_holds_cred(jv, svars, d) && (len(pd.pre) > 0 || (find(jv, "=") >= 0 && pairtext_ok(jv))) {
+                // joined credential material — a reference inside the
+                // value completing a secret pair ('tok${A}' →
+                // 'token=sample') or the separator's pre-'&' bytes —
+                // the contributing definitions drop, so emit the
+                // joined redacted form. Userinfo-shaped joins inside
+                // the value alone keep the raw template (the scheme-
+                // less userinfo residual).
+                out = out + substr(u, i, sc.vs) + lit_dollar_esc(redact_nested_value_sv(jv, svars, false, d + 1))
+            } else if urlish(v) {
+                out = out + substr(u, i, sc.vs) + redact_url_sv_d(v, svars, sub, d + 1)
+            } else {
+                // not URL-shaped itself, but it can still carry a
+                // '?'-tail, secret-named pairs (?next=a@b.com?token=…),
+                // or percent-encoded nested text (?next=a%3Ftoken%3Dsek)
+                // — the decode-aware nested path covers them all.
+                out = out + substr(u, i, sc.vs) + redact_nested_value_sv(v, svars, sub, d + 1)
+            }
+        } else {
+            out = out + substr(u, i, j)
+        }
+        // the next separator's emit decision classifies this pair's
+        // wire value — a pending pair's value opens with the dropped
+        // expansion's own pending bytes (ppv) before the literal.
+        jv := subst_once(substr(u, vstart, j), svars)
+        if pe {
+            jv = ppv + jv
+        }
+        psec = nsec || value_holds_cred(jv + pd.pre, svars, d)
+        ppre = pd.pre
+        ppd = pd
+        ptcred = sep_tail_cred(pd, svars, d)
+        pn = pd.name
+        pe = pd.eq
+        ppv = pd.pval
+        i = sc.next
+    }
+    tail_lo := prev_pend
+    if tail_lo < qr.ps {
+        tail_lo = qr.ps
+    }
+    tend := len(u)
+    if qr.fs >= 0 {
+        tend = qr.fs
+    }
+    tail_txt := ""
+    if i > tail_lo && ((psec && len(ppre) > 0) || ptcred) {
+        // a dropped separator at the end of the query gets the same
+        // emit decision as between pairs — its expansion's sanitized
+        // tail replaces the reference instead of copying it raw.
+        if !psec {
+            tail_txt = lit_dollar_esc(ppre)
+        }
+        tvm := 0
+        if len(pn) > 0 && pe && secret_var_name_dec(pn) && len(ppv) > 0 {
+            // trailing pending pair — the whole secret value lives in
+            // the dropped definition ('&token=sample' → '&token=***').
+            tvm = 2
+        }
+        tail_txt = tail_txt + sep_tail_safe(ppd, svars, d, tvm) + substr(u, i, tend)
+    } else if i > tail_lo && len(pn) > 0 && pe && secret_var_name_dec(pn) {
+        if !psec {
+            tail_txt = lit_dollar_esc(ppre)
+        }
+        tail_txt = tail_txt + "&" + lit_dollar_esc(pn) + "=" + substr(u, i, tend)
+    } else {
+        tail_txt = substr(u, tail_lo, tend)
+    }
+    if qr.fs >= 0 {
+        // everything between the last pair's end and the fragment's
+        // first content byte is separator plus opener text — literal
+        // '#' or the reference resolving to it, preserved verbatim;
+        // fragment pair text redacts like query text.
+        return brace_join(out, tail_txt) + frag_value_redact_d(u, qr, svars, sub, d + 1)
+    }
+    return brace_join(out, tail_txt)
+}
+
+// redact_nested_value_sv redacts a query-pair value that may be
+// percent-encoded pair/URL text: decode once, apply the normal
+// free-value classifier, then re-encode so the stored template stays
+// wire-equivalent — the same normalization the nested-URL path
+// always applied, now covering non-absolute decoded shapes too.
+// When the decoded form sanitizes to itself the raw spelling decides:
+// a credential pair the decoded shape hid (a sibling's 'note+name'
+// bytes fail pairtext_ok, 'token=fixture%26note%2Bname=x') still
+// masks through the raw classifier. An ordinary value keeps the
+// author's own spelling — re-encoding '%3d' as '%3D' (or '=' as
+// '%3D') is normalization that reads as a change while redacting
+// nothing — unless the kept text carries dollar material, which
+// still emits the '%24' convention so it never becomes a template.
+fn redact_nested_value_sv(v: str, svars: []model.KV, sub: bool, d: int) -> str {
+    if find(v, "%") >= 0 {
+        [dv, de] = dec_keep_dollar(v)
+        if de == nil && dv != v {
+            r := redact_value_sv_d(dv, svars, sub, d)
+            if r != dv {
+                return url.queryescape(dollar_out(r))
+            }
+            rv := redact_value_sv_d(v, svars, sub, d)
+            if rv != v {
+                return rv
+            }
+            if find(dv, "$") >= 0 || find(dv, DOLLAR_SENT) >= 0 {
+                return url.queryescape(dollar_out(dv))
+            }
+            return v
+        }
+    }
+    return redact_value_sv_d(v, svars, sub, d)
+}
+
 // secret_cred_vars returns the variable names reachable from auth
 // credential fields — directly, and transitively through
 // variable_scope.templates ($A whose value is $B exposes B's literal at
 // send time). Redacted snapshots drop the matching
 // variable_scope.variables entries so a `$SECRET` chain cannot smuggle
 // literal credentials into history.
-fn secret_cred_vars(r: ref PRequest) -> []str {
-    names := mkslice(str, 0)
-    if r.auth == nil || len(r.auth.type) == 0 {
-        return names
+fn secret_cred_vars(r: ref PRequest, esvars: []model.KV) -> []str {
+    ns := NameSets{names: mkslice(str, 0), full: mkslice(str, 0)}
+    // esvars is the effective send-time layer set — empty falls back
+    // to file-local variable_scope for standalone serialization,
+    // ordered-resolved like scoped_env's capture.
+    svars := esvars
+    if len(svars) == 0 && r.variable_scope != nil {
+        svars = scope_prepared(r.variable_scope.variables)
     }
-    if r.auth.basic != nil {
-        names = collect_var_names(names, r.auth.basic.password)
+    if r.auth != nil {
+        if r.auth.basic != nil {
+            ns = ns_refs(ns, r.auth.basic.password, true)
+        }
+        if r.auth.digest != nil {
+            ns = ns_refs(ns, r.auth.digest.password, true)
+        }
+        if r.auth.bearer_token != nil {
+            ns = ns_refs(ns, r.auth.bearer_token.token, true)
+        }
+        if r.auth.oauth2 != nil {
+            ns = ns_refs(ns, r.auth.oauth2.client_secret, true)
+            // endpoint URLs carry userinfo/query secrets too — their
+            // $-refs root the same dependency walk as r.url's.
+            if len(r.auth.oauth2.authorization_url) > 0 {
+                ns = url_cred_refs(ns, r.auth.oauth2.authorization_url, svars)
+            }
+            if len(r.auth.oauth2.token_url) > 0 {
+                ns = url_cred_refs(ns, r.auth.oauth2.token_url, svars)
+            }
+            if len(r.auth.oauth2.redirect_uri) > 0 {
+                ns = url_cred_refs(ns, r.auth.oauth2.redirect_uri, svars)
+            }
+        }
     }
-    if r.auth.digest != nil {
-        names = collect_var_names(names, r.auth.digest.password)
+    // credential surfaces outside the auth block root the same
+    // dependency walk: credential header rows, URL/proxy userinfo and
+    // secret-named query params, secret-named params rows, secret-named
+    // body rows, and secret-named variable templates. Header/param
+    // names and (when substitute_body_variables is on) form_data names
+    // substitute at send time, so they resolve through variable_scope
+    // before classification — $HN defined as Authorization is a
+    // credential header. path_params and multipart names never
+    // substitute (fill_seg/plan match them literally), and form_data
+    // names stay literal when the option is off.
+    i := 0
+    for i < len(r.headers) {
+        h := r.headers[i]
+        i = i + 1
+        if cred_header(scope_resolve_sv(h.name, svars)) {
+            ns = ns_refs(ns, h.value, true)
+        } else {
+            // non-credential names can still carry credentialed URLs
+            // or k=v secrets in the value — root their $-refs too.
+            ns = row_cred_refs(ns, h.value, svars)
+        }
     }
-    if r.auth.bearer_token != nil {
-        names = collect_var_names(names, r.auth.bearer_token.token)
+    if len(r.url) > 0 {
+        ns = url_cred_refs(ns, r.url, svars)
     }
-    if r.auth.oauth2 != nil {
-        names = collect_var_names(names, r.auth.oauth2.client_secret)
+    if r.options != nil && len(r.options.proxy_url) > 0 {
+        ns = url_cred_refs(ns, px_trim(r.options.proxy_url), svars)
+    }
+    i = 0
+    for i < len(r.params) {
+        kv := r.params[i]
+        i = i + 1
+        if secret_var_name(scope_resolve_sv(kv.name, svars)) {
+            ns = ns_refs(ns, kv.value, true)
+        } else {
+            ns = row_cred_refs(ns, kv.value, svars)
+        }
+    }
+    i = 0
+    for i < len(r.path_params) {
+        pp := r.path_params[i]
+        i = i + 1
+        if secret_var_name(pp.name) {
+            ns = ns_refs(ns, pp.value, true)
+        } else {
+            ns = row_cred_refs(ns, pp.value, svars)
+        }
+    }
+    if r.body != nil {
+        i = 0
+        for i < len(r.body.form_data) {
+            kv := r.body.form_data[i]
+            i = i + 1
+            fnm := kv.name
+            sub_on := subbody_on(r)
+            if sub_on {
+                fnm = scope_resolve_sv(kv.name, svars)
+            }
+            // with body substitution off the value is literal text —
+            // '$'-shaped content names no variable, so it roots no
+            // dependency (and the encoder keeps the row verbatim).
+            if secret_var_name(fnm) && sub_on {
+                ns = ns_refs(ns, kv.value, true)
+            } else if sub_on {
+                ns = row_cred_refs(ns, kv.value, svars)
+            }
+        }
+        i = 0
+        for i < len(r.body.multipart) {
+            mp := r.body.multipart[i]
+            i = i + 1
+            if secret_var_name(mp.name) && subbody_on(r) {
+                ns = ns_refs(ns, mp.value, true)
+                ns = ns_refs(ns, mp.file, true)
+            } else if subbody_on(r) {
+                ns = row_cred_refs(ns, mp.value, svars)
+                ns = row_cred_refs(ns, mp.file, svars)
+            }
+        }
+        if subbody_on(r) {
+            ns = row_cred_refs(ns, r.body.content, svars)
+            ns = json_cred_refs(ns, r.body.content, svars)
+        }
+    }
+    // graphql variables, grpc message and websocket message substitute
+    // at send only when substitute_body_variables is on — with it off
+    // their '$'-text is literal and roots nothing (the encoder still
+    // masks credential positions and literal secret pairs in place).
+    if subbody_on(r) {
+        if r.graphql != nil && len(r.graphql.variables) > 0 {
+            ns = json_cred_refs(ns, r.graphql.variables, svars)
+        }
+        if r.grpc != nil && len(r.grpc.message) > 0 {
+            ns = row_cred_refs(ns, r.grpc.message, svars)
+            ns = json_cred_refs(ns, r.grpc.message, svars)
+        }
+        if r.websocket != nil && len(r.websocket.message) > 0 {
+            ns = row_cred_refs(ns, r.websocket.message, svars)
+            ns = json_cred_refs(ns, r.websocket.message, svars)
+        }
+    }
+    if r.variable_scope != nil {
+        i = 0
+        for i < len(r.variable_scope.variables) {
+            kv2 := r.variable_scope.variables[i]
+            i = i + 1
+            if secret_var_name(kv2.name) {
+                ns = ns_refs(ns, kv2.value, true)
+            }
+            ns = scope_val_cred_refs(ns, kv2.value, svars)
+        }
     }
     if r.variable_scope == nil {
-        return names
+        return ns.names
     }
     // fixpoint: a variable's template may reference a name defined later
     // in the ordered list, so rescan until no new names appear.
+    // Credential-rooted variables (full) expand every $-ref — the whole
+    // value is suspect (password: $A makes A's entire expansion
+    // credential material). Position-rooted variables expand only
+    // credential positions of URL-shaped values; other values keep
+    // their refs position-rooted.
     for true {
-        before := len(names)
+        before := len(ns.names)
         i := 0
         for i < len(r.variable_scope.variables) {
             kv2 := r.variable_scope.variables[i]
-            if name_listed(names, kv2.name) {
-                names = collect_var_names(names, kv2.value)
-            }
             i = i + 1
+            if !name_listed(ns.names, kv2.name) {
+                continue
+            }
+            if name_listed(ns.full, kv2.name) {
+                ns = ns_refs(ns, kv2.value, true)
+                if urlish(kv2.value) {
+                    ns = url_cred_refs(ns, kv2.value, svars)
+                }
+            } else if urlish(kv2.value) {
+                ns = url_cred_refs(ns, kv2.value, svars)
+            } else {
+                // non-URL values root only credential positions
+                // (userinfo-shaped spans, secret k=v pairs) — rooting
+                // every ref dropped innocent templates like $VERSION.
+                ns = free_cred_refs(ns, kv2.value, svars)
+            }
         }
-        if len(names) == before {
+        if len(ns.names) == before {
             break
         }
     }
-    return names
-}
-
-fn collect_var_names(names: []str, s: str) -> []str {
-    if len(s) == 0 {
-        return names
-    }
-    refs := cred_ref_names(s)
-    i := 0
-    for i < len(refs) {
-        if !name_listed(names, refs[i]) {
-            names = push(names, refs[i])
-        }
-        i = i + 1
-    }
-    return names
+    return ns.names
 }
 
 fn name_listed(names: []str, n: str) -> bool {
@@ -1304,9 +4112,21 @@ fn name_listed(names: []str, n: str) -> bool {
 // omitempty throughout (only non-defaults written). redact omits auth
 // credential fields for history snapshots.
 fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
+    return encode_mode_sv(r, redact, mkslice(model.KV, 0))
+}
+
+// encode_mode_sv is encode_mode against an explicit var set — the
+// history path passes the send-time layer set so secret-named refs
+// defined outside variable_scope (${QN} in session vars) still
+// resolve to their sent names; empty falls back to file-local scope.
+fn encode_mode_sv(r: ref PRequest, redact: bool, esvars: []model.KV) -> [own yaml.YNode, err] {
     ve0 := capture.validate(r.captures)
     if ve0 != nil {
         return nil, ve0
+    }
+    svars := esvars
+    if len(svars) == 0 && r.variable_scope != nil {
+        svars = scope_prepared(r.variable_scope.variables)
     }
     root := new(yaml.YNode)
     root.kind = 1
@@ -1323,13 +4143,51 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         yput_str(root, "method", r.method)
     }
     if len(r.url) > 0 {
-        yput_str(root, "url", r.url)
+        u := r.url
+        if redact {
+            u = redact_url_sv(u, svars)
+        }
+        yput_str(root, "url", u)
     }
     if len(r.headers) > 0 {
-        yput(root, "headers", ykv_list(r.headers))
+        if redact {
+            kept := mkslice(model.KV, 0)
+            i := 0
+            for i < len(r.headers) {
+                h := r.headers[i]
+                i = i + 1
+                if cred_header(scope_resolve_sv(h.name, svars)) && !all_var_refs(h.value) {
+                    continue
+                }
+                h.value = redact_value_sv(h.value, svars)
+                kept = push(kept, h)
+            }
+            if len(kept) > 0 {
+                yput(root, "headers", ykv_list(kept))
+            }
+        } else {
+            yput(root, "headers", ykv_list(r.headers))
+        }
     }
     if len(r.params) > 0 {
-        yput(root, "params", ykv_list(r.params))
+        if redact {
+            kept := mkslice(model.KV, 0)
+            i := 0
+            for i < len(r.params) {
+                kv := r.params[i]
+                i = i + 1
+                if secret_var_name(scope_resolve_sv(kv.name, svars)) && !all_var_refs(kv.value) {
+                    continue
+                }
+                kv.value = redact_value_sv(kv.value, svars)
+                kept = push(kept, kv)
+            }
+            if len(kept) > 0 {
+                yput(root, "params", ykv_list(kept))
+            }
+        } else {
+            yput(root, "params", ykv_list(r.params))
+        }
     }
     if len(r.path_params) > 0 {
         pp := new(yaml.YNode)
@@ -1338,10 +4196,17 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         for i < len(r.path_params) {
             row := r.path_params[i]
             i = i + 1
+            if redact && secret_var_name(row.name) && !all_var_refs(row.value) {
+                continue
+            }
             it := new(yaml.YNode)
             it.kind = 1
             yput_str(it, "name", row.name)
-            yput_str(it, "value", row.value)
+            pv := row.value
+            if redact {
+                pv = redact_value_sv(pv, svars)
+            }
+            yput_str(it, "value", pv)
             pp.items = push(pp.items, it)
         }
         yput(root, "path_params", pp)
@@ -1351,13 +4216,69 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         bm := new(yaml.YNode)
         bm.kind = 1
         if b.has_content {
-            yput_str(bm, "content", b.content)
+            cv := b.content
+            if redact {
+                // JSON first: a parseable payload redacts per-member
+                // so free-text rules never mangle its structure;
+                // non-JSON content falls through inside.
+                cv = redact_json_value(cv, svars, subbody_on(r))
+            }
+            yput_str(bm, "content", cv)
         }
         if b.has_form_data {
-            yput(bm, "form_data", ykv_list(b.form_data))
+            if redact {
+                kept := mkslice(model.KV, 0)
+                i := 0
+                for i < len(b.form_data) {
+                    kv := b.form_data[i]
+                    i = i + 1
+                    fnm := kv.name
+                    sub_on := subbody_on(r)
+                    if sub_on {
+                        fnm = scope_resolve_sv(kv.name, svars)
+                    }
+                    // substitution off → the value is literal text, so
+                    // '$'-shaped content is credential material, not a
+                    // template — drop the row like any literal secret.
+                    if secret_var_name(fnm) && !(sub_on && all_var_refs(kv.value)) {
+                        continue
+                    }
+                    kv.value = redact_value_sv_sub(kv.value, svars, sub_on)
+                    kept = push(kept, kv)
+                }
+                // keep the kind key even when every row was a dropped
+                // credential — an empty list still decodes to
+                // has_form_data so the editor restores on reopen.
+                yput(bm, "form_data", ykv_list(kept))
+            } else {
+                yput(bm, "form_data", ykv_list(b.form_data))
+            }
         }
         if b.has_multipart {
-            yput(bm, "multipart", ypart_list(b.multipart))
+            if redact {
+                kept := mkslice(model.Part, 0)
+                i := 0
+                for i < len(b.multipart) {
+                    mp := b.multipart[i]
+                    i = i + 1
+                    if secret_var_name(mp.name) && !(subbody_on(r) && template_or_empty(mp.value) && template_or_empty(mp.file)) {
+                        continue
+                    }
+                    mp.value = redact_value_sv_sub(mp.value, svars, subbody_on(r))
+                    mp.file = redact_value_sv_sub(mp.file, svars, subbody_on(r))
+                    // filename and content_type never substitute at
+                    // send time — '$'-text inside them is literal
+                    // credential material, not a live reference.
+                    mp.filename = redact_value_sv_sub(mp.filename, svars, false)
+                    mp.content_type = redact_value_sv_sub(mp.content_type, svars, false)
+                    kept = push(kept, mp)
+                }
+                // same as form_data: an empty list still decodes to
+                // has_multipart so the editor restores on reopen.
+                yput(bm, "multipart", ypart_list(kept))
+            } else {
+                yput(bm, "multipart", ypart_list(b.multipart))
+            }
         }
         if b.has_file {
             yput_str(bm, "file", b.file)
@@ -1376,7 +4297,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput_str(gm, "query", r.graphql.query)
         }
         if len(r.graphql.variables) > 0 {
-            yput_str(gm, "variables", r.graphql.variables)
+            gv := r.graphql.variables
+            if redact {
+                gv = redact_json_value(gv, svars, subbody_on(r))
+            }
+            yput_str(gm, "variables", gv)
         }
         if len(r.graphql.operation_name) > 0 {
             yput_str(gm, "operation_name", r.graphql.operation_name)
@@ -1390,7 +4315,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput_str(g2, "method", r.grpc.method)
         }
         if len(r.grpc.message) > 0 {
-            yput_str(g2, "message", r.grpc.message)
+            gm2 := r.grpc.message
+            if redact {
+                gm2 = redact_json_value(gm2, svars, subbody_on(r))
+            }
+            yput_str(g2, "message", gm2)
         }
         if len(r.grpc.authority) > 0 {
             yput_str(g2, "authority", r.grpc.authority)
@@ -1412,7 +4341,11 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         wm := new(yaml.YNode)
         wm.kind = 1
         if len(r.websocket.message) > 0 {
-            yput_str(wm, "message", r.websocket.message)
+            wmsg := r.websocket.message
+            if redact {
+                wmsg = redact_json_value(wmsg, svars, subbody_on(r))
+            }
+            yput_str(wm, "message", wmsg)
         }
         if r.websocket.binary {
             yput(wm, "binary", ybool_node(true))
@@ -1427,7 +4360,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             bm2 := new(yaml.YNode)
             bm2.kind = 1
             yput_str(bm2, "username", r.auth.basic.username)
-            if !redact || has_var_ref(r.auth.basic.password) {
+            if !redact || all_var_refs(r.auth.basic.password) {
                 yput_str(bm2, "password", r.auth.basic.password)
             }
             yput(am, "basic", bm2)
@@ -1436,7 +4369,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             dm := new(yaml.YNode)
             dm.kind = 1
             yput_str(dm, "username", r.auth.digest.username)
-            if !redact || has_var_ref(r.auth.digest.password) {
+            if !redact || all_var_refs(r.auth.digest.password) {
                 yput_str(dm, "password", r.auth.digest.password)
             }
             yput(am, "digest", dm)
@@ -1444,7 +4377,7 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         if r.auth.bearer_token != nil {
             tm := new(yaml.YNode)
             tm.kind = 1
-            if !redact || has_var_ref(r.auth.bearer_token.token) {
+            if !redact || all_var_refs(r.auth.bearer_token.token) {
                 yput_str(tm, "token", r.auth.bearer_token.token)
             }
             yput(am, "bearer_token", tm)
@@ -1457,22 +4390,34 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
                 yput_str(om, "grant_type", o2.grant_type)
             }
             if len(o2.authorization_url) > 0 {
-                yput_str(om, "authorization_url", o2.authorization_url)
+                au := o2.authorization_url
+                if redact {
+                    au = redact_url_sv(au, svars)
+                }
+                yput_str(om, "authorization_url", au)
             }
             if len(o2.token_url) > 0 {
-                yput_str(om, "token_url", o2.token_url)
+                tu := o2.token_url
+                if redact {
+                    tu = redact_url_sv(tu, svars)
+                }
+                yput_str(om, "token_url", tu)
             }
             if len(o2.client_id) > 0 {
                 yput_str(om, "client_id", o2.client_id)
             }
-            if len(o2.client_secret) > 0 && (!redact || has_var_ref(o2.client_secret)) {
+            if len(o2.client_secret) > 0 && (!redact || all_var_refs(o2.client_secret)) {
                 yput_str(om, "client_secret", o2.client_secret)
             }
             if len(o2.scope) > 0 {
                 yput_str(om, "scope", o2.scope)
             }
             if len(o2.redirect_uri) > 0 {
-                yput_str(om, "redirect_uri", o2.redirect_uri)
+                ru := o2.redirect_uri
+                if redact {
+                    ru = redact_url_maybe_sv(ru, svars)
+                }
+                yput_str(om, "redirect_uri", ru)
             }
             if len(o2.client_auth) > 0 {
                 yput_str(om, "client_auth", o2.client_auth)
@@ -1512,7 +4457,13 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
             yput(om2, "substitute_body_variables", ybool_node(false))
         }
         if (o.set_mask & 16) != 0 && len(o.proxy_url) > 0 {
-            yput_str(om2, "proxy_url", o.proxy_url)
+            pu := o.proxy_url
+            if redact {
+                // the planner trims proxy_url before use (px_trim) —
+                // redact the same span or padded values leak userinfo.
+                pu = redact_url_sv(px_trim(pu), svars)
+            }
+            yput_str(om2, "proxy_url", pu)
         }
         if (o.set_mask & 32) != 0 && o.timeout != 5.0 {
             yput(om2, "timeout", yfloat_node(o.timeout))
@@ -1539,16 +4490,20 @@ fn encode_mode(r: ref PRequest, redact: bool) -> [own yaml.YNode, err] {
         inner.kind = 1
         cred_vars := mkslice(str, 0)
         if redact {
-            cred_vars = secret_cred_vars(r)
+            cred_vars = secret_cred_vars(r, svars)
         }
         i := 0
         for i < len(r.variable_scope.variables) {
             kv2 := r.variable_scope.variables[i]
             i = i + 1
-            if redact && name_listed(cred_vars, kv2.name) {
+            if redact && (name_listed(cred_vars, kv2.name) || (secret_var_name(kv2.name) && !all_var_refs(kv2.value))) {
                 continue
             }
-            yput_str(inner, kv2.name, kv2.value)
+            vv := kv2.value
+            if redact {
+                vv = redact_value_sv(vv, svars)
+            }
+            yput_str(inner, kv2.name, vv)
         }
         yput(vm, "variables", inner)
         yput(root, "variable_scope", vm)
@@ -1571,11 +4526,63 @@ fn marshal(r: ref PRequest) -> [str, err] {
 }
 
 // marshal_redacted renders a request for history: auth credential
-// fields (passwords, bearer token, oauth2 client_secret) are omitted so
-// the stored YAML never carries secret material. Non-secret auth shape
-// (type, usernames, client_id, urls) is preserved for reopen-as-draft.
+// fields (passwords, bearer token, oauth2 client_secret), credential
+// header rows (conventional auth names plus secret-named rows), URL
+// + proxy userinfo and secret-named query params, secret
+// params/path_params rows, and secret-named
+// variable_scope literals are omitted so the stored YAML never carries
+// secret material. Kept row values and scope literals still pass
+// through value redaction — credentialed URLs lose userinfo and
+// secret query pairs, and bare k=v pair text masks secret-named
+// pairs — while $-refs on credential surfaces (including inside
+// non-secret row values and every scope literal's credential
+// positions) root the same dependency walk as auth fields, so
+// reachable literal definitions drop too; outer $-templates survive
+// since they name variables rather than secrets. Row names that
+// substitute at send time (headers, params, form_data when
+// substitute_body_variables is on) resolve through variable_scope
+// before classification; path_params and multipart names never
+// substitute and classify literally. Query-pair names resolve the
+// same way — substitution matches env.substitute, so ${...} accepts
+// any text up to '}' — then percent-decode. Authority-position URL
+// templates ($BASE, ${SCHEME}://...) root the walk only when their
+// scope literal carries credential shape (userinfo or further refs) —
+// plain host/path templates and clean base URLs stay resolvable, and
+// credential-rooted variables expand every $-ref while
+// position-rooted ones expand only credential positions. Credential
+// surfaces keep pure references only — a row whose value is all
+// $-refs (`Authorization: *** survives so reopen-as-draft resolves,
+// while a value mixing literal text with a template
+// (`Authorization: Bearer *** is omitted: the literal half is
+// presumptive secret material, and userinfo spans apply the same
+// stricter colon-split purity rule. Ordinary free text uses heuristic
+// limits instead: secret detection is
+// name-heuristic, session/environment layers can redefine any name at
+// send time and are unknowable to a file-local snapshot, and free-form
+// surfaces (scripts, graphql query text) carry no reliable secret
+// signal and stay verbatim — body content, row values, scope literals,
+// and JSON string leaves only redact when they are URL-shaped or
+// pair-shaped; captures are response selectors, not credentials. URL
+// fragments redact like query text (implicit-flow #access_token=
+// masks). Percent-encoded nested values re-encode normalized — a
+// kept $-template inside one degrades to %24…, wire-equivalent on
+// decode but no longer a send-time reference. The colon-split
+// userinfo strip applies to whitespace-free literals anywhere a
+// free/scheme-less value appears — JSON leaves and ws/grpc messages
+// included — so an a:b@h-shaped non-URL literal loses its userinfo
+// half there too, and reopening a redacted history entry resends
+// with empty credential fields — history is a record, not a
+// credential store; the user re-enters secrets on resend.
 fn marshal_redacted(r: ref PRequest) -> [str, err] {
-    [n, e] = encode_mode(r, true)
+    return marshal_redacted_sv(r, mkslice(model.KV, 0))
+}
+
+// marshal_redacted_sv classifies against an explicit var set — the
+// TUI history path passes the send-time env layers captured at send,
+// so a session/env-defined name (${QN} → token) resolves like the
+// wire did and its literal value still masks in req_yaml.
+fn marshal_redacted_sv(r: ref PRequest, svars: []model.KV) -> [str, err] {
+    [n, e] = encode_mode_sv(r, true, svars)
     if e != nil {
         return "", e
     }
@@ -1870,8 +4877,22 @@ fn scoped_env(r: ref PRequest, es: ref env.EnvSet) -> own env.EnvSet {
         i := 0
         for i < len(es.layers) {
             ly := es.layers[i]
-            if ly.source == "session" && !noscope {
-                sess = push(sess, ly)
+            if ly.source == "session" {
+                // copy vars into fresh storage — in-place session
+                // edits during an in-flight stream must not rewrite
+                // the send-time values history classification read.
+                nv := mkslice(model.KV, 0)
+                vi := 0
+                for vi < len(ly.vars) {
+                    nv = push(nv, ly.vars[vi])
+                    vi = vi + 1
+                }
+                ly.vars = nv
+                if noscope {
+                    out.layers = push(out.layers, ly)
+                } else {
+                    sess = push(sess, ly)
+                }
             } else {
                 out.layers = push(out.layers, ly)
                 work.layers = push(work.layers, ly)

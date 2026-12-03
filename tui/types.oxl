@@ -106,7 +106,7 @@ struct RDraft {
     oauth_h_auth_url: str,
     oauth_h_token_url: str,
     oauth_h_client_id: str,
-    oauth_h_client_secret: str,
+    oauth_h_client_secret: str
     oauth_h_scope: str,
     oauth_h_redirect: str,
     oauth_h_client_auth: str,
@@ -431,6 +431,10 @@ struct App {
     pending_preq: own collection.PRequest,
     pending_oauth: own oauth.Plan,
     pending_digest: own collection.PBasic,
+    // env layers captured at send time — stream history redaction
+    // classifies against these, not whatever env is live when the
+    // stream ends.
+    pending_env: own env.EnvSet,
     oauth_mgr: own oauth.Manager,
     pending_name: str,
     sending: bool,
@@ -448,7 +452,7 @@ struct App {
     oauth_h_auth_url: str,
     oauth_h_token_url: str,
     oauth_h_client_id: str,
-    oauth_h_client_secret: str,
+    oauth_h_client_secret: str
     oauth_h_scope: str,
     oauth_h_redirect: str,
     oauth_h_client_auth: str,

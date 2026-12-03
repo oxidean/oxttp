@@ -1339,7 +1339,7 @@ fn env_pick(a: mut App) {
 
 fn is_secret(n: str) -> bool {
     l := lower_ascii(n)
-    return str_contains(l, "secret") || str_contains(l, "token") || str_contains(l, "pass") || str_contains(l, "key")
+    return str_contains(l, "secret") || str_contains(l, "token") || str_contains(l, "pass") || str_contains(l, "key") || str_contains(l, "session") || str_contains(l, "jwt") || str_contains(l, "bearer") || str_contains(l, "credential")
 }
 
 // var_rows_build flattens the resolved env into display rows
@@ -1437,6 +1437,9 @@ fn begin_send_preq(a: mut App) -> int {
     if es == nil {
         es = new(env.EnvSet)
     }
+    // capture the send-time env layers — history redaction classifies
+    // names against what substitution actually saw, not a later env.
+    a.pending_env = collection.scoped_env(a.pending_preq, es)
     // jar cookies are origin-scoped: resolve the outgoing URL the
     // same way plan_req will (query vars pass through, only the
     // address part errors unresolved), then send matching entries.
@@ -1834,12 +1837,45 @@ fn install_resp(a: mut App, resp: model.Resp, req_url: str) {
     }
     if a.pending_preq != nil {
         m := a.method
-        u := a.url.text
         if a.pending != nil {
             m = a.pending.method
-            u = a.pending.url
         }
-        [req_yaml, rye] = collection.marshal_redacted(a.pending_preq)
+        // History keeps the draft URL, not the resolved wire URL:
+        // pending.url has $VARS substituted and :path_params filled, so
+        // resolved secrets would persist verbatim — redact_url only sees
+        // names, not values. The draft keeps $-templates and :param
+        // placeholders, which are safe to store.
+        u := a.pending_preq.url
+        // Scope-aware redact: ${QN}-style template names resolve through
+        // variable_scope so a secret-named param still masks its literal
+        // value in the persisted URL (matches req_yaml's redact_url_sv).
+        svars := mkslice(model.KV, 0)
+        // Redaction classification must resolve names through the same
+        // layers send-time substitution used — env files, the request's
+        // variable_scope, then session overrides. Passing only
+        // variable_scope would leave ${QN}=sekrit literal when QN lives
+        // in posting.env or session vars. The send-time capture wins
+        // when present: a stream may end after the user edited envs,
+        // and the live set would misclassify the sent names.
+        se := a.pending_env
+        a.pending_env = nil
+        if se == nil {
+            se = collection.scoped_env(a.pending_preq, a.env)
+        }
+        li := 0
+        for li < len(se.layers) {
+            vi := 0
+            for vi < len(se.layers[li].vars) {
+                kv := se.layers[li].vars[vi]
+                if kv.enabled {
+                    svars = push(svars, kv)
+                }
+                vi = vi + 1
+            }
+            li = li + 1
+        }
+        u = collection.redact_url_sv(u, svars)
+        [req_yaml, rye] = collection.marshal_redacted_sv(a.pending_preq, svars)
         if rye != nil {
             req_yaml = ""
         }

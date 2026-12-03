@@ -213,6 +213,53 @@ fn test_history_req_yaml_redacts_auth_secrets() {
     testing.expect(find(y, "username: u") >= 0, "username kept: " + y)
 }
 
+fn test_history_url_redacted() {
+    // #45 follow-up: HistEnt.url persists verbatim to the history file
+    // — it must pass through the same redaction as req_yaml.
+    a := new_app()
+    stage_send(a, "http://user:pw@x/path?api_key=sekrit&ok=1")
+    r := fake_resp(200, "application/json", "{}", nil)
+    install_resp(a, r, "http://user:pw@x/path?api_key=sekrit&ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "user:pw") < 0, "history url userinfo stripped: " + hu)
+    testing.expect(find(hu, "sekrit") < 0, "history url query secret masked: " + hu)
+    testing.expect(find(hu, "api_key=***") >= 0, "history url keeps param name: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "history url keeps plain param: " + hu)
+}
+
+fn test_history_url_redacts_scope_resolved_secret_param() {
+    a := new_app()
+    stage_send(a, "https://h/x?${QN}=sekrit&ok=1")
+    // ${QN} resolves through variable_scope to the secret name "token" —
+    // the persisted URL must mask the literal value just like req_yaml.
+    a.pending_preq.variable_scope = new(collection.PVarScope)
+    a.pending_preq.variable_scope.variables = push(a.pending_preq.variable_scope.variables,
+        model.KV{name: "QN", value: "token", enabled: true})
+    r := fake_resp(200, "application/json", "{\"ok\":true}", nil)
+    install_resp(a, r, "https://h/x?${QN}=sekrit&ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "sekrit") < 0, "literal value masked: " + hu)
+    testing.expect(find(hu, "${QN}=***") >= 0, "template name kept, value masked: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "non-secret param kept: " + hu)
+}
+
+fn test_history_url_redacts_session_resolved_secret_param() {
+    // The same template-name leak applies when QN lives in session/env
+    // vars rather than variable_scope: classification must use the full
+    // send-time scoped environment, not just the file-local scope.
+    a := new_app()
+    session_set(a, "QN", "token")
+    stage_send(a, "https://h/x?${QN}=sekrit&ok=1")
+    r := fake_resp(200, "application/json", "{\"ok\":true}", nil)
+    install_resp(a, r, "https://h/x?${QN}=sekrit&ok=1")
+    hu := a.history[0].url
+    testing.expect(find(hu, "sekrit") < 0, "session-resolved literal masked: " + hu)
+    testing.expect(find(hu, "${QN}=***") >= 0, "template name kept, value masked: " + hu)
+    testing.expect(find(hu, "ok=1") >= 0, "non-secret param kept: " + hu)
+}
+
 fn test_install_resp_hops_and_nojson() {
     a := new_app()
     stage_send(a, "http://x")
@@ -1245,4 +1292,30 @@ fn test_curlx_scroll_bound_and_hscroll() {
     testing.expect_eq(a.curlx_top, 10, "first pgdn scrolls one page")
     dispatch(a, knamed(term.KeyPgDown))
     testing.expect_eq(a.curlx_top, count_lines(a.curlx_text) - 4, "top bound uses real vis not 10")
+}
+
+fn test_history_url_uses_draft_not_wire() {
+    // #47 review: pending.url is the resolved wire URL — $VARS
+    // substituted, :path_params filled — so resolved secrets would
+    // persist verbatim. History stores the draft URL instead: templates
+    // and :param placeholders survive, literals never reach disk.
+    a := new_app()
+    stage_send(a, "http://x/items/:item_id?ok=1")
+    a.pending.url = "http://x/items/s3cr3t-lit?ok=1"
+    r := fake_resp(200, "application/json", "{}", nil)
+    install_resp(a, r, "http://x/items/s3cr3t-lit?ok=1")
+    testing.expect_eq(len(a.history), 1, "history entry")
+    hu := a.history[0].url
+    testing.expect(find(hu, "s3cr3t-lit") < 0, "resolved path secret absent: " + hu)
+    testing.expect(find(hu, ":item_id") >= 0, "draft placeholder kept: " + hu)
+    // a $VAR left in the draft url stays a template, not the resolved
+    // literal the wire URL would carry.
+    a2 := new_app()
+    stage_send(a2, "http://x/items/$ITEM?ok=1")
+    a2.pending.url = "http://x/items/resolved-secret?ok=1"
+    install_resp(a2, fake_resp(200, "application/json", "{}", nil), "http://x/items/resolved-secret?ok=1")
+    testing.expect_eq(len(a2.history), 1, "history entry 2")
+    hu2 := a2.history[0].url
+    testing.expect(find(hu2, "resolved-secret") < 0, "resolved var secret absent: " + hu2)
+    testing.expect(find(hu2, "$ITEM") >= 0, "var template kept: " + hu2)
 }
