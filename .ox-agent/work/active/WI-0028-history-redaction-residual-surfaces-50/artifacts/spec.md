@@ -73,17 +73,17 @@ as headers) has its value replaced with `"***"`; nested structures
 recurse; scalars/arrays of scalars pass through. Re-emit compact JSON.
 On parse failure return input unchanged.
 
-Apply at three sites in `encode_mode` redact branch:
+Apply at three sites in `encode_mode` redact branch (implemented order:
+**JSON first**, via `redact_json_value` — well-formed JSON can satisfy
+the `urlish` classifier, so text-first ordering would let the free-value
+path treat JSON syntax as pair text and mangle it):
 - `graphql.variables` — JSON-walk before emit.
 - `grpc.message` — JSON-walk before emit (protojson text form also
   benefits; non-JSON messages pass through unchanged).
-- `body.content` — after `redact_value_sv`, if the result still
-  contains `{`/`[` and parses as JSON, JSON-walk it. Order matters:
-  run `redact_value_sv` first (it handles URL/pair-shaped content),
-  then JSON-walk only if the ORIGINAL content parsed as JSON — pin:
-  JSON-walk applies when `body.content` parses as a JSON object or
-  array, regardless of what redact_value_sv did to it (it won't match
-  pairtext/url kinds for well-formed JSON anyway).
+- `body.content` — JSON-walk when the content parses as a JSON object
+  or array; on parse failure `redact_json_value` falls through to the
+  free-value classifier unchanged.
+- `websocket.message` — same JSON-first walk (shipped in #47).
 
 `$`-template strings inside JSON string values: a value that is purely
 `$`-refs is kept (same rule as §2.3); literal secrets mask.
@@ -94,12 +94,14 @@ No code change. Document in the redaction doc-comment that substring
 terms intentionally over-match (`tokenizer`, `sessionize`-class names
 mask — safe direction). Acceptance: doc-comment updated.
 
-### 2.6 Substitution depth (S6)
+### 2.6 Substitution depth (S6) — superseded
 
-`subst_iter` pass cap 8 → 32, with the existing fixpoint early-exit
-(`nxt == out`) unchanged — cycles still terminate. Comment notes the
-cap bounds pathological chains; send-time resolution is order-based
-and unaffected.
+`subst_iter` no longer exists. Shipped design: `subst_once` applies
+exactly one `env.substitute` pass over `scope_prepared` (ordered
+expansion matching `scoped_env` capture) — send-time semantics are
+single-pass, so the wire-mirroring fix is to keep parity, not raise a
+cap. Deep chains resolve one level per site exactly as the wire does;
+an ordered backward alias resolves through the prepared layer.
 
 ## 3. Acceptance criteria
 
@@ -110,10 +112,12 @@ and unaffected.
   → masked (accepted over-match).
 - A3: `https://$U:s3cret@h/` → userinfo masked; `https://$U:$P@h/` →
   kept; `?api_key=$K:suffix` → masked; `?token=$TOK` → kept.
-- A4: `graphql.variables: {"password":"p","q":"x"}` → password masked;
+- A4: `graphql.variables: {"password": "***","q":"x"}` → password masked;
   nested `{"input":{"client_secret":"s"}}` masked; `grpc.message`
   JSON same; non-JSON `body.content` unchanged behavior.
-- A5: `subst_iter` resolves a 10-deep `$A→…→$J` chain.
+- A5: single-pass substitution parity — a forward ref resolves one
+  level (the wire's semantics); an ordered backward alias resolves
+  through `scope_prepared`. Escaped `$$` literals stay literal.
 - A6: All existing redaction tests still pass; `encode`/`save_file`
   output byte-identical for the same inputs (secrets intact).
 - A7: New tests cover each A-item in `core/collection/*_test.oxl`.
@@ -122,5 +126,6 @@ and unaffected.
 
 Extend `core/collection` redaction tests: fragment pairs, segment-term
 positives/negatives, mixed-template userinfo/pairs, JSON-walk on all
-three surfaces + nested + non-JSON fallback, deep-chain subst. Run
-`oxl test ./core/collection` plus repo gate.
+four surfaces + nested + non-JSON fallback, single-pass substitution
+parity (forward ref one level, ordered backward alias, `$$` literals).
+Run `oxl test ./core/collection` plus repo gate.
