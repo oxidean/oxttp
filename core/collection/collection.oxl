@@ -1299,7 +1299,9 @@ fn secret_segment_term(seg: str) -> bool {
 // secret_var_name mirrors the TUI env-masking heuristic — a variable
 // whose name advertises secrecy drops from redacted snapshots when its
 // value is a literal; a $-template value names another variable and is
-// kept.
+// kept. The substring terms intentionally over-match: compounds like
+// tokenizer/sessionize classify as credential-shaped and mask — the
+// safe direction for a redaction heuristic.
 fn secret_var_name(n: str) -> bool {
     l := ascii_lower(n)
     // unambiguous credential terms match as substrings so glued
