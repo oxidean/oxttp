@@ -1,0 +1,9 @@
+schema_version: 1
+request_id: IN-0026
+work_item_id: WI-0028
+run_id: run_1796407766695_0677fd
+kind: clarification
+question: Approve merge of the WI-0028 PR for history redaction residual surfaces (#50) when CI is green and review approved. On approval the item ships and archives.
+status: pending
+created_by: ox-agent
+created_at: "2026-12-04T18:09:38Z"
